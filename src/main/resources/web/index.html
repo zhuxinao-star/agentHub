@@ -1,0 +1,1756 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentHub — Agent 统一调度台</title>
+<script>
+  /* 平台模式（/hub）与独立运行（/）共用同一份页面：静态资源按当前路径前缀解析，
+     直接打开 /hub/web/index.html 或 /web/index.html 也不会 404。 */
+  (function () {
+    var p = location.pathname, i = p.indexOf('/web/');
+    window.__HUB_ASSET_BASE = i >= 0 ? p.slice(0, i) : p.replace(/\/+$/, '');
+    /* ?t=时间戳：document.write 注入的 css/js，浏览器（尤其 Chrome）在 Ctrl+F5 时经常不重新下载，
+       旧脚本会一直跑到下一次换机器——用户踩过「强刷+重启都试了还是旧菜单」的坑（第七十八批）。
+       每次打开页面都换个参数，本地服务回源几乎零成本，换来的保证是：重开页面必是最新三件套。 */
+    var t = window.__HUB_ASSET_TS = '?t=' + Date.now();
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/style.css' + t + '">');
+    /* 标签页图标也按前缀走：页面自己声明了 icon，浏览器就不会再去根上讨一次 /favicon.ico（那个 404 会进控制台报错）。 */
+    document.write('<link rel="icon" type="image/svg+xml" href="' + window.__HUB_ASSET_BASE + '/web/favicon.svg">');
+  })();
+</script>
+</head>
+<body>
+
+<!-- 顶栏整条下线（第六十一批改，用户点单）：logo/状态药丸/路径信息不再占一行；
+     轮次/成本/网关状态这类信息去「看板」与工作台的「服务状态」卡看。
+     主题切换按钮搬进菜单条右端（见下方 menurow 尾部）。 -->
+
+<!-- 全局文件搜索：整条横在顶栏下面（用户指定的位置）。
+     以前塞在右上角 .topright 里，被全局 input/select{width:100%} 在 flex 行中拉满：
+     实测 #gsMode 吃掉 491 像素、#gsQ 只剩 20 像素宽还溢出视口、范围药丸被挤成 0 宽——
+     于是「搜索框」在界面上根本看不见，只剩一个没人认识的下拉。 -->
+<div class="gsbar" id="gsBar">
+  <label for="gsQ">搜文件</label>
+  <div class="gs" id="gs">
+    <input id="gsQ" type="search" placeholder="输文件名或正文里的关键字，停一下就开始列（Ctrl+Shift+F 随时跳到这里）"
+      title="输入文件名或正文里的关键字，300 毫秒不打字了就自动搜；回车立刻搜。范围＝工作台里选定的工作区；内置排除 . 开头的目录与文件、target/build/docs 这些生成目录，以及 .py .log 之类不算项目文件的扩展名（结果下方逐条列出口径）。">
+  </div>
+  <label for="gsMode">搜什么</label>
+  <select id="gsMode" class="ghost" title="搜什么：文件名＋正文（默认，读正文慢一些）／只比文件名（一趟目录，亚秒）／只读正文">
+    <option value="both">文件名＋正文</option>
+    <option value="name">只比文件名</option>
+    <option value="text">只读正文</option>
+  </select>
+  <button id="gsScope" class="ghost" aria-haspopup="true" aria-expanded="false"
+    title="只搜工作区下面的某几个一级文件夹，少扫一些文件（大工程里这一条最省时间）。点开多选；一个都不勾＝搜整棵工作区。">范围：整棵工作区</button>
+  <span class="gsflag" id="gsFlag" title="搜索跟着工作区走：这里恒显此刻搜的是哪个目录">先选工作区</span>
+</div>
+
+<!-- 搜索结果小弹屏：贴在搜索框下面，只显示哪几个文件、命中在第几行；点一条就交给大编辑器 -->
+<div class="gsdrop" id="gsDrop" hidden>
+  <div class="gshd">
+    <b>搜索结果</b>
+    <span class="muted" id="gsStat">还没搜</span>
+    <label class="gsx" for="gsEx" title="在内置排除之外再多挡一些名字：空格、逗号或顿号分隔；带 * 的按前后缀匹配。这一份记在全局（不分工作区），下次打开还带着、随时能改能清；清空框子＝不再额外排除。">
+      额外排除<input id="gsEx" type="search" placeholder="如 *.xml vue">
+    </label>
+    <label class="gsx" for="gsInc" title="临时把默认被挡掉的文件也搜进来（刷新页面就清空）：空格、逗号或顿号分隔。只写名字如 *.log 能救回被扩展名黑名单挡掉的 .log/.py 与 .env；写带路径的如 target/*.log 才会走进 target、docs、node_modules 这些默认不进的目录。点名 jar/war/ear（如 *.jar）还会翻包搜条目名与文本条目，命中是 包!/条目 形式，点开＝只读查看；嵌套 jar 不展开。">
+      包含格式<input id="gsInc" type="search" placeholder="如 *.log target/*.yml *.jar">
+    </label>
+    <button id="gsClose" class="ghost mini" title="收起这份结果（Esc 同样收起）；已经打开的文件留在编辑器标签页里">收起</button>
+  </div>
+  <div class="gsbody" id="gsHits"></div>
+  <div class="gsfoot muted" id="gsNotes"></div>
+</div>
+
+<!-- 搜索「范围」多选：只列工作区下面的一级文件夹（候选由后端按走查同一张排除表算，前端不自己编口径）。
+     一个都不勾＝搜整棵工作区，这个默认值直接写在按钮上，不靠猜。 -->
+<div class="gsdrop gsscope" id="gsScopePop" hidden>
+  <div class="gshd">
+    <b>只搜这几个一级文件夹</b>
+    <span class="muted" id="gsScopeStat">还没读</span>
+    <button id="gsScopeClose" class="ghost mini" title="收起这一层（Esc 同样收起）；已经勾的不会丢">收起</button>
+  </div>
+  <div class="gsbody" id="gsScopeList"></div>
+  <div class="gsfoot">
+    <button id="gsScopeAll" class="ghost mini" title="把列出来的这一级文件夹全部勾上">全选</button>
+    <button id="gsScopeNone" class="ghost mini" title="一个都不勾＝搜整棵工作区（回到默认）">都不选（＝搜整棵）</button>
+    <span class="muted small" id="gsScopeNote"></span>
+  </div>
+</div>
+
+<!-- 待审批横幅：不区分视图，只要有事要处置就横在这里，按钮当场能用 -->
+<div class="apbar" id="apBar" hidden></div>
+
+<!-- 顶部横向菜单（第六十一批改，方案 A）：左侧栏撤掉，菜单横排在这一行；
+     按钮的 data-view/.nav 语义与高亮逻辑不变，样式从竖条改横条（选中＝底部下划线）。
+     宽内容（改动对比/看板/轮次列表）因此多出左侧栏那 ~148px 的横向空间。 -->
+<nav class="menurow" id="rail">
+    <button class="nav" data-view="console" title="下指令的首页：一条指令 + 选 Agent + 选工作区 + 三个开关">
+      <span class="ic">▣</span><span>工作台</span></button>
+    <button class="nav" data-view="sessions" title="一个概念：会话。一条会话＝一个连续对话，每次下发或追问就是里面的一轮（老叫法「任务」现在只留在运行档案与日志里，因为磁盘上那份档案确实按任务号存）。这一页走完「工作区 → 会话 → 轮次 → 改动对比」。">
+      <span class="ic">✆</span><span>会话</span></button>
+    <button class="nav" data-view="workspaces" title="你登记过的工程目录（像 IDE 的项目列表）；下发任务时直接选，不用每次翻文件夹">
+      <span class="ic">⌗</span><span>工作区</span></button>
+    <button class="nav" data-view="agents" title="config/agents.yaml 注册表：每家通道怎么跑、能不能改文件、现在可不可用">
+      <span class="ic">◈</span><span>Agents</span></button>
+    <button class="nav" data-view="integrations" title="集成中心：市面上支持 ACP 且个人能登录的 Agent 工具名单（打进 jar 的静态数据，不联网）。每家给同样的几步：复制官方安装命令自己装 → 本机重新探测 → 在它自己的 CLI 里登录 → 一键写进 config/agents.yaml 并热加载。本平台不会替你下载或安装任何第三方二进制，也不去试你登录了没有。已登记更新源的几家还会定期问一次更新源「最新版号是多少」（只有一个 GET，不下载、不执行）；有新版时这一格右上角显示家数。">
+      <span class="ic">⧉</span><span>集成</span><span class="badge" id="igUpdBadge" hidden>0</span></button>
+    <button class="nav" data-view="providers" title="模型平台：大模型网关在这里登记，平台才是模型的真相源（部署到别处不依赖本机 8317）。默认平台可切换（providers.yaml 根键 default:），内置本机 llmGateway 只是其中之一；其它 OpenAI 兼容平台一条 = base-url + key + 一组模型 id，登记后可一键生成对话通道，通道也可在 agents.yaml 里用 provider: <id> 绑过来">
+      <span class="ic">⌬</span><span>模型平台</span></button>
+    <button class="nav" data-view="approvals" title="Agent 申请敏感操作时停在这里等你；超时自动拒绝">
+      <span class="ic">✓</span><span>审批</span><span class="badge" id="apCount" hidden>0</span></button>
+    <button class="nav" data-view="tools" title="开发工具箱：JSON 格式化/校验、正则测试、SQL 格式化、两文件对比、HTTP 接口自测（限本机/内网）、工作区服务与常用命令（启动/停止/看日志）、MCP 接入。想要用的时候就在这一页">
+      <span class="ic">▦</span><span>工具箱</span></button>
+    <button class="nav" data-view="skills" title="技能库：登记 SKILL.md 方法论技能，与用哪家 Agent 无关。每条任务只带「可用技能目录」（名字+描述+路径），agent 判定适用再自己读全文——qoder/opencode/codex/deveco/codebuddy 这些 ACP 通道读文件走平台文件桥，CLI 通道随 --add-dir 放行，谁都能用上同一份技能。下方「技能市场」从 GitHub 技能仓库浏览、勾选安装现成的技能">
+      <span class="ic">✦</span><span>技能库 / 市场</span></button>
+    <button class="nav" data-view="board" title="任务看板：手上几条活、各自什么状态一眼可见（排队/运行/等审批/完成/失败），数据就是任务列表按状态分列。点卡片跳到会话页对应的轮次。">
+      <span class="ic">▥</span><span>看板</span></button>
+    <button class="nav" data-view="metrics" title="落盘指标的统计视图：成功率、耗时分位、按 Agent、失败分类">
+      <span class="ic">◫</span><span>指标</span></button>
+    <button class="nav" data-view="help" title="怎么用、每个按钮什么意思、报错了怎么办">
+      <span class="ic">?</span><span>帮助</span></button>
+    <!-- 主题切换（第六十一批改）：原来在顶栏右端，顶栏下线后搬进菜单条右端 -->
+    <span class="mspring"></span>
+    <button id="themeBtn" class="nav" title="切换配色；选择会记住（存在本机浏览器 localStorage），下次打开还是这套">主题：深色</button>
+  </nav>
+
+  <div class="shell">
+  <main class="main">
+
+    <!-- ---------------- 工作台 ---------------- -->
+    <section class="view" id="v-console">
+      <div class="cols">
+        <div class="col-a">
+          <section class="card">
+            <h2>新任务</h2>
+            <label for="prompt">指令（自然语言）</label>
+            <!-- 指令模板库（第六十五批；补④改：两个输入框各一排 chips，同一份数据）——
+                 「＋存」收该输入框当前内容、「管理」逐条看/删、「模板名」点一下填入。
+                 那排恒显（没有模板也摆出来，不然第一个模板没地方存） -->
+            <div class="tplrow" id="promptTpls"></div>
+            <textarea id="prompt" rows="5"
+              title="直接说要什么就行。例：「用一句话解释什么是幂等性」「看看这个仓库里登录逻辑在哪」。交给谁执行由 config/routes.yaml 的规则决定。回车＝直接下发，Shift+回车＝换行。"
+              placeholder="例：用一句话解释什么是幂等性（回车直接下发 · Shift+回车换行）"></textarea>
+            <!-- 带图（第三十五批）：控件由 app.js 的 makeAttBox 摆进这个格子，两个下发口共用一套代码 -->
+            <div id="attW"></div>
+
+            <div class="grid2">
+              <div>
+                <label for="agent">执行 Agent</label>
+                <select id="agent" title="留空＝按 routes.yaml 自动路由；选定＝强制这一家执行。额度/付费通道会消耗本机对应 CLI 的额度。">
+                  <option value="">（平台自动路由）</option>
+                </select>
+              </div>
+              <div>
+                <label for="model">模型</label>
+                <select id="model" disabled
+                  title="指定这家 Agent 用自己内置的哪个模型（例：Qoder CLI 的 Qwen3.8-Flash）。名单是现场向该 CLI 读来的，读不到就退回配置里的名单并说明原因。"></select>
+              </div>
+            </div>
+            <div class="hint" id="modelHint">先选执行 Agent，这里才会列出它能点名的模型。</div>
+
+            <label for="ws">工作区</label>
+            <div class="row">
+              <select id="ws" title="从你登记过的工作区里选一个；选「其它目录…」可以临时翻文件夹，选「不使用目录」就是纯对话任务。"></select>
+              <button id="browse" class="ghost" title="临时选一个没登记过的目录">浏览…</button>
+            </div>
+            <div class="hint" id="dirHint">未选目录＝只做对话，任何写文件都会被拦住。</div>
+            <!-- 附加可读目录（第四十五批）：控件由 app.js 的 makeReadDirBox 填，与会话那处同源 -->
+            <div id="rdW"></div>
+
+            <div class="fanbox" id="briefBox">
+              <div class="row">
+                <label for="briefMode">项目说明注入</label>
+                <select id="briefMode"
+                  title="把所选工作区里的约定文件（默认 AGENTS.md / CLAUDE.md / qoder.md）自动拼在发给 Agent 的文字前面，省得每次手粘一遍规矩。三态要分清：跟随配置＝用 config/agenthub.yaml 的 project-brief.enabled（默认，跟着全局走）；这一次注入＝哪怕全局关着也只对本条打开；这一次不注入＝哪怕全局开着也只对本条关掉。几个文件共用 project-brief.max-chars 这一份预算（按配置顺序依次占用，后面的可能被整段挤掉），截了多少字符会同时写在发出去的文字里和这条任务的时间线里——不会静默丢掉。"></select>
+              </div>
+              <div class="hint" id="briefStat"
+                title="恒显：这一行不勾不点也不会消失，说的是「这次到底会不会注入、从哪个文件带多少字符」。它把五种情况分开讲：全局关着 / 没选工作区 / 目录不存在 / 目录里确实没有这些文件 / 真的注入了。配置改完要重启服务才生效。"></div>
+            </div>
+
+            <div class="checks">
+              <label class="chk"><input type="checkbox" id="budgetZero"
+                title="只用免费通道：路由硬过滤掉付费/额度通道（costTier 必须是 free），只走网关免费组或自检 Agent。适合先要个答案、不想消耗额度。">只用免费通道（budget-zero）</label>
+              <label class="chk"><input type="checkbox" id="fanout"
+                title="同一条指令并行发给多个 Agent 赛马：详情里并排对比结果/成本/耗时；全部跑完后用免费网关出一份「共识 / 分歧 / 推荐」汇总。">多 Agent 赛马对比</label>
+              <div class="fanbox" id="fanoutBox" hidden>
+                <div class="hint">勾几家就跑几家：<b>每多一家就多一次完整执行</b>（耗时按最慢的那家算，成本/额度按家数累加），
+                  并发上限 <b id="fanCap">—</b> 个，超出会排队。赛马各家共用同一份指令；
+                  <b>工作区是 git 仓库时，并写会自动各用一棵独立工作树</b>（互不覆盖，你的目录不动，改动以 diff 交付，可一键采纳）。
+                  开不了工作树（非 git 目录 / worktree.mode=never）时才默认拦「允许改文件」。</div>
+                <div class="fanlist" id="fanoutList"></div>
+                <div class="row">
+                  <button id="fanDef" class="ghost mini" title="回到 config/routes.yaml 里登记的默认参赛席">用默认名单</button>
+                  <span class="hint" id="fanStat"></span>
+                </div>
+              </div>
+              <label class="chk"><input type="checkbox" id="allowWrite"
+                title="默认不勾＝只读档：CLI 挂上只读参数（claude --permission-mode plan、qodercli --disallowed-tools Write,Edit…），ACP 通道的写文件请求直接拒绝，Agent 只能读文件、出方案。勾上＝放开写：写档参数生效，改动仍会生成 diff 交付物留痕，ACP 敏感操作照旧走审批中心。无头 CLI 通道（qoder-cli / claude-code）进程里没有逐条审批弹窗：勾上写档后它跑的命令直接执行，不会再来问你。">允许改文件（默认只读）</label>
+              <label class="chk"><input type="checkbox" id="chain"
+                title="两段串联：第一家做完「开发段」，平台自动再起一条「审查段」任务，把原指令＋开发段产出＋它的 diff 交给审查者复核，只出问题清单、不再改文件。两段的结论并成一份结果写在本任务上；哪一段失败都可以「只重跑这一段」，另一段的产出与时间线原样保留。与「多 Agent 赛马对比」互斥（赛马是同一家指令多家并跑，串联是一家的产出交给第二段）。">开发完自动审查（开发 → 审查）</label>
+              <div class="fanbox" id="chainBox" hidden>
+                <div class="hint">审查段固定<b>只读</b>：它只出「结论 / 具体问题 / 修改建议」三段清单，不会动你的文件；
+                  要落地仍然用开发段那份 diff 的「一键采纳」。喂给审查者的内容按 <b id="chainChars">—</b> 字符截断，
+                  截了多少会写在简报里，不会让它把半份产出当全份评。</div>
+                <label for="chainRev">审查段交给（点名只影响这一次）</label>
+                <div class="row">
+                  <select id="chainRev"
+                    title="默认用 config/agenthub.yaml 里 chain.reviewer 登记的那家；这里点名只影响这一次。点名的那家不存在或已停用时，平台会退回开发段那家并把原因写进时间线（不会静默换人）。"></select>
+                </div>
+              </div>
+              <div class="hint" id="chainWho"
+                title="恒显：这一条不勾也不会消失——它说的是「不点名时审查段用哪家」。配置改完要重启服务才生效。"></div>
+            </div>
+            <button id="submit" class="primary wide"
+              title="下发＝在你选的工作区里开一条新会话，并把这条指令作为它的第一轮立刻入队执行（并发上限见 config/agenthub.yaml 的 concurrency.max-running）。点下发后界面会直接落进这条新会话：上面看对话历史、下面看这一轮的执行过程与改动，跑完还能接着追问，不用自己去找会话号。">开新会话并下发</button>
+            <div id="createErr" class="err" hidden></div>
+          </section>
+        </div>
+
+        <div class="col-b">
+          <section class="card">
+            <h2>服务状态</h2>
+            <div id="consoleStatus" class="kv"></div>
+          </section>
+          <section class="card">
+            <h2>等待审批 <span class="muted small">（超时自动拒绝）</span></h2>
+            <div id="consoleApprovals" class="muted">暂无待审批请求</div>
+          </section>
+          <section class="card">
+            <h2>最近下发 <span class="muted small">（每条都在它所属的会话里，点开直接回到那个对话）</span> <button id="consoleRefresh" class="ghost mini" title="立刻重新拉一次">刷新</button></h2>
+            <div id="consoleTasks"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------------- 会话（一个概念：工作区 → 会话 → 轮次 → 改动；轮次＝旧称「任务」，只在运行档案里还叫任务） ---------------- -->
+    <section class="view" id="v-sessions" hidden>
+      <div class="sess">
+        <aside class="card side">
+          <!-- 收起/摊开这一栏（第六十四批，用户点单）：收起后轮次与详情占满整行；状态记在浏览器本地 -->
+          <button id="sessSideTgl" class="ghost mini sidetgl" type="button"
+            title="收起这一栏：轮次与详情占满整行，要回来再点一下">⟨ 收起</button>
+          <h2>会话<span class="hgrp"><button id="sessNew" class="primary mini"
+            title="在当前选中的工作区下再开一个空白会话（各家 Agent 的「新建对话」）">+ 新会话</button></span></h2>
+          <div class="hint">按<b>工作区</b>分组，点 ▾ 收起整组；一条会话＝一段连续对话，记忆只在会话内串。
+            <span class="muted" title="只要有过对话，这个目录就会一直出现在这里（哪怕没登记成工作区）。首页「开新会话并下发」开的也是这里的一条会话，下发完直接落到这里。">首页下发的也是这里的一条 · 悬停看细节</span></div>
+          <!-- 两个视图（第六十四批补③改，用户点单）：跟右侧「记忆／文件」一个交互——点谁显示谁。
+               「会话」＝正常的工作区分组列表；「已隐藏」＝点过「藏」的工作区名单，就地恢复显示，
+               不用再绕「工作区」页。同一块区域两份内容，切过去那边自动收起来。 -->
+          <div class="segv sessTabs" id="sessTabs" role="group" aria-label="会话侧栏视图切换">
+            <button id="sessTabMain" class="on"
+              title="正常显示的工作区与会话分组（平常看的就是这份）">会话</button
+            ><button id="sessTabHidden"
+              title="被你点「藏」的工作区名单：点「恢复显示」整组当场回到上面的会话视图（登记、记忆、会话一条不动）">已隐藏</button>
+          </div>
+          <div id="sessTree" class="sessTree"></div>
+          <div id="sessHiddenView" hidden>
+            <div class="hint small" id="sessHiddenHint">读取中…</div>
+            <div id="sessHiddenList"></div>
+          </div>
+        </aside>
+
+        <div class="card scolly">
+          <h2 id="sessTitle" title="这一行悬停看这条会话的档案：属于哪个目录、多少条对话、摘要水位、执行方式、建于与最近。">会话</h2>
+          <div class="sessbar" id="sessBar" hidden>
+            <div class="row">
+              <select id="sAgent" title="这条会话用哪家通道执行；改了就对后续提问生效（会话本身记住它，下次打开不用再选）"></select>
+              <!-- 恒显的停用标记：会话绑的那家被停用后，这里当场说清楚「发出去会失败、去哪儿启用」，
+                   不靠下拉里那行灰字（浏览器不一定把置灰那行的文字显示成选中态的样子）。 -->
+              <span class="pill off" id="sAgentOff" hidden>已停用</span>
+              <select id="sModel" title="这条会话点名的模型" disabled></select>
+            </div>
+            <!-- 这条说明不再摆在屏上（这一块要一眼看全，不留滚动条）：整段文字挂到上面「模型」下拉的悬停里，
+                 状态本身仍恒显——下拉自己的字就写着「正在读…／该通道不能换模型／名单没读到」。
+                 data-prose=hover 见 app.js 的 modelHintWrite；按钮不挂在这里，挂到下面那排（data-mdbtn 认领）。 -->
+            <div class="hint" id="sModelHint" data-prose="hover" data-prose-on="#sModel" hidden></div>
+            <div class="row sessbtns" data-mdbtn="sModelHint">
+              <button id="sRen" class="ghost mini" title="改这条会话的显示名字">改名</button>
+              <button id="sDel" class="ghost mini" title="删除这条会话和它的全部对话记录。点开后会先预演：它跑出来的任务有几条、磁盘档案占多大，你再决定只删记录，还是连同磁盘上的文件一起删（默认只删记录）。你工作区里的工程目录任何时候都不会被动到">删除会话</button>
+              <button id="sResById" class="ghost mini" title="弹一扇可拖可拽的小窗，按会话号/任务号看每一轮的结论（就是编辑页「带代码发任务」左下角那扇窗，这里已经填好当前这条会话号）。不改动任何东西，只读库">按会话号看结果</button>
+            </div>
+            <div class="checks">
+              <label class="chk"><input type="checkbox" id="sBudget"
+                title="只用免费通道（同工作台的开关，作用在整条会话上）">只用免费通道</label>
+              <label class="chk"><input type="checkbox" id="sWrite"
+                title="允许这条会话改文件（会话所属工作区必须是真实目录）；无头 CLI 通道（qoder-cli / claude-code）没有逐条审批弹窗，勾上后它跑的命令直接执行">允许改文件</label>
+              <label class="chk"><input type="checkbox" id="sFanout"
+                title="把这条会话的执行方式改成多 Agent 赛马：后续<b>每一问</b>都并行发给所选的几家，详情里并排对比结果/成本/耗时，全部跑完后用免费网关出一份「共识 / 分歧 / 推荐」汇总，那份汇总才是写回会话的答复（各子任务不单独入会话）。和首页那个开关同一套口径，区别是这里<b>记在会话上</b>，改一次后面每一问都按它走，不用每次重勾。与下面的「开发完自动审查」互斥。">多 Agent 赛马对比</label>
+              <div class="fanbox" id="sFanoutBox" hidden>
+                <div class="hint">勾几家就跑几家：<b>每多一家就多一次完整执行</b>（耗时按最慢的那家算，成本/额度按家数累加），
+                  并发上限 <b id="sFanCap">—</b> 个，超出会排队。赛马各家共用同一份指令与同一份会话上下文；
+                  <b>工作区是 git 仓库时，并写会自动各用一棵独立工作树</b>（互不覆盖，你的目录不动，改动以 diff 交付，可一键采纳）。
+                  开不了工作树（非 git 目录 / worktree.mode=never）时才默认拦「允许改文件」。</div>
+                <div class="fanlist" id="sFanoutList"></div>
+                <div class="row">
+                  <button id="sFanDef" class="ghost mini" title="回到 config/routes.yaml 里登记的默认参赛席（改的是这条会话的名单，不是首页的）">用默认名单</button>
+                  <span class="hint" id="sFanStat"></span>
+                </div>
+              </div>
+              <!-- 悬停整条都看得到（原来只挂在方框上，鼠标停在文字上没有提示）：
+                   这条会话不点名时审查段用哪家、勾了会跟谁冲突，由 app.js 的 proseSplit 追加到这句话后面。 -->
+              <label class="chk" id="sChainLbl" title="把这条会话的执行方式改成两段串联：每一问先跑开发段，做完后平台自动再起审查段，把原问题＋会话上下文＋开发段产出与它的 diff 交给审查者复核，只出问题清单、不再改文件。两段的结论并成一份答复写回会话；哪一段失败都可以「只重跑这一段」。这里点名审查者同样<b>记在会话上</b>，后续每一问都用它。与上面的赛马互斥。
+                不点名时审查段用哪家、简报预算多少字，都跟着写在这句后面（配置改完要重启服务才生效）。"><input type="checkbox" id="sChain">开发完自动审查（开发 → 审查）</label>
+              <div class="fanbox" id="sChainBox" hidden>
+                <div class="hint">审查段固定<b>只读</b>：它只出「结论 / 具体问题 / 修改建议」三段清单，不会动你的文件；
+                  要落地仍然用开发段那份 diff 的「一键采纳」。喂给审查者的内容按 <b id="sChainChars">—</b> 字符截断，
+                  截了多少会写在简报里，不会让它把半份产出当全份评。</div>
+                <label for="sChainRev">审查段交给（点名记在这条会话上，后续每一问都用这家）</label>
+                <div class="row">
+                  <select id="sChainRev"
+                    title="默认用 config/agenthub.yaml 里 chain.reviewer 登记的那家；这里点名会记在这条会话上，后面每一问都用它（留空＝回到配置默认）。点名的那家不存在或已停用时，平台会退回开发段那家并把原因写进时间线（不会静默换人）。"></select>
+                </div>
+              </div>
+              <!-- 这一栏不往屏上印字（这一块要一眼看全）：长说明挂到上面「开发完自动审查」那一整条的悬停里，
+                   屏上只留在非说不可的那几条（审查段跟开发段是同一家、与赛马互斥、写权限口径）。见 app.js 的 proseSplit。 -->
+              <div class="hint" id="sChainWho" data-prose="hover" data-prose-on="#sChainLbl"></div>
+            </div>
+            <!-- 同上：这条会话的档案（属于哪个目录、多少条对话、摘要水位、执行方式、建于/最近）收进上面「会话 · 标题」那一行的悬停；
+                 只有「输入框这句与文件树落点不是一个目录」那条 ⚠ 留在屏上——它说的是此刻会发生什么，不能藏。 -->
+            <div class="hint" id="sessMeta" data-prose="hover" data-prose-on="#sessTitle"></div>
+          </div>
+          <div class="foldbar" id="msgFoldBar" hidden>
+            <button id="mfAllOpen" class="ghost mini" title="把这条会话里每一轮的完整问答都展开看（轮次多时会话很长，所以默认只展开最新一轮）">全部展开</button>
+            <button id="mfAllClose" class="ghost mini" title="把每一轮都收起来，只看每轮的开头一句和状态">全部折叠</button>
+            <button id="mfFull" class="ghost mini" title="这一整条会话的问答摊进弹层看（按 Markdown 渲染，可拽大、可复制源码）。下面每轮那一行上的「弹屏」是只看单独一轮，并带上那一轮的任务档案">弹屏看全貌</button>
+            <span class="muted small" id="mfHint"></span>
+          </div>
+          <div id="sessMsgs" class="msgs"><div class="muted">还没有选中的会话。左边点一条，或点「+ 新会话」开一条。</div></div>
+          <!-- 指令模板 chips（第六十五批补④）：与工作台共用同一份模板，「＋存」收这条输入框的内容，
+               点模板名填进来——会话页是主要入口，模板不只在工台上才有 -->
+          <div class="tplrow" id="sPromptTpls"></div>
+          <div class="askrow">
+            <textarea id="sPrompt" rows="3"
+              placeholder="接着往下问（回车发送 · Shift+回车换行）"
+              title="接着这个会话往下问。平台会自动把工作区记忆 + 本会话较早对话的摘要 + 最近几轮原文一起带给 Agent，所以不必每次重述背景。回车＝直接发送，Shift+回车＝换行。"></textarea>
+            <button id="sAsk" class="primary" title="发问：会作为一条真实任务执行，跑完结果回到这里；执行过程就在下方「任务」那块，不用另外找菜单。回车也能发，Shift+回车是换行">提问</button>
+          </div>
+          <!-- 会话这一问也能贴图（第三十五批）：格子由 app.js 的 makeAttBox 填，口径与工作台那套同源 -->
+          <div id="attS"></div>
+          <!-- 会话这一问的附加可读目录：与工作台那套同源（同一份名单，全局生效） -->
+          <div id="rdS"></div>
+          <div id="sessErr" class="err" hidden></div>
+        </div>
+
+        <!-- 右边这一格是「一个抽屉、两个内容」：记忆与文件共用同一个位置，默认都收起（只剩竖标签条），
+             点哪个展开哪个、另一个自动收起——一屏只看一个，中间正文与轮次才腾得出宽度。 -->
+        <div class="sidecol" id="sideCol">
+          <aside class="card side" id="memSide">
+            <div class="pbody">
+              <h2>记忆<span class="hgrp"><button id="memFold" class="ghost mini"
+                title="收成右边一条竖标签，中间的会话区随之变宽。收起不删任何东西：下面这几层照旧会带给 Agent，点标签随时摊开">收起</button
+                ><button id="memEdit" class="ghost mini"
+                title="平台压得不准时，可以直接改写这条会话的摘要">编辑摘要</button></span></h2>
+              <div class="hint" title="「工作区记忆」是你自己写的、平台永不自动改；「会话摘要」由免费网关滚动压缩；「最近对话原文」逐字带上，不受压缩失真影响。">
+                下次提问实际会带上下面这几层，每层带不带、各占多少字都标在行上。</div>
+              <div id="memPanel" class="memPanel"></div>
+            </div>
+          </aside>
+          <aside class="card side" id="fileSide">
+            <div class="pbody">
+              <h2>文件<span class="hgrp"><button id="fileFold" class="ghost mini"
+                title="收成右边一条竖标签，左边的轮次与详情随之变宽。收起不删任何东西：Agent 改了什么照样在「这一轮的过程 → 改动文件」里">收起</button
+                ><span class="segv" role="group" aria-label="文件视图切换"
+                ><button id="fsViewTree" class="mini on"
+                  title="按目录一层层看：点文件夹逐级展开，适合找某个文件在哪儿">目录树</button
+                ><button id="fsViewFlat" class="mini"
+                  title="像 IDEA 那样按版本状态分组：「更改」＝已纳入版本管理、可以直接提交；「未进行版本管理」＝还没加入 VCS。组头一个框勾整组，不用逐层展开文件夹">改动清单</button
+                ></span
+                ><button id="fsRefresh" class="ghost mini"
+                title="重新读一次当前选中目录（只列名字和大小，不读文件正文）。树上的状态色有一张 30 秒的快照，在 IDE 里刚改的文件颜色没跟上时点这枚——它连版本状态一起重问。">刷新</button></span></h2>
+              <!-- 第五十二批①：这一整屏说明默认<b>整块收起</b>，只留上面这条窄横条（「说明」＋路径＋仓库标签）。
+                   点「说明」才摊开下面这块：两行提示、完整路径、仓库标签与三枚动作、图例行。
+                   横条上那枚仓库标签照旧能点开磁盘目录；展开后横条上的路径与标签让位给下面那块（同一件事不摆两份）。
+                   展开档记在 localStorage（ah.fsHead），下次开界面还是这个样子。 -->
+              <div class="fsbar" id="fsBar">
+                <button type="button" id="fsHeadBtn" class="ghost mini fsheadbtn" aria-expanded="false"
+                  aria-controls="fsHead"
+                  title="展开/收起这一屏说明：这个目录的路径、仓库标签与三枚动作图标、状态色与图标的含义">说明</button>
+                <span class="fsp barpath" id="fsBarPath">（还没选中工作区）</span>
+                <span class="barvcs" id="fsBarVcs"></span>
+              </div>
+              <div class="fshead" id="fsHead" hidden>
+                <div class="hint" id="fsHint" title="改动对比不看这里的实时内容，看的是这一轮自己那份 diff 交付物（「这一轮的过程 → 改动文件」）；这里只列名字和大小，不读文件正文。">
+                  跟着上面选中的<b>工作区</b>走：展开文件夹看有没有你要的文件，再回会话里问。</div>
+                <div class="fsp" id="fsPath">（还没选中工作区）</div>
+                <!-- 第二十六批：这个目录自己就是仓库根时（git/svn），标识与动作挂在头部这一行。
+                     以前只有「子目录自己是仓库根」才标（容器目录那种），根就是仓库的工作区整棵树一个标识都没有，
+                     也点不到切分支 / 更新——svn 工作副本更是一个字都不提。 -->
+                <div class="fsroot" id="fsRootVcs" hidden></div>
+                <!-- 图例（第五十批改成默认收起）：这屏说明只在「要对一下颜色/图标」时才用得上，
+                     常显既占掉小半屏，窄栏里还会被挤成竖字（量到每段文字只剩 11px 宽＝一个字）。
+                     收起时只留一枚「图例」按钮，按钮文字与 aria-expanded 就是状态；展开后每条一行。
+                     六个状态六档色：「新」（还没进版本管理，要先加入 VCS）和「增」（已加入待提交）
+                     分属两档颜色——这两件事下一步动作不同，绝不能同色。 -->
+                <div class="legendbar">
+                  <button type="button" id="fsLegendBtn" class="ghost mini legendbtn" aria-expanded="false"
+                    aria-controls="fsLegend" title="展开/收起说明：六档状态色，以及行末五枚图标各是做什么的">图例</button>
+                  <span class="muted small">状态色与行末图标的含义</span>
+                </div>
+                <div class="fslegend" id="fsLegend" hidden>
+                  <div class="lglist">
+                    <div class="lgi"><span class="vst vcs-modified">改</span>有修改未提交</div>
+                    <div class="lgi"><span class="vst vcs-added">增</span>已加入版本管理、待提交</div>
+                    <div class="lgi"><span class="vst vcs-untracked">新</span>还没加入版本管理（要先点「加入 VCS」）</div>
+                    <div class="lgi"><span class="vst vcs-deleted">删</span>已删除未提交</div>
+                    <div class="lgi"><span class="vst vcs-conflict">冲突</span>需先解决</div>
+                    <div class="lgi"><span class="vst vcs-renamed">改名</span>重命名未提交</div>
+                  </div>
+                  <div class="lglist" id="fsLegendActs"></div>
+                  <div class="lglist lgnote" id="fsLegendTail">（只标 git / svn 仓库里的路径；目录行上的数字是下面有几处改动）</div>
+                </div>
+              </div>
+              <div class="vcsbar" id="fsSelBar">
+                <span class="muted small" id="fsSelCount">已勾选 0 个文件</span>
+                <button id="fsSelClear" class="ghost mini" disabled title="清空文件树里的勾选（改动文件那一页的勾选是另一份，互不影响）">清空</button>
+                <button id="fsAdd" class="ghost mini" disabled
+                  title="只在本地把勾选里「还没加入版本管理」的文件登记进 git / svn（git add / svn add --parents）；不提交、不推送，也不碰别的文件">加入 VCS</button>
+                <button id="fsCommit" class="primary mini" disabled
+                  title="把文件树里勾选的、已经纳入版本管理的文件提交到它们各自的 git / svn 仓库；会先让你填提交说明并确认。还没加入 VCS 的文件不会被偷偷提交，逐条告诉你为什么">提交…</button>
+                <button id="fsDelUntracked" class="ghost mini" disabled
+                  title="只删「还没纳入版本管理」的文件：先勾选，点这里会列出逐条路径让你确认；删的是本地磁盘文件，不可恢复。目录、已纳入版本管理、被忽略规则挡住的一律不动">删未纳管…</button>
+              </div>
+              <div class="vcsbar" id="fsClipBar" hidden>
+                <span class="muted small" id="fsClipTxt">文件剪贴板：</span>
+                <button id="fsClipClear" class="ghost mini" title="清掉这一份（只清界面上记着的路径，盘上什么都没动）">清空</button>
+              </div>
+              <div id="fsTree" class="fsTree"></div>
+            </div>
+          </aside>
+          <div class="prail">
+            <button class="ptab" id="memTab"
+              title="展开「记忆」：下次提问实际会带上哪几层、各占多少字，全在这里。它与「文件」共用一个位置——点开这个，另一个就自动收起。">记忆</button>
+            <button class="ptab" id="fileTab"
+              title="展开「文件」：跟着上面选中的工作区列目录（只列名字和大小，不读正文）。它与「记忆」共用一个位置——点开这个，另一个就自动收起。">文件</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 会话页下面这一行两段：左＝这条会话跑过的轮次，右＝选中那一轮的过程与改动。
+           文件浏览已经并到上面那一格的抽屉里了（与记忆共用位置），所以这里不再给它留列。 -->
+      <!-- 「轮次」是界面对一次下发的叫法；磁盘与接口里它仍叫任务（t-xxxxxxxx），运行档案按任务号存 -->
+      <div class="split3">
+        <div class="card tasks">
+          <h2>轮次 <span class="muted small">（一次下发＝一轮；运行档案仍按任务号存，号在这一轮的行里）</span>
+            <span class="hgrp">
+              <button id="purgeBtn" class="ghost mini" title="只删已经结束的（成功/失败/已取消）轮次，连同它们的事件、指标、审批与运行档案目录；执行中与待审批的一条都不碰。工作区里 Agent 已写下的代码不会被回滚。">清理已结束</button>
+              <button id="refresh" class="ghost mini" title="立刻重新拉一次轮次列表与服务状态（界面每 3 秒也会自动刷新）">刷新</button>
+            </span>
+          </h2>
+          <div class="row">
+            <input id="q" type="search" placeholder="搜指令 / 轮次号（任务号）" title="按指令文字或轮次号（任务 id）过滤当前列表，纯前端过滤，不请求后端">
+            <select id="fstate" title="只看某种状态的轮次">
+              <option value="">全部状态</option>
+              <option value="running">执行中</option>
+              <option value="awaiting_approval">等待审批</option>
+              <option value="queued">排队中</option>
+              <option value="succeeded">成功</option>
+              <option value="failed">失败</option>
+              <option value="cancelled">已取消</option>
+            </select>
+          </div>
+          <div class="checks">
+            <label class="chk"><input type="checkbox" id="fSess" checked
+              title="默认只看上面那条会话跑出来的轮次（一个概念：一条会话＝一个连续对话，每次下发/追问是其中一轮）。取消勾选＝看全部轮次，跨工作区都能搜到">只看当前会话</label>
+            <label class="chk"><input type="checkbox" id="fSplit"
+              title="默认一次下发＝一行：串联的开发段/审查段、赛马的参赛席折进对应那一问里，点行上的「展开分段」看那一段（它的「同一问／删除／点开看它这一段」都在展开后的行里）。勾上＝老行为，每个分段各占一行">分段单列</label>
+            <span class="muted small" id="taskCount"></span>
+          </div>
+          <div id="taskList"></div>
+        </div>
+        <div class="card detail">
+          <h2 id="detailTitle">这一轮的过程</h2>
+          <div id="detail" class="muted">点击左边一轮，看它的实时时间线、改动文件、运行指标与运行档案。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------------- 工作区 ---------------- -->
+    <section class="view" id="v-workspaces" hidden>
+      <section class="card">
+        <h2>全局记忆
+          <span class="hgrp">
+            <button id="gmMd" class="ghost mini" title="查看态按 Markdown 排版（标题/列表/表格/代码块都排好，不再是一堆 # 和竖线）；点「改原文」回到文本框，两边是同一段文字，保存的仍是原文">用 MD 看</button>
+            <button id="gmImport" class="ghost mini" title="从本机一个文本文件读进来（别的工具导出的规范、AGENTS.md、团队公约都行）：只填进下面这个框，你看过再点保存，不是直接改库">从文件导入</button>
+            <button id="gmSave" class="primary mini" title="保存后，这个平台上每一条任务都会带上这段文字（排在项目说明与工作区记忆之前）">保存</button>
+          </span>
+        </h2>
+        <div class="hint">概念层级是 <b>工作区 › 会话 › 轮次（任务）</b>；全局记忆在这一层之外——
+          跨所有工作区都成立的公约数（回答口径、代码规范、不许碰什么）。它跟「工作区记忆」分开存、分开改，两边都会带进上下文。</div>
+        <div class="row" style="gap:10px;align-items:center">
+          <span id="gmState" class="sttxt off">读取中</span>
+          <span class="muted small" id="gmMeta"></span>
+        </div>
+        <textarea id="gmBox" rows="5" style="width:100%;margin-top:6px"
+          title="写什么都行，越短越稳（预算之内才带得全）。留空保存＝清空全局记忆"></textarea>
+        <div id="gmView" class="memview" hidden></div>
+        <div class="hint" id="gmHint"></div>
+      </section>
+
+      <section class="card">
+        <h2>工作区
+          <span class="hgrp">
+            <button id="wsAdd" class="primary mini" title="把一个新目录登记进工作区列表：给名字和路径即可，之后所有任务都能直接选它">+ 添加工作区</button>
+            <button id="wsStat" class="ghost mini" title="对每个工作区重新做一次体检（是否 git 仓库、分支、有没有未提交改动）">重新体检</button>
+          </span>
+        </h2>
+        <div class="hint">工作区＝你登记过的工程目录。下发任务时直接选名字，不用每次翻文件夹；
+          被任务用过会自动排到最前面。删掉工作区只是从列表移除，<b>不会动磁盘上的文件</b>。</div>
+        <div id="wsList" class="wsgrid"></div>
+      </section>
+    </section>
+
+    <!-- ---------------- Agents ---------------- -->
+    <section class="view" id="v-agents" hidden>
+      <section class="card">
+        <h2>Agent 注册表 <span class="muted small">来自 config/agents.yaml · 手改文件要重启才生效，走「集成」页接入的会当场热加载</span></h2>
+        <div class="hint">绿点＝命令或网关可用，红点＝找不到入口，灰点＝已停用（点这一行的「启用」就回来）。
+          「只读档 / 写档」是界面那个勾选真正落到 CLI 上的参数，代码不认具体厂商。</div>
+        <div id="agentsTable"></div>
+      </section>
+    </section>
+
+    <!-- ---------------- 集成中心 ---------------- -->
+    <section class="view" id="v-integrations" hidden>
+      <section class="card">
+        <h2>集成中心 <span class="muted small" id="igMeta">读取中</span>
+          <span class="hgrp">
+            <input id="igQ" class="mini" type="text" placeholder="按名字/命令过滤，如 opencode" style="width:200px"
+              title="只过滤这一页的名单，不动任何配置">
+            <button id="igAllOn" class="ghost mini" title="只看还没接进来、且这一页判定能接的那些">只看可接</button>
+            <button id="igRefresh" class="ghost mini" title="重新在本机探测一遍命令与版本（默认 60 秒内用缓存，因为读一次版本号要起一个子进程）">重新探测</button>
+            <button id="igUpd" class="ghost mini" title="现在就问一遍更新源每个包的最新版号（每个包一个 GET，只问 version 字段）。平台不下载、不安装、不执行任何命令——卡里那行更新命令是给你复制到终端自己跑的。">查更新</button>
+          </span>
+        </h2>
+        <div class="hint">这一页的名单是<b>打进 jar 的静态数据</b>（不联网、不自动更新），来源与核对日期见标题右边。
+          每张卡里都是从同一批字段长出来的同样几步，照着走完就能用：
+          <b>装（复制官方安装命令，自己到终端跑）→ 回这一页点「重新探测」→ 在终端里打开它自己的 CLI 登录 → 预览要写进 <code>config/agents.yaml</code> 的那几行 → 点「确认写入并热加载」（不用重启）→ 在会话页的下拉里选它</b>。
+          平台<b>不会替你下载、安装或执行任何第三方命令</b>，也<b>不去试你登录了没有</b>（登录态在它自己的账号目录里，起一次 ACP 握手就得动你的额度）：
+          所以「登录」那一步的圆圈<b>永远是空的、不会给你打勾</b>，它也不挡后面的路——先接后登、先登后接都使得，做没做由你自己确认。
+          最上面那一区收的是<b>讲 ACP、没踩平台红线、而且个人能登录</b>的那几家（个人免费档 / 要付费订阅 / 只能自带 API key 三种都用彩色药丸标出来，不做优劣排序——白嫖政策随时在变，本平台不替谁猜）；
+          个人登录档没核实到的另放一区，名单里其余那些折在最后，过滤框里输入名字照样能翻出来。
+          写入前会先备份原文件，解析失败当场退回原文。<br>
+          <b>版本检测</b>：卡片头上那颗彩色药丸是「这一家装的版本新不新」——平台按后台定时（默认 12 小时）或你点「查更新」，
+          对<b>名单里登记过更新源</b>的那几家发一个 <code>GET 更新源/包名/latest</code>，只读回包的 <code>version</code> 字段，然后和本机 <code>--version</code> 探到的号比。<b>不下载、不安装、不执行</b>：
+          要升就把卡里那行命令复制到终端自己跑。<b>没登记更新源的照样显示「没登记更新源」而不是「已是最新」</b>——npm 上同名的东西未必是它（opencode 正是这种），猜包名会问出一家不相干的包；
+          本机版本号读不出数字的也只显示读不出，不编一个号来比。哪一档为什么没值，写在那一行的下面一行。</div>
+        <div class="row" style="gap:10px;align-items:center">
+          <span id="igState" class="sttxt off">读取中</span>
+          <span class="muted small" id="igCount"></span>
+        </div>
+        <div class="muted small" id="igUpdNote" title="查更新这一路的口径：谁被问了、多久问一次、问的是哪个源"></div>
+        <div id="igList"></div>
+      </section>
+    </section>
+
+    <!-- ---------------- 审批 ---------------- -->
+    <section class="view" id="v-approvals" hidden>
+      <section class="card">
+        <h2>审批中心 <span id="apCount2" class="badge" hidden>0</span></h2>
+        <div class="hint">Agent 想做敏感操作（写文件、执行命令）时会停在这里等你，<b><span id="apTimeout">—</span></b> 秒内无人处理自动拒绝（不留僵尸任务）。
+          这是安全闸门按设计拦的，不是故障；每次批准/拒绝都会写进那条任务的时间线。<br>
+          怕错过：请求一到桌面会弹一条，到点前 <b><span id="apLead">—</span></b> 秒再追一条（正文里写明还剩几秒），真到点了自动拒绝也会补一条告诉你结局。
+          通道开没开、上一条发出去了没有，看下面那条「桌面通知」状态栏。<br>
+          选「始终允许」这一档，平台按<b>这个工作区 + 这个工具 + 是否写档</b>记住放行，之后这个工作区里的同类操作不再打扰你——
+          必须由平台记，因为每条任务都会新起一个 Agent 子进程，它自己那份授权随进程结束就没了。
+          有一道不随授权放过的：Agent 报上来的路径要是磁盘上根本不存在（模型现编的），仍然会弹给你看。
+          注意平台记的这份<b>不会转告给 Agent 自己</b>：命中时回给它的是「这一次允许」，否则它会在自己家里另记一条，
+          那条这里看不见、撤销也管不到，还会在同一轮里把下一条请求就地自答出竞态（实测崩过一次：t-61811704）。
+          记了哪几条、各自自动放行过几次、怎么撤销，看下面「已记住的始终允许」。
+        </div>
+        <div id="approvals" class="muted">暂无待审批请求</div>
+        <h3 class="sec">已记住的始终允许</h3>
+        <div id="apGrants" class="muted"></div>
+        <h3 class="sec">最近处置</h3>
+        <div id="approvalsHistory"></div>
+      </section>
+    </section>
+
+    <!-- ---------------- 模型平台（第七十批） ---------------- -->
+    <section class="view" id="v-providers" hidden>
+      <section class="card">
+        <h2>模型平台 <span class="muted small" id="pvMeta"></span>
+          <span class="hgrp">
+            <button id="pvAdd" class="ghost mini" title="登记一个新的大模型平台（OpenAI 兼容口）：base-url 一般以 /v1 结尾，key 内联或指一份纯文本文件，模型清单可以手动填也可以点「拉取模型」从平台的 /models 读回来">新增平台</button>
+          </span>
+        </h2>
+        <div class="hint">
+          这里管的是「对话打向哪里」。<b>平台才是模型的真相源</b>：部署到别处时本机 8317 网关不一定在，
+          把常用的 OpenAI 兼容平台登记在这里，下发选 Agent 时就能按「平台 → 模型」两级点名，请求直接打向那个平台。
+          内置的<b>本机 llmGateway</b>（config/agenthub.yaml 的 gateway.*）只是可选平台之一；
+          <b>默认平台</b>（不点名模型时打向哪家）可在任意一家上点「设为默认」切换（providers.yaml 根键 default:）。
+          一条平台 = <b>base-url + key + 模型 id 名单</b>，登记在 <code>config/providers.yaml</code>。
+          通道接平台两条路：<b>这里点「生成对话通道」</b>（写一条 OPENAI_COMPAT 通道进 agents.yaml 并热加载，会话页下拉里马上能选），
+          或手改 agents.yaml 给已有通道加 <code>provider: &lt;id&gt;</code>（只有平台自己发 HTTP 的通道认绑定；CLI/ACP 的模型是它自己生态的名字）。
+          平台与名单<b>即时生效</b>，不用重启。
+        </div>
+        <div id="pvList"></div>
+      </section>
+    </section>
+
+    <!-- 模型平台编辑弹层 -->
+    <div id="pvModal" class="modal" hidden>
+      <div class="modal-box">
+        <div class="modal-head">
+          <b id="pvModalTitle">新增模型平台</b>
+          <button class="ghost mini" id="pvClose">×</button>
+        </div>
+        <div class="modal-body">
+          <label class="fld">id <input id="pvId" class="mini" type="text" placeholder="小写字母/数字/短横线，如 siliconflow" title="通道绑定与接口路径都用它；default 是本机 llmGateway 的保留名"></label>
+          <label class="fld">名称 <input id="pvName" class="mini" type="text" placeholder="显示名，如 硅基流动"></label>
+          <label class="fld">Base URL <input id="pvBase" class="mini" type="text" placeholder="https://api.siliconflow.cn/v1" title="OpenAI 兼容口，一般以 /v1 结尾；不要带 /chat/completions"></label>
+          <label class="fld">Key（内联） <input id="pvKey" class="mini" type="password" placeholder="sk-...；编辑时留空＝保留原值" title="写在本机 providers.yaml 里，不出机器。也可以不填这里，改用下面的 key-file"></label>
+          <label class="fld">Key 文件 <input id="pvKeyFile" class="mini" type="text" placeholder="纯文本，首行即 key；内联 key 优先"></label>
+          <label class="fld">默认模型 <input id="pvModel" class="mini" type="text" placeholder="不点名模型时用它；留空则下发时必须点名"></label>
+          <label class="fld">模型清单（一行一个，可先空着用「拉取模型」回填）
+            <textarea id="pvModels" class="mini" rows="5" placeholder="deepseek-v3&#10;qwen3-max"></textarea></label>
+          <label class="fld">备注 <input id="pvNote" class="mini" type="text" placeholder="给以后的自己看"></label>
+          <label class="chk"><input id="pvEnabled" type="checkbox" checked> 启用（停用后绑定它的通道健康显示 OFF，但配置保留）</label>
+          <div id="pvErr" class="hint" style="color:var(--bad,#e05252)" hidden></div>
+        </div>
+        <div class="modal-foot">
+          <button class="ghost mini" id="pvCancel">取消</button>
+          <button id="pvSave" class="primary mini">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------------- 指标 ---------------- -->
+    <!-- ---------------- 工具箱 ---------------- -->
+    <section class="view" id="v-tools" hidden>
+      <div class="toolsgrid">
+        <div class="box tlcard">
+          <h2>JSON 格式化 / 校验</h2>
+          <textarea id="tlJsonIn" rows="7" spellcheck="false"
+            placeholder="粘 JSON 进来：格式化（2 空格缩进）、压缩、或只校验合法性"></textarea>
+          <div class="hgrp" style="margin:6px 0">
+            <button id="tlJsonFmt" class="ghost mini">格式化</button>
+            <button id="tlJsonMin" class="ghost mini">压缩</button>
+            <button id="tlJsonChk" class="ghost mini">只校验</button>
+            <button id="tlJsonCopy" class="ghost mini" title="把上面输出框的内容复制到剪贴板">复制结果</button>
+          </div>
+          <div class="muted small" id="tlJsonMsg"></div>
+          <textarea id="tlJsonOut" rows="7" spellcheck="false" readonly
+            placeholder="结果出现在这里（可直接改）"></textarea>
+        </div>
+        <div class="box tlcard">
+          <h2>正则测试</h2>
+          <div class="hgrp" style="margin:4px 0">
+            <span class="muted small">/</span><input id="tlRePat" class="mini" style="flex:1" spellcheck="false"
+              placeholder="正则表达式，如 ^t_hcgl.*\.sql$"><span class="muted small">/</span>
+            <input id="tlReFlags" class="mini" style="width:52px" value="g" spellcheck="false"
+              title="标志字母：g 全部 / i 忽略大小写 / m 多行，可组合">
+          </div>
+          <textarea id="tlReText" rows="6" spellcheck="false" placeholder="要测试的多行文本"></textarea>
+          <div class="hgrp" style="margin:6px 0">
+            <button id="tlReRun" class="ghost mini">测试</button>
+            <span class="muted small" id="tlReMsg"></span>
+          </div>
+          <div id="tlReOut" class="muted small" style="white-space:pre-wrap"></div>
+        </div>
+        <div class="box tlcard">
+          <h2>HTTP 接口自测 <span class="muted small">（限本机/内网地址）</span></h2>
+          <div class="hgrp" style="margin:4px 0">
+            <select id="tlHttpMethod" class="mini">
+              <option>GET</option><option>POST</option><option>PUT</option>
+              <option>DELETE</option><option>PATCH</option><option>HEAD</option>
+            </select>
+            <input id="tlHttpUrl" class="mini" style="flex:1" spellcheck="false"
+              placeholder="http://localhost:8080/xxx/yyy" title="只放行本机与内网地址（10. / 172.16-31. / 192.168. / .local），平台不做公网出口">
+          </div>
+          <textarea id="tlHttpHeaders" rows="2" spellcheck="false"
+            placeholder="请求头，每行一个：Content-Type: application/json"></textarea>
+          <textarea id="tlHttpBody" rows="3" spellcheck="false"
+            placeholder="请求体（GET/HEAD 时忽略）"></textarea>
+          <div class="hgrp" style="margin:6px 0">
+            <button id="tlHttpSend" class="ghost mini">发送</button>
+            <span class="muted small" id="tlHttpMsg"></span>
+          </div>
+          <pre id="tlHttpOut" class="muted small" style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
+        </div>
+        <div class="box tlcard">
+          <h2>命令与服务 <span class="muted small" id="tlSvcWs"></span></h2>
+          <div class="hint small">按工作区保存的服务命令（启动/停止/看日志）与一次性命令。服务是你自己配的长驻命令
+            （如 mvn spring-boot:run、java -jar），平台负责拉起、收日志、停止（含子进程树）；一次性命令限时 600 秒。</div>
+          <div id="tlSvcList" style="margin:6px 0"></div>
+          <div class="hgrp" style="margin:4px 0">
+            <input id="tlSvcName" class="mini" style="width:120px" placeholder="服务名"
+              title="一个看得懂的名字，如 后台服务"><input id="tlSvcCmd" class="mini" style="flex:1" spellcheck="false"
+              placeholder="完整命令，如 mvn spring-boot:run 或 java -jar app.jar">
+            <button id="tlSvcAdd" class="ghost mini" title="加进这个工作区的服务名单（保存在平台数据目录，按工作区区分）；点服务行上的「改」会变成保存修改">添加</button>
+          </div>
+          <!-- 常用命令（第六十六批，用户点单）：点一下填进一次性命令框；目录下拉选在哪跑（默认当前落点） -->
+          <!-- 常用命令（第六十六批；补：按类型分组下拉+加 SVN——用户点单「每种类型做成下拉」）。
+               选中即填进命令框，下拉自动弹回「类型名」好再选别的 -->
+          <div class="hgrp" style="margin:6px 0 2px;align-items:center">
+            <span class="muted small">常用：</span>
+            <select id="tlQGit" class="mini" title="常用 git 命令：选中一条填进命令框"><option value="">git …</option></select>
+            <select id="tlQMvn" class="mini" title="常用 maven 命令：选中一条填进命令框"><option value="">maven …</option></select>
+            <select id="tlQSvn" class="mini" title="常用 svn 命令：选中一条填进命令框（svn 命令要跑在 svn 工作副本里）"><option value="">svn …</option></select>
+          </div>
+          <div class="hgrp" style="margin:4px 0">
+            <span class="muted small">目录</span>
+            <select id="tlRunWs" class="mini" style="max-width:220px"
+              title="命令在哪个工作区里跑：默认当前落点，也可以选已登记的其它工作区"></select>
+            <select id="tlRunSub" class="mini" style="max-width:220px"
+              title="再选该工作区下的子目录：maven 项目在 unifiedvisit 这一层，跑到那一层 mvn 才找得到 pom"></select>
+          </div>
+          <div class="hgrp" style="margin:4px 0">
+            <input id="tlRunCmd" class="mini" style="flex:1" spellcheck="false"
+              placeholder="一次性命令（在所选目录里跑，600 秒上限），点上面「常用」一条直接填进来">
+            <button id="tlRunGo" class="ghost mini" title="在所选目录里跑一次，输出在下面">运行</button>
+          </div>
+          <pre id="tlSvcOut" class="muted small" style="white-space:pre-wrap;max-height:280px;overflow:auto"></pre>
+        </div>
+        <div class="box tlcard">
+          <h2>两文件对比 <span class="muted small">（任意两份，不限同仓库、不限类型）</span></h2>
+          <div class="hint small">左边/右边各填一份文件的完整路径（.class 会自动按反编译产物参与）。也可以在目录树里右键文件选
+            「对比：把这份记当左边」→ 再右键另一份选「与刚记的那份比」；同一文件的历史版本要互比，去提交历史弹层里点文件行的「记为左版」。</div>
+          <input id="tlCmpA" class="mini" style="width:100%" spellcheck="false"
+            placeholder="左边文件完整路径，如 D:\git\cms-zhaoshang\unifiedvisit\src\main\java\...\Foo.java">
+          <input id="tlCmpB" class="mini" style="width:100%;margin:6px 0" spellcheck="false"
+            placeholder="右边文件完整路径">
+          <div class="hgrp">
+            <button id="tlCmpGo" class="ghost mini">对比</button>
+            <button id="tlCmpSwap" class="ghost mini" title="左右互换">互换</button>
+            <span class="muted small" id="tlCmpMsg"></span>
+          </div>
+        </div>
+        <div class="box tlcard">
+          <h2>MCP 接入 <span class="muted small">（把平台能力挂给其它 AI 工具）</span></h2>
+          <div class="hint small">平台自带一个 MCP server（stdio，随平台目录发布，零依赖 Node 脚本）：把下面的配置粘进任何支持
+            MCP 的工具（ZCode / Claude Desktop / CodeBuddy …）的 mcpServers 配置里，就能在那些工具里直接用平台的
+            搜文件、找定义、读文件（带围栏）、反编译 class、看未提交改动这些能力。<b>只读</b>——写文件、跑命令、提交这些不开放；
+            使用时平台要在运行（脚本只是桥，能力都在 127.0.0.1:8321 这一边）。</div>
+          <pre id="tlMcpCfg" class="muted small" style="white-space:pre-wrap;background:var(--hover);padding:8px;border-radius:6px"></pre>
+          <div class="hgrp">
+            <button id="tlMcpCopy" class="ghost mini">复制配置</button>
+            <button id="tlMcpProbe" class="ghost mini" title="启动一次 MCP 脚本问一遍工具清单，确认链路可用（不进平台日志）">自检</button>
+            <span class="muted small" id="tlMcpMsg"></span>
+          </div>
+        </div>
+        <div class="box tlcard">
+          <h2>MCP 管理 <span class="muted small">（把第三方 MCP 集中登记，下发到各家 CLI）</span></h2>
+          <div class="hint small">claude-code / qoder / zcode 这些通道干活的工具来自它们各自的 mcpServers 配置——这里登记一份，
+            勾选下发到多家，不用挨个改配置文件。写入前整份备份（runtime\data\mcp\），只动 mcpServers 键，临时文件原子替换；
+            codex 是 TOML 本批不下发。下发=改你 CLI 的配置文件，确认清单后才动手。</div>
+          <div id="tlMcList" style="margin:6px 0"></div>
+          <div class="hint small" style="margin-top:8px">登记用 JSON（像旁边「MCP 接入」那张卡一样贴配置）：认三种形状——
+            各家配置文件原样的 <code>{"mcpServers":{...}}</code>、没包一层的 <code>{"名字":{command,args}}</code>、或登记数组。
+            贴进来点「导入登记」即可，同名＝更新，一条坏不影响其余。</div>
+          <textarea id="tlMcJson" rows="9" spellcheck="false" style="width:100%"></textarea>
+          <div class="hgrp" style="margin:6px 0">
+            <button id="tlMcImport" class="ghost mini" title="解析上面这段 JSON，逐条登记（同名＝更新）">导入登记</button>
+            <button id="tlMcFill" class="ghost mini" title="把当前已登记的清单填回上面（mcpServers 格式，改完再导入）">填回当前</button>
+            <span class="muted small" id="tlMcSaveMsg"></span>
+          </div>
+          <div id="tlMcDeploy" hidden style="margin:8px 0;border-top:1px solid var(--line);padding-top:8px">
+            <div class="muted small" id="tlMcDeployTitle" style="margin-bottom:4px"></div>
+            <div id="tlMcDeployTargets"></div>
+            <div class="hgrp" style="margin-top:6px">
+              <button id="tlMcDeployGo" class="ghost mini">确认下发</button>
+              <button id="tlMcDeployCancel" class="ghost mini">取消</button>
+              <span class="muted small" id="tlMcDeployMsg"></span>
+            </div>
+          </div>
+          <div class="muted small" id="tlMcMsg" style="margin-top:4px"></div>
+        </div>
+        <div class="box tlcard">
+          <h2>手机访问 <span class="muted small">（局域网里用手机看工作区、发指令）</span></h2>
+          <div class="hint small">把下面的地址复制发到手机（微信/短信都行），手机在<b>同一个 WiFi</b> 里打开就能像在电脑前一样看工作区、
+            会话、轮次并下发指令。地址里带着访问令牌，它是唯一闸门——<b>只在家里/可信网络开</b>，公司网络别开。
+            用完不用了：把 config\agenthub.yaml 里那条开关删掉重启，一切回到只监听本机。</div>
+          <div class="hint small" style="border-top:1px solid var(--line);padding-top:6px"><b>电脑和手机不在一个地方？</b>什么都不用装：
+            保持 <b>Cloudflare 隧道</b>跑着就行（<code>D:\ah_tools\cloudflared\</code> 下的启停脚本会自动读当前端口建隧道，开机自启也跟着），
+            下面出现的 <b>https://…trycloudflare.com</b> 地址就是公网地址——在外面 4G/5G 直接打开，纯血鸿蒙的浏览器也行。
+            快速隧道的地址随重启会变，变了以这条卡里显示的最新地址为准；地址里的令牌仍然是闸门。</div>
+          <div id="tlLanBody" class="muted small" style="margin-top:6px">读取中…</div>
+        </div>
+      </div>
+    </section>
+    <!-- ---------------- 技能库（第六十二批） ---------------- -->
+    <section class="view" id="v-skills" hidden>
+      <section class="card">
+        <h2>技能库 <span class="muted small" id="skMeta">读取中</span>
+          <span class="hgrp">
+            <button id="skAdd" class="primary mini" title="新建一份技能：写名字、一句话描述和 SKILL.md 正文；保存后每条任务都会带上它的目录行">+ 新建技能</button>
+            <button id="skImport" class="ghost mini" title="从本机一个 SKILL.md / 文本文件读进来：只填进编辑框，你看过再点保存，不是直接入库">从文件导入</button>
+            <button id="skRefresh" class="ghost mini" title="重新拉一遍技能名单（手改过 runtime/data/skills/ 目录或 config/skills.yaml 后点这个）">刷新</button>
+          </span>
+        </h2>
+        <div class="hint">技能＝一份 <b>SKILL.md</b> 方法论说明（怎么审一段代码、怎么写周报、团队发布流程……），登记在平台上、<b>跟用哪家 Agent 无关</b>——
+          这是它跟 MCP 的分工：MCP 发的是真工具，技能发的是做事方法。每条任务只带「可用技能目录」（名字 + 一句话描述 + SKILL.md 路径，
+          预算 <b><span id="skBudget">—</span></b> 字单独设限，agent 的新问题不会被几十份全文挤掉）；
+          agent 判定某条适用时<b>自己用读文件工具读全文再动手</b>。读的路径在工作区之外，平台已经放行：
+          ACP 通道（qoder / opencode / codex / deveco / codebuddy…）由平台文件桥代读，CLI 通道（claude-code / qoder-cli / zcode）随 <code>--add-dir</code> 带上。
+          没有读文件工具的通道目录照样带，目录里写明了「读不了就明说，别凭描述编」。</div>
+        <div class="row" style="gap:10px;align-items:center">
+          <span id="skState" class="sttxt off">读取中</span>
+          <span class="muted small" id="skCount"></span>
+        </div>
+        <div id="skEditor" hidden style="margin-top:10px"></div>
+        <div id="skList" class="wsgrid" style="margin-top:10px"></div>
+      </section>
+      <!-- ---------------- 技能市场（第六十六批） ---------------- -->
+      <section class="card">
+        <h2>技能市场 <span class="muted small" id="mkMeta">读取中</span>
+          <span class="hgrp">
+            <button id="mkRefresh" class="ghost mini" title="向 GitHub API 问一遍名单里每家仓库的星标/描述/最近推送；问不成退回静态名单，不影响使用">刷新在线目录</button>
+          </span>
+        </h2>
+        <div class="hint">第三方技能的通用形态是「托管在 GitHub 仓库里、含 <b>SKILL.md</b> 的文件夹」——WorkBuddy / DSH 这类技能市场，下层装的东西也是它
+          （WorkBuddy 的市场列表没有公开 API，接不了；但 GitHub 上的技能仓库都能接）。点<b>浏览技能</b>：平台 git 浅克隆整个仓库（缓存在
+          runtime/data/skills-market/repos/），扫出所有含 SKILL.md 的目录，勾选安装——选中目录<b>整棵复制</b>进技能库（SKILL.md + 脚本、参考文件等附属文件都带上），
+          登记之后跟手写的技能同一待遇。平台只复制文件，<b>不执行仓库里的任何脚本</b>。</div>
+        <div class="row" style="gap:8px;align-items:center;margin-top:6px">
+          <input id="mkRepo" class="mini" style="width:340px" placeholder="GitHub 仓库：owner/repo 或完整 https 地址" spellcheck="false">
+          <button id="mkAdd" class="primary mini" title="把一个 GitHub 技能仓库加进名单（内置精选之外自己扩充）">添加仓库</button>
+          <span class="muted small">只对接 GitHub；内置名单之外自己加，移除只删名单与克隆缓存，已装的技能不受影响</span>
+        </div>
+        <div id="mkList" class="wsgrid" style="margin-top:10px"></div>
+      </section>
+    </section>
+    <!-- ---------------- 任务看板（第六十批，F） ---------------- -->
+    <section class="view" id="v-board" hidden>
+      <section class="card">
+        <h2>任务看板 <button id="boardRefresh" class="ghost mini" title="重新拉任务列表（数据就是 /api/tasks 最近 300 轮）">刷新</button>
+          <span class="muted small" id="boardStat"></span></h2>
+        <div class="hint">手上几条活、各自什么状态一眼可见：任务列表按状态分列（最近 300 轮），15 秒自动刷新，点卡片跳到会话页对应的轮次。
+          跑长任务时卡片上有「正在干什么」的一行小字（来自最新事件）。</div>
+        <div class="boardgrid" id="boardGrid"></div>
+      </section>
+    </section>
+    <section class="view" id="v-metrics" hidden>
+      <section class="card">
+        <h2>运行指标 <button id="metricRefresh" class="ghost mini" title="重新统计最近任务的成功率、耗时分位与成本（数据来自 runtime/data/agenthub.db 的 metrics 表）">重算</button></h2>
+        <div class="hint">每个任务的关键指标都落盘：排队等待、执行耗时、首字延迟、token、成本、退出码、HTTP 状态、stdout/stderr 字节数、协议帧数、审批等待。
+          原始输入输出在 runtime/data/tasks/任务id/ 里（argv / prompt / stdout / stderr / frames / events / result / meta）。</div>
+        <div id="metricBody" class="muted">加载中…</div>
+      </section>
+    </section>
+
+    <!-- ---------------- 帮助 ---------------- -->
+    <section class="view" id="v-help" hidden>
+      <section class="card">
+        <h2>30 秒上手</h2>
+        <ol class="steps">
+          <li><b>登记工作区</b>：左侧「工作区 → + 添加工作区」，把你常改的工程选进来（一次就好）。</li>
+          <li><b>下指令</b>：「工作台」里写清楚要什么，选工作区，点「开新会话并下发」——这一条指令就是<b>在该工作区开一条新会话的第一轮</b>（0.9.2 起界面只有一个概念：会话；点完直接落进那条会话，不用自己去找）。不确定交给谁就留空让平台自动路由。</li>
+          <li><b>决定权限</b>：只想听方案就别勾「允许改文件」；要它真改代码才勾，改完会有 diff 交付物。</li>
+          <li><b>盯过程</b>：「会话」页下面那一行看时间线（实时，含思考、调了哪些工具、派没派子 Agent、已经跑了多久、多久没吐字，还有「目录上下文」那条写明这次真带了哪个目录、几个文件、多少字符）；Agent 申请敏感操作时去「审批」页放行或拒绝。不想盯着网页也行——一轮跑到终态、审批到达、快到点（默认剩 10 秒）都会弹 Windows 桌面通知，审批页顶部那条状态栏恒显「开/关、走哪条通道、上一条发出去了没有」，旁边有「发一条测试通知」可当场验。只调 <code>config/agenthub.yaml</code> 的 <code>notify.*</code>，不装任何东西。</li>
+          <li><b>收交付物</b>：详情页「改动文件」页签列出这次动了哪几个文件、每个文件加了/删了几行，点开就是左右并排的对比；「运行档案」页签里还有原始 diff 全文，旁边两个按钮——「预检：能不能干净落地」只跑 <code>git apply --check</code>，一个字都不写；预检过了才会露出「确认写入工作区」，那一下才 <code>git apply</code>（不 add、不 commit）。不想点按钮也照样能复制 diff 自己 <code>git apply</code>。</li>
+          <li><b>想让它自己审一遍</b>：工作台勾「开发完自动审查」——开发段跑完平台自动再起<b>审查段</b>（固定只读，只出「结论 / 具体问题 / 修改建议」），两段结论并成一份挂在同一条任务里。哪一段不满意点那一段的「只重跑这一段」，另一段的产出与时间线不动；审查段用哪家可在下拉里点名（默认按 <code>chain.reviewer</code>，不勾也一直在灰字里显示）。</li>
+          <li><b>少粘一遍规矩</b>：工作台的「项目说明注入」那一行<b>恒显</b>这次会不会把所选工作区里的 <code>AGENTS.md</code> / <code>CLAUDE.md</code> / <code>qoder.md</code> 拼在指令前面，以及从哪个文件带了多少字符；超预算会写明「原文多少、带了前多少、后面多少没带」，这句也原样写在发出去的文字里。默认档＝跟随 <code>config/agenthub.yaml</code> 的 <code>project-brief.enabled</code>，只想关掉某一条就点「这一次不注入」，全局关掉就把 <code>enabled</code> 改 false。这条任务的留痕在详情页「项目说明」那一行和时间线的 <code>project_brief</code> 事件里。</li>
+          <li><b>想接市面上的 Agent</b>：左侧「集成」这一页是一份<b>打进 jar 的静态名单</b>（不联网、不自动更新，标题右边写着核对日期与来源）。它做四件事：① 在本机探测这个命令装没装、哪个版本、在哪个路径；② 没装的把官方文档和安装命令摊给你，<b>能整行复制的才配复制按钮</b>（一行里混着中文说明的会拆开，不会把半句中文粘进终端），自己复制去装；③ 装好的再给一整套「打开它自己的 CLI → 登录 → 验证登进去了」的原文命令，一条条摆成可复制的按钮（<b>登录态平台不去试</b>：起一次 ACP 握手就要动你的额度，所以这一步只给命令、不给打勾）；④ 点「预览接入草稿」看清要往 <code>config/agents.yaml</code> 写哪几行，再点「确认写入并热加载」——写完当场换注册表，<b>不用重启服务</b>。写入前先备份原文件到 <code>runtime/data/integrations/</code>，新条目解析失败会当场退回原文；有任务在跑时它会拒绝，怕同一批任务用到两套通道名单。踩红线（要 Docker、要分发第三方二进制）的那几行是灰的，原因直接写在行上。</li>
+          <li><b>会话太长看不完</b>：会话页每一轮（一次提问＋它的所有回答）折成一行，头部恒显「第几轮 · 任务号 · 问题第一句 · 状态 · 时间 · 几条」。默认只展开最新一轮，点别的轮次头部就展开那轮；上面有「全部展开 / 全部折叠」，你收展过哪几轮记在浏览器本地（localStorage），刷新回来还是那个样子。</li>
+        </ol>
+        <div class="row">
+          <a class="primary btnlink" href="/manual" id="manualLink" target="_blank"
+             title="在新标签打开完整操作手册：每个控件是什么、点了会怎样、18 类报错怎么办、配置项与接口清单">打开完整操作手册（docs/05）</a>
+        </div>
+      </section>
+      <section class="card">
+        <h2>这个页面在哪看什么</h2>
+        <table class="tb"><tr><th>视图</th><th>用来做什么</th></tr>
+          <tr><td>工作台</td><td>下指令的入口 + 一眼看到有没有卡住的审批和最近结果。这里点「开新会话并下发」＝在你选的工作区里开一条新会话并跑第一轮。</td></tr>
+          <tr><td>会话</td><td>一个概念、一个页面走完「工作区 → 会话 → 轮次 → 改动」：上排左边按工作区分组的连续对话（每条会话有自己的记忆，还叠一层工作区长期记忆），中间接着问，右边是下次提问实际带上的几层记忆；下排左边是这个工作区的文件夹与文件，中间是<b>轮次列表</b>（默认只看当前会话这条，取消勾选＝跨会话全量搜），右边是这一轮的过程——时间线（实时）、<b>改动文件</b>（并排对比）、运行指标、运行档案，最后一个页签按这一轮是什么自动变（赛马看「赛马对比」，勾了「开发完自动审查」看「两段串联」）。<br><span class="muted small">「任务」不再是一个并列概念：界面上每次下发/追问都叫<b>一轮</b>；只有磁盘上那份按任务号存的档案还叫运行档案（<code>runtime/data/tasks/&lt;任务号&gt;/</code>），报错、日志、删除预演里的「任务」都指它。老的独立任务菜单（<code>#/tasks</code>）和 <code>#/task/任务号</code> 链接仍然能打开，会自动落在这页并选中那一轮。</span></td></tr>
+          <tr><td>工作区</td><td>你登记过的工程目录；带 git 分支与未提交改动体检；决定 Agent 能读到哪里。</td></tr>
+          <tr><td>Agents</td><td>注册表：每家的通道类型、成本档、能力、只读/写档参数、探活结果。</td></tr>
+          <tr><td>集成</td><td>市面支持 ACP 的 Agent 名单（打进 jar 的静态数据）＋本机探测＋安装文档＋接入草稿。<b>平台不下载、不安装、不执行任何第三方二进制</b>：本机装好的才能一键写进注册表并热加载（不用重启），没装的照官方文档自己装完再回来点「重新探测」。</td></tr>
+          <tr><td>审批</td><td>敏感操作的闸门；每条待办实时显示「还剩几秒」，超时自动拒绝，处置留痕。顶部那条是桌面通知状态栏（开/关、通道、实发成功失败）＋「发一条测试通知」。</td></tr>
+          <tr><td>指标</td><td>成功率、耗时分位、按 Agent 的成本、失败分类 Top。</td></tr>
+          <tr><td>帮助</td><td>就是本页 + 完整手册入口。</td></tr>
+        </table>
+      </section>
+      <section class="card">
+        <h2>点了到底有没有反应（三档反馈）</h2>
+        <div class="hint">全站<b>每一个</b>可点的控件都同时给三档反馈，鼠标和键盘都算：<b>① 悬停</b>能动——按钮换底色、列表行与页签外圈加一道蓝描边、小链接出下划线、折叠条变亮并加下划线，<b>连你正选中的那一行/那一个页签也照样给反应</b>；<b>② 按下</b>那一帧立刻塌 1px 并压暗；<b>③ 抬手</b>在按下那一刻那块矩形的外圈闪一道蓝边，半秒后自己消失。点「重试」「确定」这类要等后端回话的，描边在<b>按下那一帧</b>就画，不用等结果就知道点上了。<br>
+          不给反馈的只有两种：<b>禁用项</b>（灰掉的勾选框、跑动中的按钮）——免得看成能点；<b>选中态的底色</b>在悬停时保持不变——不然就认不出哪条是自己选的。界面是秒级刷新的，所以那圈闪是画在最外层的一张独立小框上，整块重画也带不走它。<span class="muted small">这套是 0.9.1 补的：当时全站只有悬停一档，按下和抬起来长得一模一样，点完又多半触发重画，「点到了没有」根本无从判断。</span></div>
+      </section>
+      <section class="card">
+        <h2>文件存在哪里 · 占多大 · 在哪个盘</h2>
+        <div class="row"><button id="stRefresh" class="ghost" title="重新扫一遍这些目录，量出当前占用">重新统计</button>
+          <span class="muted" id="stStat">打开本页会自动统计一次；统计是现场遍历磁盘算的，不是配置里写的数字。</span></div>
+        <div id="storage" class="box info">正在统计…</div>
+        <div class="hint" id="stHow"></div>
+      </section>
+      <section class="card">
+        <h2>目录布局（每个东西只待在一个地方）</h2>
+        <pre class="tree" id="helpTree">加载中…</pre>
+        <div class="hint">源码是一个可以导入 IDE 的独立工程；配置、文档、脚本、数据、日志都在它外面一层。</div>
+      </section>
+    </section>
+
+  </main>
+  </div>
+</div>
+
+<!-- 目录浏览：只作为「添加工作区 / 临时选目录」的辅助手段 -->
+<!-- 会话改名（第六十一批补，用户点单）：原来是原生 prompt()——桌面版 webview 不支持，改成平台自己的 modal 弹层 -->
+<div id="sessRenModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b>会话改名</b>
+      <span class="muted">只显示在左边列表里，方便认</span>
+      <button id="srClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body">
+      <input id="srIn" type="text" style="width:100%" spellcheck="false" maxlength="80"
+        placeholder="这条会话的名字">
+      <div class="hgrp" style="margin-top:10px">
+        <button id="srOk" class="primary mini">改名</button>
+        <span class="muted small" id="srMsg"></span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 指令分析（第六十五批补②）：从平台记录的指令原文自动总结「常用句式候选（可存成模板）」
+     与「写作习惯画像（md，可落盘）」。全部只读分析，存不存由用户点 -->
+<div id="tplAutoModal" class="modal" hidden>
+  <div class="modal-box full">
+    <div class="modal-head">
+      <b>指令分析</b>
+      <span class="muted" id="tplAutoStat">读取中…</span>
+      <button id="tplAutoClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body">
+      <h2 style="margin-top:0">常用句式候选</h2>
+      <div class="hint">把你的指令做「模板化归一」（数字→N、路径→P、引号内容→X）后重复 ≥2 次的句式——
+        每条下面灰字是代表原话。文本框可改（改完存的就是改后的），点「存为模板」进模板库。</div>
+      <div id="tplAutoClusters"></div>
+      <h2>写作习惯画像</h2>
+      <div class="hgrp" style="margin:4px 0 8px">
+        <button id="tplAutoMd" class="primary mini">生成习惯文档（md）</button>
+        <button id="tplAutoSave" class="ghost mini" hidden title="把上面这份 md 存到平台数据目录 runtime/data/analysis/代码写作习惯.md">保存为文件</button>
+        <button id="tplAutoCopy" class="ghost mini" hidden>复制全文</button>
+        <span class="muted small" id="tplAutoMdStat"></span>
+      </div>
+      <pre class="patch" id="tplAutoMdPre" hidden></pre>
+    </div>
+  </div>
+</div>
+
+<!-- 指令模板管理（第六十五批）：全部模板摊开，逐条填入/删除 -->
+<div id="tplModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>指令模板</b>
+      <span class="muted">点「填入输入框」用，点「删」移除；存与删都只在本机浏览器里</span>
+      <button id="tplClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body" id="tplBody"></div>
+  </div>
+</div>
+
+<!-- 通用输入弹层（第六十四批，用户点单）：全站残留的原生 prompt() 一律改走这里——
+     桌面版 webview 弹不出原生框（会话改名第六十一批已经踩过一次）。值长或带换行时自动换成多行文本框。 -->
+<div id="ahPromptModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b id="ahPromptMsg"></b>
+      <button id="ahPromptCancel" class="ghost">取消</button>
+    </div>
+    <div class="modal-body">
+      <input id="ahPromptIn" type="text" style="width:100%" spellcheck="false">
+      <textarea id="ahPromptTa" rows="6" style="width:100%" spellcheck="false" hidden></textarea>
+      <div class="hgrp" style="margin-top:10px">
+        <button id="ahPromptOk" class="primary mini">确定</button>
+        <span class="muted small">回车＝确定 · Esc＝取消 · 多行框里 Ctrl+回车＝确定</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 会话页赛马/串联的配置弹层（第六十四批补③，用户点单）：勾选后的配置内容（选家名单/审查者点名）
+     进弹层，不再摊在会话顶栏里把中间挤成一条缝。弹层里的改动即时生效（记在这条会话上） -->
+<div id="sCfgModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b id="sCfgTitle"></b>
+      <button id="sCfgClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body" id="sCfgBody"></div>
+    <div class="modal-foot">
+      <button id="sCfgOk" class="primary">好了，收起</button>
+      <span class="muted small">这里的勾选与改动即时生效（记在这条会话上），直接关掉也一样。</span>
+    </div>
+  </div>
+</div>
+
+<div id="dirModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b id="dirTitle">选择目录</b>
+      <span class="muted" id="dirStat"></span>
+      <button id="dirClose" class="ghost">关闭</button>
+    </div>
+    <div class="crumbs" id="dirCrumbs"></div>
+    <div class="row" style="margin:8px 0">
+      <input id="dirPath" type="text" title="也可以直接粘贴一个绝对路径，再点跳转">
+      <button id="dirGo" class="ghost">跳转</button>
+      <button id="dirRootsBtn" class="ghost">盘符</button>
+    </div>
+    <!-- 目录过滤（第六十六批，用户实报大目录看不到全部）：对已列出的条目本地过滤，
+         截断到 400 条的层里输入几个字就能把沉在后面的翻出来 -->
+    <input id="dirFilter" class="mini" type="search" style="width:100%;margin:4px 0"
+      placeholder="在当前列出的目录里过滤…">
+    <div class="dirlist" id="dirList"></div>
+    <div class="modal-foot">
+      <span class="muted">双击进入目录；「选中此目录」只填路径，不会改动任何文件。</span>
+      <button id="dirPick" class="primary wide" title="把当前浏览到的目录用作选择结果">选中此目录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 切分支：这是会动工作树的一步，所以点开来先把话说全——跑哪一条命令、当前在哪条分支、
+     有几处未提交改动挡着、以及平台不会替你做的事（不 fetch、不 stash、不 --force、不 rebase）。
+     远端分支单独一组：切过去会建一条同名本地跟踪分支，本地已有同名时切本地那条、不重建。 -->
+<div id="brModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head"><b>切 git 分支</b><span class="muted" id="brRepo">…</span>
+      <button id="brClose" class="ghost">关闭</button></div>
+    <div class="modal-body">
+      <div class="hint" id="brNow">读取中…</div>
+      <div class="box warn" id="brWarn" hidden></div>
+      <label>切到哪条分支<span class="muted small">（本地与远程分开列；灰的那条是当前分支。远程那一组是上次 fetch 的快照，切过去会建一条同名的本地跟踪分支）</span></label>
+      <div class="brlist" id="brList"></div>
+      <div class="hint" id="brRule"></div>
+      <div class="box err" id="brErr" hidden></div>
+      <!-- git 拒绝切时点名的挡路文件：已纳管的逐个给「打开 / 放弃本地改动」，未纳管的给「删掉这几个」；
+           处理完点「重新切一次」，切成了就按成功那一档收尾。 -->
+      <div id="brFix" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <span class="muted" id="brSt">这一步会把这个目录里的文件换成分支上那一版（未提交的东西一律先拦住）。</span>
+      <button id="brGo" class="primary wide" disabled title="先点一条目标分支才能按">切过去</button>
+    </div>
+  </div>
+</div>
+
+<!-- 查找与替换（第七十一批）：Ctrl+F 弹出。上半是「当前文件」：计数、上一处/下一处、替换此处、
+     全部替换（只改编辑框里的正文，落盘仍走 Ctrl+S 那套四道门）；下半「跨文件批量」展开后按当前
+     工作区扫描、确认两次才落盘（后端 /api/fs/replace 两段式，每份都过 fs/save 的四道门）。 -->
+<div id="edRepModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head"><b>查找与替换</b><span class="pill" id="repFile"></span>
+      <button id="edRepClose" class="ghost">关闭</button></div>
+    <div class="modal-body">
+      <div class="reprow">
+        <input id="repQ" type="search" placeholder="查找（回车＝下一处，Shift+回车＝上一处）" autocomplete="off">
+        <input id="repR" type="search" placeholder="替换为（留空＝把找到的删掉）" autocomplete="off">
+      </div>
+      <div class="reprow2">
+        <label class="muted" for="repCase" title="勾上后大小写要完全一样才算命中"><input type="checkbox" id="repCase"> 区分大小写</label>
+        <span class="pill" id="repPos" title="当前停在第几处、一共几处">共 0 处</span>
+        <button id="repPrev" class="ghost mini" title="上一处（Shift+回车）">↑</button>
+        <button id="repNext" class="ghost mini" title="下一处（回车）">↓</button>
+        <button id="repOne" class="ghost mini" title="替换当前这一处（改的是编辑框，还没落盘）">替换此处</button>
+        <button id="repAll" class="primary mini" title="把这个文件里的命中一次全换掉（改的是编辑框，还没落盘）">全部替换</button>
+      </div>
+      <div class="muted small" id="repWhy"></div>
+      <div class="repbat" id="repBat" hidden>
+        <div class="repbat-head">跨文件批量替换（当前工作区）</div>
+        <div class="muted small">范围：<span class="mono" id="repBatDir"></span>——与全局搜索同一套排除（.开头目录、生成目录、超限、二进制都不碰）；
+          编辑器里开着且没保存的页签自动跳过。</div>
+        <div id="repBatOut"></div>
+        <div class="reprow2">
+          <button id="repBatScan" class="ghost mini">① 扫描</button>
+          <button id="repBatGo" class="primary mini" disabled>② 执行替换</button>
+          <span class="muted small" id="repBatSt"></span>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="repBatTgl" class="ghost">跨文件批量…</button>
+      <span class="muted small">文内替换改的是编辑框，按 Ctrl+S 才落盘；跨文件那一步扫描完要再点一次确认。</span>
+    </div>
+  </div>
+</div>
+
+<!-- 更新远程代码（第二十六批）：和「先拉取更新」同一条后端口（git pull --ff-only / svn update），
+     但这一步真的会改工作区里的文件，所以从图标点进来还要再按一次「执行更新」；
+     回执把跑过的命令、原话输出与冲突行一起念，不粉饰成「已经最新」。 -->
+<div id="upModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head"><b>更新远程代码</b><span class="muted" id="upRepo">…</span>
+      <button id="upClose" class="ghost">关闭</button></div>
+    <div class="modal-body">
+      <div class="hint" id="upNow">读取中…</div>
+      <div class="box warn" id="upWarn" hidden></div>
+      <div class="hint" id="upRule"></div>
+      <div class="box err" id="upErr" hidden></div>
+      <div id="upOut"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="muted" id="upSt">这一步会把服务器最新的文件拿到这个目录里。</span>
+      <button id="upGo" class="primary wide" disabled title="确认无误再按">执行更新</button>
+    </div>
+  </div>
+</div>
+
+<!-- 跑 Maven（第四十九批）：目录树里 pom.xml 那一行末的小图标点进来。
+     打开时只读（工具链只看文件在不在，一条命令都不跑），工具链三行恒显；真要写盘
+     （工程的 target/ 与本地仓库 ~/.m2）还得再按一次「执行」。目标按白名单多选，
+     命令预览 / JAVA_HOME / 计时 / 回执都留在这一层里，不跳别处、不藏入口。 -->
+<div id="mvnModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head"><b>跑 Maven</b><span class="muted" id="mvnPom">…</span>
+      <button id="mvnClose" class="ghost">关闭</button></div>
+    <div class="modal-body">
+      <div class="hint" id="mvnNow">读取中…</div>
+      <div class="box err" id="mvnNote" hidden></div>
+      <label>跑哪几个目标<span class="muted small">（可多选，按点选先后拼成一条命令：先点 clean 再点 install 就是 mvn clean install）</span></label>
+      <div class="mvnchips" id="mvnGoals"></div>
+      <label class="chk"><input id="mvnSkipTests" type="checkbox"> 跳过测试
+        <span class="muted small">（加 -DskipTests：只编译不运行用例，install 照样打包）</span></label>
+      <label for="mvnJdk">这一次换一把 JDK<span class="muted small">（留空＝用上面那一把；老项目要 8 就把 JDK 根目录填进来，只影响这一次）</span></label>
+      <input id="mvnJdk" type="text" placeholder="例：D:/Program Files/Java/jdk1.8.0_161"
+        title="填 JDK 根目录（里面有 bin\javac.exe 的那一层），不是 JRE">
+      <div class="hint" id="mvnCmd"></div>
+      <div class="box err" id="mvnErr" hidden></div>
+      <div id="mvnOut"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="muted" id="mvnSt">这一步会写盘：先看清工具链，确认后再按「执行」。</span>
+      <button id="mvnCancelBtn" class="ghost" hidden>取消这次构建</button>
+      <button id="mvnGo" class="primary wide" disabled title="真的跑一次">执行</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加工作区 -->
+<div id="wsModal" class="modal" hidden>  <div class="modal-box narrow">
+    <div class="modal-head"><b>添加工作区</b><span class="muted">只是登记一个路径，不会改动任何文件</span><button id="wsClose" class="ghost">关闭</button></div>
+    <div class="modal-body">
+      <label for="wsName">名字</label>
+      <input id="wsName" type="text" placeholder="例：回访平台后端" title="留空则用目录名">
+      <label for="wsPath">目录</label>
+      <div class="row">
+        <input id="wsPath" type="text" placeholder="例：D:/work/my-project" title="绝对路径；也可以点右边按钮浏览选择">
+        <button id="wsBrowse" class="ghost">浏览…</button>
+      </div>
+      <label for="wsNote">备注（可选）</label>
+      <input id="wsNote" type="text" placeholder="例：主分支 dev，改完要跑 mvn test">
+      <div class="hint" id="wsCheck">填好路径后会立刻做一次体检（是否 git 仓库 / 分支 / 有无未提交改动）。</div>
+      <div id="wsErr" class="err" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button id="wsSave" class="primary wide" title="登记进工作区列表；同一个目录重复添加只会更新名字和备注，不会产生两条">登记工作区</button>
+    </div>
+  </div>
+</div>
+
+<!-- 移除通道：从 config/agents.yaml 摘掉一家。先把要砍掉的那几行原样摊开，看清再写盘 -->
+<div id="agentDelModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b id="adTitle">移除通道</b>
+      <span class="muted" id="adSub"></span>
+      <button id="adClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="box info" id="adPlan">正在取预演：算一算会从 config/agents.yaml 砍掉哪几行…</div>
+      <div class="hint">这一步<b>只改注册表</b>（config/agents.yaml）：本机那个命令行工具一个字节都不动，
+        集成中心下次探测照样探得到它，想再接回来点一次「写入」就行。<br>
+        写之前会把整份 agents.yaml 备份到 <code>runtime/data/integrations/</code>；
+        万一改坏了解析不过，服务会当场退回原文。上面那几行也留在返回里，贴回去就是原样。</div>
+      <div id="adErr" class="err" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button id="adGo" class="primary wide" title="按上面摊开的行真的写入 config/agents.yaml 并热加载（不用重启）">确认移除这一家</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除确认：会话/工作区共用一层。先预演（读了才敢删），再决定要不要连带磁盘档案 -->
+<div id="delModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b id="delTitle">删除</b>
+      <span class="muted" id="delSub"></span>
+      <button id="delClose" class="ghost">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="box info" id="delPlan">正在预演：数一数删下去会动到哪些文件…</div>
+      <label class="chk" for="delFiles" title="默认不勾：只删记录，磁盘上的运行档案原样留着">
+        <input type="checkbox" id="delFiles">
+        <span class="faname">连同磁盘上平台生成的档案一起删除</span>
+      </label>
+      <div class="hint" id="delFilesHint">不勾＝只删记录（任务列表里的条目和它们的运行档案都留着，事后还能翻）。
+        勾上＝把这次要删的运行档案 / patch / 隔离工作树一并删掉，<b>不可恢复</b>。
+        无论勾不勾，<b>你工作区里的工程目录都不会被动到</b>——它不在平台允许删除的范围内。</div>
+      <div id="delErr" class="err" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button id="delGo" class="primary wide" title="按上面的预演清单真的删除">确认删除</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除未纳管文件：这是会真删磁盘文件的一步，先把逐条路径摊开、把边界写清，再让用户确认。
+     后端删之前会再问一次每个文件此刻的状态，只删仍是「未纳管」的。 -->
+<div id="fsDelModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b id="fsDelTitle">删除未纳管文件</b>
+      <span class="muted" id="fsDelSub">…</span>
+      <button id="fsDelClose" class="ghost" title="关闭；只要没点下面那个按钮，一个文件都不会删">取消</button>
+    </div>
+    <div class="modal-body">
+      <div class="box warn" id="fsDelWarn">下面这些文件<b>还没纳入 git / svn</b>。删除只动本地磁盘，
+        <b>不可恢复</b>；仓库里已提交的历史、其他分支上的同名文件都不受影响。</div>
+      <div class="vclist" id="fsDelList"></div>
+      <div class="hint" id="fsDelHint">点确认后，平台会<b>再问一次每个文件此刻的版本状态</b>：只有仍是「未纳管」的才删；
+        目录、已纳入版本管理、被忽略规则挡住的一律跳过并逐条说明原因。</div>
+      <div class="err" id="fsDelErr" hidden></div>
+      <div id="fsDelOut"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="fsDelGo" class="primary wide" title="按上面列出的路径删除这些未纳管文件（不可恢复）">确认删除这些文件</button>
+    </div>
+  </div>
+</div>
+
+<!-- 还原到已提交版本（放弃本地改动）：会把没提交的改动丢掉，先把逐条路径与口径摊开、再让用户确认。
+     后端只收已纳管的改／删（git checkout HEAD -- / svn revert），轮不到的逐条回原因。 -->
+<div id="vcsRvModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b>还原到已提交版本</b>
+      <span class="muted" id="vcsRvSub">…</span>
+      <button id="vcsRvClose" class="ghost" title="关闭；只要没点下面那个按钮，一个文件都不会动">取消</button>
+    </div>
+    <div class="modal-body">
+      <div class="box warn" id="vcsRvWarn">下面这些文件的<b>未提交改动会被丢掉</b>，恢复成已提交的那一版
+        （git＝当前分支已提交的版本；svn＝检出时的基准版——<b>都不是服务器上的最新版</b>，要最新先点上面「先拉取更新」）。
+        <b>不可恢复</b>；被删掉的文件会找回来。</div>
+      <div class="vclist" id="vcsRvList"></div>
+      <div class="err" id="vcsRvErr" hidden></div>
+      <div id="vcsRvOut"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="vcsRvGo" class="primary wide" title="放弃上面这些文件的未提交改动（不可恢复）">确认还原这些文件</button>
+    </div>
+  </div>
+</div>
+
+<!-- 粘贴同名冲突：Ctrl+V / 右键粘贴时目标目录已有同名文件，让用户选「覆盖」还是「重新生成一个」。
+     选之前一份都不写（后端 ask 模式只检查），所以关掉这一层什么都没动。 -->
+<div id="fsPasteModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b>粘贴：有同名文件</b>
+      <span class="muted" id="fsPasteSub">…</span>
+      <button id="fsPasteClose" class="ghost" title="关闭；只要没选下面两个按钮，一份都不会写">取消</button>
+    </div>
+    <div class="modal-body">
+      <div class="box warn" id="fsPasteWarn">目标目录里已经有同名的文件或文件夹。请选择：<b>覆盖</b>同名的那一份，
+        或<b>重新生成一个</b>——下面的名字框<b>可以直接改</b>（预填「- 副本」），改完点「重新生成一个」就按它落盘，不覆盖任何东西。</div>
+      <div class="vclist" id="fsPasteList"></div>
+      <div class="hint" id="fsPasteHint">覆盖文件夹时是合并：里面同名的文件会被替换，目标目录里多出来的文件保留（与资源管理器一致）。</div>
+      <div class="err" id="fsPasteErr" hidden></div>
+      <div id="fsPasteOut"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="fsPasteOver" class="primary" style="flex:1"
+        title="用剪贴板里的这一份替换目标目录里的同名文件（文件夹则合并）">覆盖</button>
+      <button id="fsPasteRename" class="ghost" style="flex:1"
+        title="不覆盖：按上面名字框里的名字落盘（预填「名字 - 副本」，可以直接改成别的）">重新生成一个</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置编码格式：文件＝转换这一份；文件夹＝递归转换其下文本文件。先「预演」列出清单，确认后才写盘。 -->
+<div id="encModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>设置编码格式</b>
+      <span class="muted" id="encSub">…</span>
+      <button id="encClose" class="ghost" title="关闭；只要没点「开始转换」，一份文件都不会改">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="enccfg">
+        <label>目标编码
+          <select id="encTarget">
+            <option value="UTF-8">UTF-8（不带 BOM）</option>
+            <option value="UTF-8+BOM">UTF-8（带 BOM）</option>
+            <option value="GBK">GBK</option>
+            <option value="GB18030">GB18030</option>
+          </select>
+        </label>
+        <label id="encSrcWrap">源编码
+          <select id="encSrc">
+            <option value="auto">自动识别（推荐）</option>
+            <option value="UTF-8">UTF-8</option>
+            <option value="UTF-8+BOM">UTF-8（带 BOM）</option>
+            <option value="GBK">GBK</option>
+            <option value="GB18030">GB18030</option>
+            <option value="ISO-8859-1">ISO-8859-1（按字节兜底）</option>
+          </select>
+        </label>
+        <button id="encPreviewBtn" class="ghost" title="只读：列出每一份会从什么编码转成什么编码，先看清楚再决定">预演</button>
+      </div>
+      <div class="hint" id="encHint">文件：转换这一份；文件夹：递归处理其下的文本文件。二进制、超大文件、认不出编码的会逐条说明并跳过。转换前会再确认一次，预演本身不写盘。</div>
+      <div class="box info" id="encSum">选好目标编码，点「预演」。</div>
+      <div class="enclist" id="encList"></div>
+      <div class="err" id="encErr" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button id="encApply" class="primary wide" disabled
+        title="把预演里列出的可转换文件真正写盘；预演之后文件又被改过的那一份会拒写">开始转换</button>
+    </div>
+  </div>
+</div>
+
+<div id="vcModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b id="vcTitle">勾选文件的版本操作</b>
+      <span class="muted" id="vcSub"></span>
+      <button id="vcPull" class="ghost mini" title="提交前先把服务器最新的文件拿下来：git 只跑 pull --ff-only（本地与上游分叉合不上就原话报回来，平台不替你合并、不 rebase），svn 跑 svn update。<b>这一步会改工作区里的文件</b>，只在你点它的时候动。">先拉取更新</button>
+      <button id="vcPlanBtn" class="ghost mini" title="再按仓库实问一次状态（加入 VCS、在别处提交过之后点它，下面的分组会重算）">重新预检</button>
+      <button id="vcClose" class="ghost" title="关闭（这一步只是看状态，没点下面三个按钮就关闭＝什么都没写）">关闭</button>
+    </div>
+    <div class="modal-body">
+      <details class="vchint" id="vcWarn">
+        <summary>这三步各写什么、点哪步才动哪一步（展开看）</summary>
+        <div class="box warn">
+        下面按<b>所属仓库分组</b>列出每个文件此刻在版本库里的真实状态，分三步走，每步都要你点一次：
+        <b>①「加入 VCS」</b>只在本地登记（<code>git add</code> / <code>svn add</code>，不提交）；
+        <b>②「提交」</b>只提交已经在版本管理里、且相对已提交版本有改动的文件——<b>还没加入 VCS 的不会被顺手 add</b>，逐条告诉你为什么；
+        <b>③「提交并推送」</b>＝先做②、再把每个 git 分支推到<b>它自己配置的上游</b>（没配上游就不推，把命令原话报回来，平台不替你猜远端）。
+        svn 提交即入库、没有推送这一步。提交的是这些文件<b>现在的磁盘内容</b>，跟某一轮任务的 diff 可能不同；
+        也不会替你配置 git 的 user.name / email（身份没配就把命令原话报回来）。
+        </div>
+      </details>
+      <div id="vcGroups"></div>
+      <label class="vclabel" for="vcMsg">提交说明（点「提交」或「提交并推送」时必填，最多 4000 字；只点「加入 VCS」用不到它）</label>
+      <textarea id="vcMsg" rows="3" maxlength="4000" placeholder="例如：补齐订单导出接口的参数校验"></textarea>
+      <details class="vcrecent" id="vcRecent">
+        <summary id="vcRecentSum">从最近提交说明里挑一条（每个仓库最近 10 条，svn 取服务器最新历史）</summary>
+        <div id="vcRecentBody" class="muted small">预检跑完后自动列出各仓库最近的提交说明。</div>
+      </details>
+      <div class="muted small" id="vcMsgFrom"></div>
+      <div class="err" id="vcErr" hidden></div>
+      <div id="vcOut"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="vcAdd" class="ghost" title="把勾选里「还没加入版本管理」的那些登记进 git / svn；只动本地索引，不提交、不推送">① 加入 VCS</button>
+      <button id="vcGo" class="primary" title="提交勾选里已经在版本管理里的那些文件（每个仓库一次提交）；不推送">② 提交</button>
+      <button id="vcPush" class="primary" title="先做②的提交，再把每个 git 分支推到它自己配置的上游；没配上游的仓库不推，原因原话报回来">③ 提交并推送</button>
+    </div>
+  </div>
+</div>
+
+<div id="fileModal" class="modal float" hidden>
+  <div class="modal-box edbox eddark">
+    <div class="modal-head edhead" id="edHead">
+      <!-- 这一行是浮窗的「把手」：按住空白处能拖走（按钮/输入框/路径本身照旧点得着）。
+           标题上恒显一句「不挡主页面」，是因为这一层已经不是模态遮罩了——看得见才知道能同时操作。 -->
+      <b title="按住「文件」这一行的空白处就能把这个窗口拖走；右下角能拽宽拽高。它不再压住主页面：窗口开着也能点下面的菜单、任务和工作台。">文件 · 可拖动</b>
+      <span class="muted" id="filePath"></span>
+      <!-- 三枚树操作图标（第六十六批，用户点单「左边三个图标也移到右边来」）：原在文件名后面，
+           现统一挪到右侧功能图标区，头部左端只留文件名与搜索。 -->
+      <input id="edQ" class="edq" type="search"
+        title="在这个工作区里继续搜（文件名或正文），结果直接列在编辑器里；点一条就开成新的标签页。回车立刻搜，输入停顿 300 毫秒也自动搜。"
+        placeholder="在这个工作区里继续搜…">
+      <button id="edScope" class="ghost mini" aria-expanded="false"
+        title="搜整棵工作区。点开可以只勾其中几个一级文件夹，大工程里少扫很多文件。这里勾的范围和顶栏那一个是同一份：哪儿改都两边一起变，编辑器里搜也照这份走。">范围：整棵工作区</button>
+      <!-- 三枚树操作图标（第六十六批，用户点单「左边三个图标也移到右边来」）：从文件名后面挪过来 -->
+      <button id="fileLocate" class="ghost mini iconbtn" disabled
+        aria-label="在左栏目录树里定位当前文件"
+        title="在左栏目录树里定位当前文件：逐级展开它的所有父目录，并把这一行滚到可见处（只展开真正的那一条父链，别处的同名文件不算）">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.5"></circle>
+          <path d="M8 1.2v3.1M8 11.7v3.1M1.2 8h3.1M11.7 8h3.1" fill="none"
+            stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
+        </svg>
+      </button>
+      <button id="edFoldMethods" class="ghost mini iconbtn" disabled
+        aria-label="折叠所有方法"
+        title="一键把这一份文件里每个方法／函数的「方法体」收成一行（IDEA 的 Collapse Methods 同一档）：类头、字段和方法签名照旧一行行摊着，长类里正好挨个看方法名。快捷键：Ctrl+Alt+[。">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M3 4.6 8 9l5-4.4M3 9.4 8 14l5-4.6" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+      </button>
+      <button id="edFoldAll" class="ghost mini iconbtn" disabled
+        aria-label="全部折叠"
+        title="一键把这份 PL/SQL 文件里的每个块都收起来：BEGIN…END、IF…END IF、FOR/WHILE…LOOP…END LOOP、CASE…END（按顶层块折，嵌套块点行号旁的折叠标记单个收）。存储过程／包体／包说明／函数／触发器（.prc .pkb .pkh .pks .fnc .trg .pck）与 .sql 都认。">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M3 2.6 8 7l5-4.4M3 7.6 8 12l5-4.4" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+      </button>
+      <button id="edUnfoldMethods" class="ghost mini iconbtn" disabled
+        aria-label="展开全部方法"
+        title="把折起来的方法体一律摊回原样，一行不少（只改显示，正文与保存状态都不动）。快捷键：Ctrl+Alt+]。">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M3 9 8 4.4l5 4.6M3 13.8 8 9.2l5 4.6" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+      </button>
+      <button id="edComment" class="ghost mini iconbtn" disabled
+        aria-label="批量注释／取消注释"
+        title="批量注释／取消注释（Ctrl+/）：选中多行就一起切换，光标停在某一行就只切那一行；再按一次原样还原，Ctrl+Z 一步也能全退回。
+.java 用 //；.properties 用 #；.xml 没有行注释，整段选区包一对 <!-- -->。空行不注。">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M6.4 3.2 3.6 12.8M12.4 3.2 9.6 12.8" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round"></path>
+        </svg>
+      </button>
+      <!-- 第六十六批（用户点单）：这一排文字按钮全部换成图标，细节都在悬停话里；
+           三个状态开关（内核/换行/空格）的当前态用描边+强调色表示（on 态亮、off 态淡） -->
+      <button id="fileMd" class="ghost mini iconbtn" hidden title="Markdown：渲染视图 ↔ 可编辑原文切换。当前在渲染视图，点一下进原文编辑">👁</button>
+      <button id="mdSplit" class="ghost mini iconbtn" hidden title="分栏预览：左边编辑原文，右边实时渲染。开关记在浏览器本地">◫</button>
+      <button id="edByte" class="ghost mini iconbtn" hidden title="反编译产物两档切换：源码级 ↔ 字节码档（都是只读产物，保存被禁用）">⚙</button>
+      <button id="fileDiff" class="ghost mini iconbtn" title="看这个文件相对已提交版本（git HEAD / svn BASE）的改动：左边已提交、右边当前磁盘内容。不在 git/svn 里的文件会直接说明没有可比版本">⇄</button>
+      <button id="fileCopy" class="ghost mini iconbtn" title="复制这个文件的完整绝对路径（头部那一行只显示文件名，点它是复制文件名），粘给编辑器或命令行">⧉</button>
+      <button id="edAskTask" class="ghost mini iconbtn" disabled
+        title="把正在看的这段代码带去发任务：选中了几行就带第几行到第几行＋原文，没选就只带文件路径。发到哪条会话、允许不允许改文件都在面板里写明白。快捷键：Ctrl+Alt+Enter。">➤</button>
+      <button id="edEngine" class="ghost mini iconbtn" aria-pressed="false"
+        title="编辑器内核：CodeMirror 6（着色/括号匹配/撤销重做）或旧文本框，点一下切换并记住。当前态看描边：亮＝CM6，暗＝旧文本框">⌨</button>
+      <button id="edWrapOn" class="ghost mini iconbtn" aria-pressed="false" disabled
+        title="自动换行开关：亮＝长行折到下一行显示；暗＝一行到底用横向滚动看。只改显示不动正文，偏好会记住">↩</button>
+      <button id="edWsOn" class="ghost mini iconbtn" aria-pressed="false" disabled
+        title="显示空格开关：亮＝空格点成小圆点、制表符画箭头、行尾空格淡红底；暗＝原样。只改显示不动正文，偏好会记住">⋯</button>
+      <button id="edMin" class="ghost mini iconbtn" aria-label="收到角落：把窗口收成右下角一条胶囊"
+        title="【收到角落】把这个窗口收进屏幕右下角，收成一条胶囊：主页面整张露出来，窗口里的标签页、光标、折叠、滚到哪儿全都留着，点胶囊（或再按一次 Esc）就原位还原。什么都没丢，也不是关掉。">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <rect x="1.7" y="1.7" width="12.6" height="12.6" rx="2" fill="none"
+            stroke="currentColor" stroke-width="1.4"></rect>
+          <path d="M5.9 5.9 10.4 10.4M10.4 6.6v3.8H6.6" fill="none" stroke="currentColor"
+            stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+      </button>
+      <button id="edRecent" class="ghost mini iconbtn" hidden
+        title="最近关闭的标签页：点开菜单，选一条就重新打开（最多记 20 条，只记在本机）">⟲</button>
+      <button id="edTreeShow" class="ghost mini iconbtn" hidden
+        title="把左边的目录树摊回来（收起状态记在浏览器本地，下次打开还是上一次的样子）">☰</button>
+      <button id="edFull" class="ghost mini iconbtn" title="整屏铺开这一层，正文与行号跟着长满整个窗口；再点一下退出，退出后你手动拖出来的宽高、拖到哪儿都原样还给你（这个偏好会记住，重开还是全屏）">⛶</button>
+      <!-- 「关闭全部」与「关闭」原来挂的是同一段代码，用户点名只留一枚。只想暂时让开主页面用「收到角落」或 Esc -->
+      <button id="fileClose" class="ghost mini iconbtn" title="真关闭：关掉这个编辑器里的全部标签页并收起窗口（有没保存的会先问一句，不会直接丢）。只想暂时让开主页面请用「收到角落」或 Esc——那一下是可还原的">✕</button>
+    </div>
+    <!-- 标签栏（第七十批，用户点单「不要滚动条，文件多时最右 ▼ 弹列表选文件，类 IDEA」）：
+         外层不滚动（放不下的页签自动收窄），最右那枚「▼」弹全部打开文件的列表，点选切换 -->
+    <div class="edtbar">
+      <div id="edTabs" class="edtabs-in"></div>
+      <button id="edTabList" class="ghost mini" hidden
+        title="全部打开的标签页：文件多被收窄时，从这里点任意一页切过去（当前页带 ● 标记）">▼</button>
+    </div>
+    <div class="edres" id="edRes" hidden>
+      <div class="gshd">
+        <b>搜索结果</b>
+        <span class="muted" id="edResStat">还没搜</span>
+        <label class="gsx" for="edMode" title="搜什么：文件名＋正文（默认）／只比文件名（一趟目录，亚秒）／只读正文">
+          搜什么
+          <select id="edMode">
+            <option value="both">文件名＋正文</option>
+            <option value="name">只比文件名</option>
+            <option value="text">只读正文</option>
+          </select>
+        </label>
+        <label class="gsx" for="edEx" title="跟顶栏那条「额外排除」是同一份值（这边改，那边跟着变）：空格、逗号或顿号分隔；带 * 的按前后缀匹配。记在全局，不分工作区。">
+          额外排除<input id="edEx" type="search" placeholder="如 *.xml vue">
+        </label>
+        <label class="gsx" for="edInc" title="跟顶栏那条「包含格式」是同一份值（这边改，那边跟着变）：临时把默认被挡掉的文件也搜进来，刷新页面清空。只写名字如 *.log；写带路径的如 target/*.log 才会走进默认不进的目录。">
+          包含格式<input id="edInc" type="search" placeholder="如 *.log target/*.yml">
+        </label>
+        <button id="edResClose" class="ghost mini" title="收起这份结果，回到当前标签页">收起</button>
+      </div>
+      <div class="gsbody edresh" id="edHits"></div>
+      <div class="gsfoot muted" id="edNotes"></div>
+    </div>
+    <div class="modal-body edbody">
+      <!-- 左边是工作区目录树：在这里直接翻目录、开多个文件、按文件名找文件，
+           不必先回到「文件」抽屉再绕一圈。口径与抽屉那份完全一样（同一套 fsList、同一份范围与排除）。 -->
+      <aside class="edside">
+        <div class="edsidehd">
+          <b>工作区</b><span class="muted" id="edSideStat">—</span>
+          <button type="button" id="edTreeHide" class="ghost mini"
+            title="把这一栏目录树先收起来，正文占满整行；要回来点头部那条「显示目录树」。收展状态记在浏览器本地。">收起</button>
+          <button type="button" id="edTreeReload" class="ghost mini"
+            title="重读这一棵目录树（只读，一个文件都不动）：在 IDE、资源管理器或这一轮任务里改过盘，点一下就按此刻盘上的样子重画；摊开过的目录原样摊回来。不点也会自动重读——超过 30 秒的那一份，下一次打开文件时就在后台重拉。">重读</button>
+        </div>
+        <input id="edTreeQ" class="edtreeq" type="search"
+          title="按文件名在这棵工作区里找（走的就是顶栏搜索那套：范围、额外排除都继承）；点一条直接在这里开成标签页。清空回到目录树。"
+          placeholder="按文件名找…">
+        <div class="legendbar">
+          <button type="button" id="edLegendBtn" class="ghost mini legendbtn" aria-expanded="false"
+            aria-controls="edLegendActs" title="展开/收起说明：左栏树行末五枚图标各是做什么的">图例</button>
+        </div>
+        <div class="edlegend" id="edLegendActs" hidden></div>
+        <div id="edTree" class="fsTree edtree"></div>
+      </aside>
+      <!-- 左栏与代码区之间的拖拽条：左右拖改左栏宽度，双击回到默认 226px。
+           目录层级深、文件名长的时候，往右拖就能把整行名字露出来。 -->
+      <div class="edresizer" id="edResizer" role="separator" tabindex="0" aria-orientation="vertical"
+        aria-label="拖动调整左栏宽度（左右方向键可微调，双击恢复默认）"
+        title="左右拖动调整左栏宽度；双击恢复默认（226px）"></div>
+      <div class="edcode">
+        <div class="box info" id="fileNote" hidden></div>
+        <div id="fileBody"></div>
+        <div class="edwrap" id="edWrap" hidden>
+          <pre class="edgut" id="edGut" aria-hidden="true">1</pre>
+          <textarea id="edText" class="edtext" wrap="off" spellcheck="false"
+            title="直接改。Tab＝缩进，Ctrl+S＝按原文件的编码与行尾存回去（改行尾和编码的事后端管）。按住 Ctrl 把鼠标放到标识符上会标出这个词并按它找定义，Ctrl+单击一条命中就直接打开。"></textarea>
+          <!-- CodeMirror 6 的挂载点：只在「内核：CM6」时显示；旧文本框隐藏但保留，切回去不用重建整页 -->
+          <div id="edCm" class="edcm" hidden></div>
+          <!-- Ctrl+悬停时压住的那个词的高亮框（不接鼠标事件，只负责让你看见选中了谁） -->
+          <div id="edLink" class="edlink" hidden></div>
+        </div>
+        <!-- md 分栏预览（第六十五批）：只有「分栏」开着且当前是 md 编辑态才显示；渲染由 mdPrevSync 节流刷 -->
+        <div id="mdPrev" aria-label="Markdown 实时预览"></div>
+      </div>
+    </div>
+    <div class="edfind">
+      <label for="edFq">文内查找</label>
+      <input id="edFq" type="search" placeholder="只在当前这个文件里找">
+      <button id="edFp" class="ghost mini" title="跳到上一处（Shift+回车）">↑ 上一处</button>
+      <button id="edFn" class="ghost mini" title="跳到下一处（回车）">↓ 下一处</button>
+      <span class="pill" id="edFPos" title="当前停在这个文件的第几处，一共几处">共 0 处</span>
+      <span class="muted" id="edFWhy"></span>
+      <!-- 恒显一行（不靠悬停才知道有这功能）：Ctrl+悬停找定义这一版只按名字认，不是 LSP -->
+      <span class="muted" id="edDefHint" title="按住 Ctrl 把鼠标放到代码里的标识符上：会先把这个词框出来（压住 a.b.c 的哪一段就找那一段，压 b 找 a.b），再按名字列定义。Ctrl+单击，只有一条候选就直接打开；多条才钉住让你挑。这一版不读任何 IDE 索引、不做语义分析：类名靠同名源文件，方法名靠声明行形状＋接收者类型＋参数个数。　另外：每个方法/类型声明行尾有一枚「N 用法 · M 实现」徽标（CM6 内核下才有），点开看明细、再点一条跳到那一行；徽标按名字统计，不是 LSP，保存或换页后重算。">Ctrl+悬停＝标出这个词并找定义 · Ctrl+单击一条直接打开（按名字匹配，不是 LSP）· 声明行尾「N 用法 · M 实现」点开看明细并跳转</span>
+    </div>
+    <div class="modal-foot edfoot">
+      <span class="pill" id="edMeta" title="这一份文件此刻的编码、行尾与可写性——保存前后都念同一套口径">未打开文件</span>
+      <span class="pill" id="edDirty" title="改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比（所以 CRLF 文件的行尾本身不算改动），不是字符级差异">未改动</span>
+      <!-- 编辑器开着时，这一轮的进度就写在这一行里。右下角那枚胶囊这期间让位（它正好压在保存按钮上），
+           两处读的都是 resPaintDock 画出来的同一份状态，不许各算一套。 -->
+      <span class="pill" id="edRoundSt" hidden
+        title="从「带着这段代码发任务」发出去的那一轮，此刻是什么状态">这一轮 · 执行中</span>
+      <button class="ghost mini" id="edRoundGo" hidden
+        title="在你旁边弹一扇小窗看这一轮的结论：可拖、可拽大小，不挡你对着代码看">看结果</button>
+      <span class="muted" id="edPos">—</span>
+      <button id="edSave" class="primary" title="按这个文件原来的字符集（UTF-8/GBK）、BOM 与行尾（CRLF/LF）存回去；盘上这一份在你读出来之后又被动过就不写">保存（Ctrl+S）</button>
+      <button id="edSaveAs" class="ghost" hidden title="不改盘上这一份，把当前正文存成一个新文件（路径得还不存在）">另存为新文件</button>
+      <button id="edReload" class="ghost" hidden title="丢掉编辑框里这一版，重新读盘上的那份">重读磁盘版</button>
+      <span class="pill" id="edVcsChg" hidden title="这份文件相对仓库已提交版本的未提交改动数；悬停看新增/修改/删除明细"></span>
+      <span class="pill" id="edSaveSt" title="上一次保存的结果，恒显不闪退">还没保存</span>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑器「收到角落」之后的那条胶囊。它不是模态：不遮任何东西，点一下就把窗口原位还原。
+     恒显三件事——还开着几个标签页、当前是哪一个、有没有没保存的（没保存的用状态色，不靠悬停）。 -->
+<div class="eddock" id="edDock" hidden role="status" aria-live="polite">
+  <span class="eddock-nm" id="edDockName">编辑器</span>
+  <span class="pill" id="edDockTabs" title="收起来的这一批标签页还在（正文、光标、折叠、滚到哪儿都没丢）">0 页</span>
+  <span class="pill" id="edDockDirty" title="这一批里有几页还没保存；还原窗口照样能改能存">未改动</span>
+  <button class="eddock-back ghost mini" id="edDockBack"
+    title="回到收起之前的位置与大小：窗口刚才拖到哪儿、拽成多大、看到第几行，全都在原处等回来">回到窗口</button>
+  <button class="eddock-x ghost mini iconbtn" id="edDockClose"
+    aria-label="真放下这一批标签页（有没保存的先问一句）"
+    title="真放下这一批标签页（有没保存的会先问一句，不会直接丢盘上的东西）。按Esc或点胶囊是「收起来」，这个才是「关掉」">
+    <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+    </svg>
+  </button>
+</div>
+
+<!-- 从「带着这段代码发任务」发出去的那一轮：跑完在右下角亮一枚「看结果」。
+     恒显三件事——是哪一条任务、现在什么状态、能不能看（没跑完就写「执行中…」并灰着，不让人点了个寂寞）。
+     关掉这枚胶囊只是不再盯着它，库里那一轮一个字都不动。 -->
+<div class="eddock resdock" id="resDock" hidden role="status" aria-live="polite">
+  <span class="eddock-nm" id="resDockNm">这一轮</span>
+  <span class="pill" id="resDockSt">执行中</span>
+  <button class="ghost mini" id="resDockOpen" disabled
+    title="这一轮还没跑完：跑完这枚按钮才会亮">执行中…</button>
+  <button class="eddock-x ghost mini iconbtn" id="resDockClose" aria-label="不再盯着这一轮"
+    title="只是不再盯着这一轮（结果还在会话页和任务页里，随时能再看），不动任何数据">
+    <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+    </svg>
+  </button>
+</div>
+
+<!-- 从编辑器带着代码发任务的面板。非模态（.gsdrop 那一档），所以它就是那个「不用关窗口也能操作」的入口：
+   面板开着时下面主页面照样点得着。发出去走的是页面上现成那两条链路，参数一字不改地沿用。 -->
+<div class="gsdrop edabove eddark edask" id="edAskPop" hidden aria-label="带着这段代码发任务">
+  <div class="gshd">
+    <b>带着这段代码发任务</b>
+    <span class="muted" id="edAskFrom">—</span>
+    <button id="edAskClose" class="ghost mini" title="关掉这个面板（Esc 也行）。窗口里看到的、选中的都还在，指令草稿留着下次接着写">关闭</button>
+  </div>
+  <div class="edask-body">
+    <div class="edask-row">
+      <label class="gsx" for="edAskWhat" title="带什么过去，决定了这条指令的正文长什么样">带什么</label>
+      <select id="edAskWhat">
+        <option value="sel">选中这几行（连行号和原文一起贴过去）</option>
+        <option value="cursor">光标这一行（只贴这一行）</option>
+        <option value="file">整份文件：只报路径，正文让 Agent 自己去读</option>
+      </select>
+      <span class="muted" id="edAskWhatWhy">—</span>
+    </div>
+    <div class="edask-row">
+      <label class="gsx" title="这一条落到哪儿。「追问」用在同一会话里接着问；「开新会话」按工作台顶上那套参数（通道／模型／工作区／赛马／串联）新开一条">发到哪</label>
+      <label class="chk"><input type="radio" name="edaskto" id="edAskToSess" value="sess">在当前会话追问</label>
+      <label class="chk"><input type="radio" name="edaskto" id="edAskToNew" value="new">开新会话并下发</label>
+      <span class="pill" id="edAskLanding">—</span>
+    </div>
+    <!-- 第五十六批①：这一条走哪家通道、点哪个模型，就在这里改，不用先关面板回顶上重配。
+         口径是「只这一次」：面板里改了不动工作台顶上那两条选择，下一条评论照旧按页面上配的走。
+         整块包在 #edAskRouteWrap 里：「在当前会话追问」／这一栏不适用时给这一层挂 .off 让它整块变钝，
+         两枚下拉自己的 disabled 只由 fillModelSelect 那一套定，两处不许抢同一个属性。 -->
+    <div class="edask-route" id="edAskRouteWrap">
+      <div class="edask-row edask-ruterow">
+        <label class="gsx" for="edAskAgent" title="只改这一条：发完就丢，工作台顶上那两条选择一个字都不动">这一次用</label>
+        <select id="edAskAgent" aria-label="这一次用哪家通道（只影响这一条）"></select>
+        <select id="edAskModel" aria-label="这一次点哪个模型（只影响这一条）"></select>
+        <span class="pill">只生效这一条</span>
+      </div>
+      <div class="edask-row">
+        <span class="muted small" id="edAskModelWhy">—</span>
+      </div>
+    </div>
+    <div class="edask-row edask-whyrow">
+      <span class="muted" id="edAskWhy">—</span>
+    </div>
+    <div class="edask-row edask-prerow">
+      <label class="gsx" for="edAskRef">带过去的样子<span class="muted">（预览，会排在正文最前面）</span></label>
+      <pre class="edask-ref" id="edAskRef" aria-label="这段引用会一起发出去"></pre>
+    </div>
+    <div class="edask-row">
+      <label class="gsx" for="edAskText">你要它做什么</label>
+      <textarea id="edAskText" rows="4" spellcheck="false"
+        title="只写你要它做的那句话。上面那块代码引用会自动拼在前面，中间空一行——发出去的就是「引用＋这一句」。"></textarea>
+    </div>
+    <div class="edask-row">
+      <label class="chk"><input type="checkbox" id="edAskWrite">
+        <span id="edAskWriteLbl">允许改文件（默认不勾＝只读：只让它看代码、给意见，不动盘上的文件）</span></label>
+    </div>
+    <div class="edask-foot">
+      <button id="edAskSend" class="primary" title="直接发出去：走的就是工作台「开新会话并下发」／会话页「提问」那一条链路，所以通道、模型、落点、赛马、串联都按页面上现在选的走">发送</button>
+      <button id="edAskFill" class="ghost" title="只把这段引用填进提问框，不发送：自己看完再点原来的发送按钮">只填进提问框</button>
+      <button id="edAskCopy" class="ghost" title="把拼好的这一整段复制到剪贴板，粘到别处用">复制</button>
+      <span class="muted" id="edAskHint">发出去的一条正文＝上面那块引用＋你这一句（中间空一行）。不勾「允许改文件」时它只能读代码、给意见，不动盘上的文件。</span>
+    </div>
+    <div class="err" id="edAskErr" hidden></div>
+  </div>
+</div>
+
+<!-- 这一轮的结果小窗。非模态、可拖、右下角可拽大小，就是给「一边看代码一边看结论」用的：
+     模态会盖住整屏代码，正是要避开的那个画面。位置和大小记在本机，下次还摆在原处。 -->
+<div class="respop" id="resPop" hidden aria-label="这一轮的结果">
+  <div class="gshd reshead" id="resHead" title="按住这一行拖动这扇窗（拖乱了想复原：关掉再点一次「看结果」会回到上次记住的位置）">
+    <b>这一轮的结果</b>
+    <span class="muted" id="resSub">—</span>
+    <button id="resClose" class="ghost mini" title="收起这扇窗（这一轮的正文还在库里，点胶囊上的「看结果」随时再开）">关闭</button>
+  </div>
+  <div class="resquery" id="resQuery">
+    <input id="resQid" type="text" spellcheck="false" autocomplete="off"
+      placeholder="会话号 s-… 或任务号 t-…"
+      title="填一条会话的号（会话标题那行有，点一下就复制）就列出它名下的每一轮；填一个任务号（轮次行上有）就直接看那一轮。只读库，不发任务、不改任何东西">
+    <button id="resQGo" class="ghost mini" title="按上面填的号查（回车同样）">查</button>
+    <button id="resQRe" class="ghost mini" title="重新取一次现在窗里这一轮（还在跑的那一轮不会自己更新——自动跟踪只跟着「带着这段代码发任务」那一条，查过来的都要手动重读）">重读这一轮</button>
+    <button id="resQNow" class="ghost mini" hidden title="清空输入框，回到「带着这段代码发任务」发出去的那一条（从会话号查过来时用这枚回去）">回到这一轮</button>
+    <span class="muted small" id="resQHint"></span>
+  </div>
+  <div class="resrounds" id="resRounds" hidden></div>
+  <div class="resbody" id="resBody"></div>
+  <div class="resfoot">
+    <button id="resCopy" class="ghost mini" title="拷走的是原始 Markdown（渲染出来的样式不跟着走）">复制全文</button>
+    <button id="resGo" class="ghost mini" title="打开这一轮的任务页：完整时间线、改动文件与运行档案">打开任务详情</button>
+    <span class="muted" id="resHint">这扇窗可以拖着走、右下角还能拽大小；位置记在本机。</span>
+  </div>
+</div>
+
+<div class="gsdrop eddef eduse eddark" id="edUse" hidden>
+  <div class="gshd">
+    <b id="edUseName">用法与实现</b>
+    <span class="muted" id="edUseStat">—</span>
+    <button id="edUseClose" class="ghost mini" title="收起这一层（Esc 同样收起）">收起</button>
+  </div>
+  <div class="gsbody" id="edUseList"></div>
+</div>
+
+<div class="gsdrop eddef eddark" id="edDef" hidden>
+  <div class="gshd">
+    <b id="edDefName">找定义</b>
+    <span class="muted" id="edDefStat">还没找</span>
+    <button id="edDefClose" class="ghost mini" title="收起这一层（Esc 同样收起）；只是不收它的话，Ctrl 一松开也会自己收">收起</button>
+  </div>
+  <div class="gsbody" id="edDefList"></div>
+</div>
+
+<!-- 右键菜单（全站通用的一层，目前挂在编辑器标签页上）：内容由 app.js 的 ctxMenuShow 现拼，这里只留壳 -->
+<div class="ctxmenu" id="ctxMenu" hidden></div>
+
+<div id="roundModal" class="modal" hidden>
+  <div class="modal-box rmbox">
+    <div class="modal-head rmhead">
+      <b>弹屏看全貌</b>
+      <label class="rmpick" for="rmRound" title="选要看哪一轮，或整条会话一起摊开">看
+        <select id="rmRound"></select></label>
+      <button id="rmAllOpen" class="ghost mini" title="把弹层里每一轮都摊开（整条会话模式默认只展开最新一轮）">全部展开</button>
+      <button id="rmAllClose" class="ghost mini" title="把弹层里每一轮都收起来，只留每轮那一行标题">全部折叠</button>
+      <span class="muted" id="rmSub"></span>
+      <button id="rmSrc" class="ghost" title="这份全貌在 Markdown 渲染与源码之间切换（源码就是「复制 Markdown」拿到的那份）">查看原文</button>
+      <button id="rmCopy" class="ghost" title="复制这份全貌的 Markdown 源码，可粘给编辑器或下一问">复制 Markdown</button>
+      <span class="pill" id="rmCopySt" title="上一次复制的结果，恒显不闪退" hidden></span>
+      <button id="rmMax" class="ghost" title="占满整屏；也可以直接拽弹层右下角改变宽和高">大屏</button>
+      <button id="rmClose" class="ghost" title="关闭这层（Esc 同样可以）">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="hint" id="rmHint">左边那块只有半屏高，长回答要在里面滚好几下；这里把整轮问答摊开读，按轮次收/展（点每轮那一行标题）。原展示形式没动。</div>
+      <div id="rmBody"></div>
+    </div>
+  </div>
+</div>
+
+<div id="fdModal" class="modal" hidden>
+  <div class="modal-box full">
+    <div class="modal-head fdhead">
+      <b id="fdTitle">全文对比</b>
+      <span class="muted" id="fdPath">—</span>
+      <button id="fdPrev" class="ghost" title="跳到上一处改动（整份文件里改动行之间的跳转）">↑ 上一处改动</button>
+      <button id="fdNext" class="ghost" title="跳到下一处改动">↓ 下一处改动</button>
+      <span class="pill" id="fdPos" title="当前停在这份文件的第几处改动，一共几处">共 0 处改动</span>
+      <label class="chk" title="默认每处改动只带上下 4 行上下文，长段未改动的内容折起来；取消勾选就整份摊开">
+        <input type="checkbox" id="fdDense" checked><span class="faname">只看改动附近</span>
+      </label>
+      <button id="fdOpen" class="ghost" hidden
+        title="看这份文件的完整正文（不做左右两栏对比）——改动清单现在默认进对比，正文从这里进">打开正文</button>
+      <button id="fdCopy" class="ghost" title="复制这个文件在工作目录里的相对路径">复制路径</button>
+      <button id="fdClose" class="ghost" title="关闭这层对比（Esc 同样可以）">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="box info" id="fdNote" hidden></div>
+      <div id="fdBody"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (function () {
+    var b = window.__HUB_ASSET_BASE || '';
+    var m = document.getElementById('manualLink');
+    if (m) m.href = b + '/manual';
+    document.write('<script src="' + b + '/web/app.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+  })();
+</script>
+<script>
+  /* 启动完整性自愈（第六十批）：app.js 是 document.write 进来的同步脚本，跑到最后一行才置
+     window.__AH_BOOTED。内嵌 webview 偶发「同步脚本解析执行半路中断」（界面无响应、let 绑定
+     TDZ，实测本会话出现过多次；普通浏览器未复现）时，这里 load 后 2 秒检查一次：
+     没有标记就整页重载一次。sessionStorage 一次性标记防循环——重载还挂就不再动，如实显示。 */
+  (function () {
+    window.addEventListener('load', function () {
+      setTimeout(function () {
+        var retried = false;
+        try { retried = sessionStorage.getItem('ah_boot_retry') === '1'; } catch (e) { }
+        if (!window.__AH_BOOTED && !retried) {
+          try { sessionStorage.setItem('ah_boot_retry', '1'); } catch (e) { }
+          location.reload();
+        }
+      }, 2000);
+    });
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# 构建产物
+target/
+
+# 开发工具会话状态
+.mimosa/
+
+# 本机开发残留
+runtime_cp.txt
+test.txt
+
+# 日志与临时文件
+*.log
+*.tmp

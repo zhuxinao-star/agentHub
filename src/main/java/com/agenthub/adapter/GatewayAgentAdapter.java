@@ -1,0 +1,1324 @@
+package com.agenthub.adapter;
+
+import com.agenthub.adapter.AgentAdapter.ApprovalPort.Ask;
+import com.agenthub.adapter.AgentAdapter.ApprovalPort.Decision;
+import com.agenthub.authz.Secrets;
+import com.agenthub.artifact.LocalSnap;
+import com.agenthub.cfg.Config;
+import com.agenthub.cfg.McpManager;
+import com.agenthub.core.PathKey;
+import com.agenthub.core.ProcTree;
+import com.agenthub.observe.TaskArchive;
+import com.agenthub.workspace.WorkspaceBrief;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+
+/**
+ * 「平台自研 Agent」通道：模型走本机网关（免费），**循环也在平台自己手里**。
+ *
+ * 为什么要有它：各家 Agent CLI 的能力（读代码、改文件、跑命令）都长在它自己的模型循环上，
+ * 循环每走一步都要一次模型请求，把模型摘掉循环就没有驱动者——所以「只借能力、不借模型」
+ * 在 CLI 那边借不出来（实测：codex 与 opencode 的 mcp 子命令都是「管理外部 MCP 服务器」，
+ * 它们不把自己的工具端出来单卖）。出路是平台自己当驱动者：模型只决定下一步，工具由平台执行。
+ *
+ * 与「平台执行器」（{@link GatewayWriterAdapter}）的分工，两条并存、互不影响，用户按任务挑：
+ * 执行器＝平台贴上下文 → 模型出编辑块 → 平台校验落盘，一次性、不读盘、不跑命令；
+ * 这条＝模型自己 list/read/grep 找东西，再 edit/write，必要时申请跑命令，多轮。
+ *
+ * 安全边界（不可让）：
+ * 1. 一切路径过 {@link PathKey#inside}：只能碰任务工作目录内、且不在 .git 里的文件；
+ * 2. 未勾选「允许改文件」时，写类与命令类工具**根本不出现在工具目录里**，
+ *    模型真发过来了也只回拒绝并写明原因（两道都判，界面上才说得住）；
+ * 3. 命令必须先过审批。选项的档位与 ACP 通道一致（allow_once / allow_always / reject_once），
+ *    所以「始终允许」的授权表、审批中心记录、撤销与对账全部复用现成那套，不在这里另建一份记忆；
+ *    ask_user（要用户选方案）走的也是这条审批路，但它的选项里没有 always 档——方案确认每次都得问，
+ *    不会被「上次记住的放行」自动作答；
+ * 4. 轮次、总工具调用数、单条回执长度、累计回灌字符数都有硬上限，超了就带着已完成的部分收尾——
+ *    免费不等于可以无限转圈。
+ */
+public final class GatewayAgentAdapter implements AgentAdapter {
+    static final Logger log = LoggerFactory.getLogger(GatewayAgentAdapter.class);
+
+    static final int MAX_ROUNDS = 48;
+    static final int MAX_TOOL_CALLS = 160;
+    /** 自动续期（第六十八批，用户点单「提高上限并加自动续期」）：撞轮次/调用上限时自动延长一档
+     *  （各加一个 MAX_*）再收尾，全程只续一次——续完还撞就是真的转圈了，带着已完成部分收尾。 */
+    static final int AUTO_EXTEND_LIMIT = 1;
+    static final int MAX_TOOL_RESULT_CHARS = 12_000;
+    static final int MAX_CONTEXT_CHARS = 400_000;
+    static final int MAX_WRITE_CHARS = GatewayWriterAdapter.MAX_CONTENT_CHARS;
+    static final int LIST_ENTRIES = 300;
+    static final int GREP_HITS = 80;
+    static final int GREP_FILES = 3_000;
+    static final int GLOB_HITS = 200;
+    static final long COMMAND_TIMEOUT_MS = 120_000L;
+    /** 同一个工具+同样参数撞到这里＝模型卡住了，再问下去只是烧轮次。 */
+    static final int REPEAT_LIMIT = 3;
+    /** 一次问卷最多送几个方案给用户：再多就是一屏点不完，模型该自己先收敛到几个可选项。 */
+    static final int ASK_MAX_OPTIONS = 6;
+
+    private final Config cfg;
+    private final GatewayChat chat;
+    private final ObjectMapper om = new ObjectMapper();
+
+    public GatewayAgentAdapter(Config cfg, Secrets secrets) {
+        this.cfg = cfg;
+        this.chat = new GatewayChat(cfg, secrets);
+    }
+
+    /** 一次工具执行的结局。content 是回给模型的原文——失败原因必须写进正文，模型才可能自修。 */
+    record ToolOutcome(String content, boolean ok) {}
+
+    /**
+     * 平台自己当驱动者的多轮循环：模型每轮只决定"下一步调哪个工具"，读写与命令都由本平台代做，
+     * 直到它不再调工具或撞到某道上限。与执行器（一次性出编辑块）的分工见类注释，两条通道互不相干。
+     * 工作目录是硬要求（缺了直接抛）——这点与 CLI 通道"退回 user.dir"的口径不同，别以为都一样宽松。
+     * 几道上限（MAX_ROUNDS / MAX_TOOL_CALLS / MAX_TOOL_RESULT_CHARS / MAX_CONTEXT_CHARS / REPEAT_LIMIT）
+     * 是给"免费所以可以无限转圈"兜底的，撞线一律带着已完成的部分收尾（照样走 finish，不落空结果）；
+     * 回灌字符数是在整轮结束时才判的，一轮内多个回执先超再判是设计内的形状。
+     * 同样的工具加同样的参数，第 REPEAT_LIMIT+1 次起不再执行（前三次照做），只把"你在转圈"回灌给模型——
+     * 省的是轮次不是额度；systemPrompt 里那句「撞三次就会拦下」是手抄的字面量，与实际差一次。
+     * wrote 与 cmds 只数 ok 的：被围栏拒掉、被审批拒掉的都不算改动文件，别让统计比事实好看。
+     * answer 只记最后一次非空正文（不是各轮之和），所以结论必须落在最后一轮；三个 token 是各轮累加的，
+     * usage 帧统一由 finish 发，cost_usd 恒 0 是免费网关的真值不是缺采。
+     */
+    @Override
+    public void execute(RunContext ctx) throws Exception {
+        TaskArchive ar = ctx.archive();
+        String workdir = ctx.workdir();
+        if (workdir == null || workdir.isBlank()) {
+            throw new IllegalStateException("平台 Agent 必须选工作区目录：工具要在某个目录里读写执行（先在「工作区」里选一个目录）");
+        }
+        Path base = Path.of(workdir).toAbsolutePath().normalize();
+        if (!Files.isDirectory(base)) throw new IllegalStateException("工作目录不存在: " + base);
+
+        // 第七十一批：模型可带 @平台后缀跨平台点名；没后缀按通道绑定解析（没绑＝默认 llmGateway）。
+        GatewayChat.Selection sel = chat.select(ctx.profile().id(), ctx.model());
+        GatewayChat.Target tg = sel.target();
+
+        ctx.sink().emit("run_started", null, om.createObjectNode()
+            .put("model", ctx.modelOr(sel.model())).put("via", tg.label() + "+平台Agent")
+            .put("baseUrl", tg.baseUrl()).put("workdir", base.toString())
+            .put("fileAccess", true).put("allowWrite", ctx.allowWrite())
+            .put("loop", "平台自研工具循环").toString());
+
+        ArrayNode messages = om.createArrayNode();
+        messages.addObject().put("role", "system").put("content", systemPrompt(ctx.allowWrite()));
+        // 用户这一条走 GatewayChat 那个共用拼装：没贴图＝content 仍是字符串（与改造前同一副形状），
+        // 贴了图＝[{text},{image_url}...]。工具循环从第二轮起发的是 tool 回执，图只在这第一条里出现一次。
+        GatewayChat.addUserMessage(messages, briefPrompt(ctx, base), ctx.images());
+        List<McpSession> mcps = ctx.allowWrite() ? startMcpSessions(ctx) : List.of();
+        ArrayNode tools = toolCatalog(ctx.allowWrite(), mcps);
+
+        String model = "", answer = "", stop = "";
+        long tokIn = 0, tokOut = 0, tokCache = 0, contextChars = messageChars(messages);
+        int rounds = 0, calls = 0, wrote = 0, cmds = 0;
+        Map<String, Integer> seen = new LinkedHashMap<>();
+        java.util.Set<Integer> foldedIdx = new java.util.HashSet<>();   // 上下文压缩：已折叠的消息索引（只追加不删，索引稳定）
+        // 自动续期（第六十八批）：effective 随续期增长；只续 AUTO_EXTEND_LIMIT 次，续完再撞就收尾
+        int maxRounds = MAX_ROUNDS, maxCalls = MAX_TOOL_CALLS, extendsLeft = AUTO_EXTEND_LIMIT;
+        try {
+          for (int round = 1; round <= maxRounds; round++) {
+            rounds = round;
+            if (ctx.sink().cancelled()) { stop = "用户取消"; break; }
+            if (ctx.sink().aborted()) { stop = "平台规则中止"; break; }
+            String tag = "第" + round + "轮";
+            GatewayChat.ChatResult r = chat.exchange(ctx.taskId(), sel.model(), messages, tools, ctx.sink(), ar, tag, tg);
+            tokIn += r.tokIn();
+            tokOut += r.tokOut();
+            tokCache += r.tokCache();
+            if (model.isEmpty()) model = r.model();
+            if (!r.text().isBlank()) answer = r.text();
+            if (r.tools().isEmpty()) {
+                stop = r.text().isBlank() ? "模型既没调工具也没给正文" : "模型说完了";
+                break;
+            }
+
+            ObjectNode assistant = messages.addObject();
+            assistant.put("role", "assistant").put("content", r.text());
+            ArrayNode tc = assistant.putArray("tool_calls");
+            for (GatewayChat.ToolUse u : r.tools()) {
+                tc.addObject().put("id", u.id()).put("type", "function")
+                    .putObject("function").put("name", u.name()).put("arguments", u.argsJson());
+            }
+            contextChars += messageChars(assistant);
+
+            boolean stopNow = false;
+            for (GatewayChat.ToolUse u : r.tools()) {
+                if (calls >= maxCalls) {
+                    // 自动续期：还没续过就把上限翻一档继续跑（不中断任务），续过再撞才真的收尾
+                    if (extendsLeft > 0) {
+                        extendsLeft--;
+                        maxCalls += MAX_TOOL_CALLS;
+                        maxRounds += MAX_ROUNDS;
+                        ctx.sink().emit("message", "自动续期", om.createObjectNode()
+                            .put("text", "任务没做完：工具调用已达 " + calls + " 次上限，自动续期一档（轮次→"
+                                + maxRounds + "、调用→" + maxCalls + "），继续执行。").toString());
+                    } else {
+                        stop = "工具调用次数达到上限（" + maxCalls + "，已自动续期过）"; stopNow = true; break;
+                    }
+                }
+                if (ctx.sink().cancelled()) { stop = "用户取消"; stopNow = true; break; }
+                if (ctx.sink().aborted()) { stop = "平台规则中止"; stopNow = true; break; }
+                calls++;
+                String sig = repeatSignature(u);
+                int n = seen.merge(sig, 1, Integer::sum);
+                String outText;
+                boolean ok;
+                if (n > REPEAT_LIMIT) {
+                    outText = "这一手你已经原样重复调用过 " + n + " 次了。别再转圈：要么换个做法，要么直接用中文说明结论。";
+                    ok = false;
+                    ctx.sink().tool("result", u.name(), "failed");
+                } else {
+                    ctx.sink().tool("call", u.name(), null);
+                    ctx.sink().emit("tool_call", u.name(), callData(u).toString());
+                    ToolOutcome o = run(ctx, base, u, mcps);
+                    outText = o.content();
+                    ok = o.ok();
+                    ctx.sink().tool("result", u.name(), ok ? "completed" : "failed");
+                }
+                if (ok && switch (u.name()) {
+                    case "write_file", "edit_file", "delete_file" -> true;
+                    default -> false;
+                }) wrote++;
+                if (ok && "run_command".equals(u.name())) cmds++;
+                if (outText.length() > MAX_TOOL_RESULT_CHARS) {
+                    outText = outText.substring(0, MAX_TOOL_RESULT_CHARS) + "\n…[回执超长已截断]";
+                }
+                contextChars += outText.length();
+                messages.addObject().put("role", "tool").put("tool_call_id", u.id()).put("content", outText);
+                ar.frame("平台Agent→模型 " + tag + " " + u.name(), outText);
+                ctx.sink().emit("tool_result", u.name() + " · " + (ok ? "成功" : "失败"),
+                    om.createObjectNode().put("tool", u.name()).put("ok", ok).put("chars", outText.length())
+                        .put("content", cut(outText, 4000)).toString());
+                if (ctx.sink().aborted()) { stop = "平台规则中止"; stopNow = true; break; }
+            }
+            if (stopNow) break;
+            // 轮次耗尽且模型还没收尾（stop 为空＝这一轮又调了工具）：自动续期一档再继续（只续一次）
+            if (round >= maxRounds && extendsLeft > 0 && stop.isBlank()) {
+                extendsLeft--;
+                maxRounds += MAX_ROUNDS;
+                maxCalls += MAX_TOOL_CALLS;
+                ctx.sink().emit("message", "自动续期", om.createObjectNode()
+                    .put("text", "任务没做完：轮次已达 " + rounds + " 轮上限，自动续期一档（轮次→"
+                        + maxRounds + "、调用→" + maxCalls + "），继续执行。").toString());
+            }
+            if (contextChars > MAX_CONTEXT_CHARS) {
+                // 上下文压缩（第六十八批④）：把最早的未折叠工具回执逐条替换成一行标记，
+                // 腾出空间继续跑——只改 content 不动消息结构（assistant.tool_calls 的配对关系保持），
+                // 折叠过的索引记在 foldedIdx（ArrayNode 只追加，索引稳定）。降到限内就继续，折叠完仍超才收尾。
+                boolean foldedAny = false;
+                for (int mi = 0; mi < messages.size() && contextChars > MAX_CONTEXT_CHARS * 0.6; mi++) {
+                    if (foldedIdx.contains(mi)) continue;
+                    JsonNode msg = messages.get(mi);
+                    if (!"tool".equals(msg.path("role").asText())) continue;
+                    String c = msg.path("content").asText("");
+                    if (c.length() < 400) continue;                       // 短回执不值得折叠
+                    String mark = "[这条工具回执已折叠腾出上下文：原文 " + c.length() + " 字，开头——" + clip(c, 100) + "]";
+                    contextChars += mark.length() - c.length();
+                    ((ObjectNode) msg).put("content", mark);
+                    foldedIdx.add(mi);
+                    foldedAny = true;
+                }
+                if (foldedAny) {
+                    ctx.sink().emit("message", "上下文压缩", om.createObjectNode()
+                        .put("text", "上下文超限：已折叠早期工具回执腾出空间，继续执行（回执原文在任务档案里可查）。").toString());
+                }
+                if (contextChars > MAX_CONTEXT_CHARS) {
+                    stop = "累计上下文超过上限（" + MAX_CONTEXT_CHARS + " 字符，折叠早期回执后仍超）";
+                    break;
+                }
+            }
+        }
+        // for 自然退出（轮次耗尽且没续期/续完仍撞）：stop 补一句实话，别让收尾原因空白
+        if (stop.isBlank() && rounds >= maxRounds) stop = "轮次达到上限（" + rounds + "，已自动续期过一次）";
+
+          finish(ctx, ar, tg, model, tokIn, tokOut, tokCache, rounds, calls, wrote, cmds, answer, stop);
+        } finally {
+          for (McpSession ms : mcps) ms.close();   // MCP 会话随任务收口（每次任务启停，不常驻）
+        }
+    }
+
+    /** 一条消息真正进入上下文的文本量：正文、多段内容里的文字、tool_calls 的函数名与参数都算。
+     *  以前只统计工具回执，system/user/assistant 正文再长也不会触发压缩，大提示词会一直顶着上限跑。 */
+    private long messageChars(ArrayNode messages) {
+        long n = 0;
+        for (JsonNode m : messages) n += messageChars(m);
+        return n;
+    }
+
+    private long messageChars(JsonNode msg) {
+        if (msg == null) return 0;
+        long n = 0;
+        JsonNode content = msg.get("content");
+        if (content != null && content.isTextual()) {
+            n += content.asText("").length();
+        } else if (content != null && content.isArray()) {
+            for (JsonNode part : content) {
+                if (part.isTextual()) n += part.asText("").length();
+                else n += part.path("text").asText("").length();
+            }
+        }
+        for (JsonNode call : msg.path("tool_calls")) {
+            JsonNode fn = call.path("function");
+            n += fn.path("name").asText("").length();
+            n += fn.path("arguments").asText("").length();
+        }
+        return n;
+    }
+
+    /** 重复检测的签名：对象键按字典序递归排、空白折掉，模型把参数换个键序或加空格不等于换了做法。 */
+    private String repeatSignature(GatewayChat.ToolUse u) {
+        String raw = u.argsJson() == null ? "" : u.argsJson();
+        try {
+            return u.name() + "|" + om.writeValueAsString(canonicalJson(om.readTree(raw)));
+        } catch (Exception e) {
+            return u.name() + "|" + raw;
+        }
+    }
+
+    private Object canonicalJson(JsonNode n) {
+        if (n == null || n.isNull() || n.isMissingNode()) return null;
+        if (n.isObject()) {
+            Map<String, Object> out = new TreeMap<>();
+            n.fields().forEachRemaining(e -> out.put(e.getKey(), canonicalJson(e.getValue())));
+            return out;
+        }
+        if (n.isArray()) {
+            List<Object> out = new ArrayList<>();
+            for (JsonNode x : n) out.add(canonicalJson(x));
+            return out;
+        }
+        return om.convertValue(n, Object.class);
+    }
+
+    /**
+     * 启动已登记的 MCP server（第六十八批③，仅 allowWrite 时）：每个 server 一个 stdio 会话，
+     * tools/list 成功的才进名单；起不来/握手失败/没有工具的当场关闭并写一条时间线——
+     * MCP 桥坏了不能拖死主循环。工具命名 mcp_&lt;server&gt;__&lt;tool&gt;，防 server 名撞内置工具名。
+     */
+    private List<McpSession> startMcpSessions(RunContext ctx) {
+        List<McpSession> out = new ArrayList<>();
+        List<String> toolNames = new ArrayList<>();
+        for (Map<String, Object> s : McpManager.load(cfg)) {
+            String id = String.valueOf(s.get("name") == null ? "" : s.get("name")).strip();
+            if (id.isEmpty()) continue;
+            @SuppressWarnings("unchecked")
+            List<String> args = (List<String>) s.get("args");
+            McpSession ms = null;
+            try {
+                ms = new McpSession(id, String.valueOf(s.get("command")), args, s);
+            } catch (Exception e) {
+                ctx.sink().emit("message", "MCP " + id, om.createObjectNode()
+                    .put("text", "MCP 工具没接入：起不来（" + clip(e.getMessage(), 120) + "）。主循环不受影响。").toString());
+                if (ms != null) ms.close();
+                continue;
+            }
+            if (!ms.ready() || ms.tools.isEmpty()) {
+                ms.close();
+                ctx.sink().emit("message", "MCP " + id, om.createObjectNode()
+                    .put("text", "MCP 工具没接入：15 秒内没完成握手或没有提供工具。主循环不受影响。").toString());
+                continue;
+            }
+            out.add(ms);
+            for (Map<String, Object> t : ms.tools) toolNames.add(ms.prefix + t.get("name"));
+        }
+        if (!toolNames.isEmpty()) {
+            ctx.sink().emit("message", "MCP 工具已接入", om.createObjectNode()
+                .put("text", "已接入 " + toolNames.size() + " 个 MCP 工具：" + clip(String.join("、", toolNames), 300)
+                    + "。这些工具来自 " + out.size() + " 个 MCP server（仅本次任务）。").toString());
+        }
+        return out;
+    }
+
+    /** MCP 工具调用：转发 tools/call 到对应会话（按前缀找），60 秒封顶；找不到/失败都回 ok=false 让模型换法。 */
+    private ToolOutcome mcpToolCall(List<McpSession> mcps, GatewayChat.ToolUse u) {
+        String name = u.name();
+        McpSession ms = null;
+        for (McpSession s : mcps) if (name.startsWith(s.prefix)) { ms = s; break; }
+        if (ms == null) return new ToolOutcome("这个 MCP 工具的 server 已经不在本次会话里了（可能启动失败被跳过）。", false);
+        String tool = name.substring(ms.prefix.length());
+        try {
+            return ms.call(tool, u.argsJson());
+        } catch (Exception e) {
+            return new ToolOutcome("MCP 工具调用失败：" + clip(e.getMessage(), 160), false);
+        }
+    }
+
+    /**
+     * 一个 stdio MCP server 的会话（第六十八批③）：spawn → initialize → tools/list，之后 tools/call 按需转发。
+     * 生命周期跟随一次任务（execute 的 finally 里统一 close）；进程间的读写与 probe 同一套口径
+     * （虚拟线程收 stdout/stderr、按 id 轮询找回执）。
+     */
+    class McpSession {
+        final String id;
+        final String prefix;
+        final Process proc;
+        final List<Map<String, Object>> tools = new ArrayList<>();
+        private final ProcTree tree;
+        private final long handshakeMs;
+        private final long callMs;
+        private final StringBuilder out = new StringBuilder();
+        private int nextId = 10;
+        private boolean ready;
+
+        McpSession(String id, String command, List<String> args, Map<String, Object> cfgEntry) throws Exception {
+            this.id = id;
+            this.prefix = "mcp_" + id + "__";
+            List<String> argv = new ArrayList<>();
+            argv.add(command);
+            if (args != null) argv.addAll(args);
+            ProcessBuilder pb = new ProcessBuilder(argv).redirectErrorStream(false);
+            Object env = cfgEntry == null ? null : cfgEntry.get("env");
+            if (env instanceof Map<?, ?> em) {
+                for (Map.Entry<?, ?> en : em.entrySet()) {
+                    if (en.getKey() != null && en.getValue() != null) {
+                        pb.environment().put(String.valueOf(en.getKey()), String.valueOf(en.getValue()));
+                    }
+                }
+            }
+            Object cwd = cfgEntry == null ? null : cfgEntry.get("cwd");
+            if (cwd != null && !String.valueOf(cwd).isBlank()) {
+                Path dir = Path.of(String.valueOf(cwd));
+                if (!dir.isAbsolute()) dir = cfg.root.resolve(dir);
+                dir = dir.toAbsolutePath().normalize();
+                if (!Files.isDirectory(dir)) throw new IOException("MCP cwd 不存在或不是目录：" + dir);
+                pb.directory(dir.toFile());
+            }
+            long configured = timeoutMs(cfgEntry);
+            this.handshakeMs = configured > 0 ? configured : 15_000;
+            this.callMs = configured > 0 ? configured : 60_000;
+            proc = pb.start();
+            tree = ProcTree.watch(proc);
+            Thread.ofVirtual().start(() -> {
+                try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (out) { out.append(line).append('\n'); }
+                    }
+                } catch (Exception ignored) { }
+            });
+            Thread.ofVirtual().start(() -> {
+                try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(proc.getErrorStream(), StandardCharsets.UTF_8))) {
+                    while (br.readLine() != null) { /* stderr 只吞不存：MCP server 的日志会污染回执 */ }
+                } catch (Exception ignored) { }
+            });
+            try {
+                // MCP 握手是有顺序的：initialize 必须先拿到成功回执，才允许发 initialized 和 tools/list。
+                // 原来三条一口气发出去，server 还没完成初始化就收到 tools/list，握手失败却看不出来。
+                send(1, "initialize", Map.of(
+                    "protocolVersion", "2025-06-18",
+                    "capabilities", Map.of(),
+                    "clientInfo", Map.of("name", "agenthub-agent", "version", 0)));
+                Map<String, Object> init = await(1, handshakeMs);
+                if (init == null) {
+                    throw new IOException("initialize 在 " + (handshakeMs / 1000) + " 秒内没有回执");
+                }
+                if (init.get("error") != null) throw new IOException("initialize 被拒：" + init.get("error"));
+                send(0, "notifications/initialized", Map.of());
+                send(3, "tools/list", Map.of());
+                Map<String, Object> reply = await(3, handshakeMs);
+                if (reply == null) {
+                    throw new IOException("tools/list 在 " + (handshakeMs / 1000) + " 秒内没有回执");
+                }
+                if (reply.get("error") != null) throw new IOException("tools/list 被拒：" + reply.get("error"));
+                if (!(reply.get("result") instanceof Map<?, ?> resp)) {
+                    throw new IOException("tools/list 回执里没有 result 对象");
+                }
+                ready = true;
+                if (resp.get("tools") instanceof List<?> l) {
+                    for (Object x : l) if (x instanceof Map<?, ?> tm) {
+                        Map<String, Object> t = new LinkedHashMap<>();
+                        t.put("name", String.valueOf(tm.get("name")));
+                        t.put("description", String.valueOf(tm.get("description") == null ? "" : tm.get("description")));
+                        t.put("inputSchema", tm.get("inputSchema"));
+                        tools.add(t);
+                    }
+                }
+            } catch (Exception e) {
+                close();
+                throw e;
+            }
+        }
+
+        /** timeout 是登记里用户写的秒数；没写或写坏回 0＝用这一档的默认值。 */
+        private long timeoutMs(Map<String, Object> cfgEntry) {
+            Object v = cfgEntry == null ? null : cfgEntry.get("timeout");
+            double sec;
+            if (v instanceof Number n) sec = n.doubleValue();
+            else {
+                try { sec = Double.parseDouble(String.valueOf(v)); }
+                catch (Exception e) { return 0; }
+            }
+            if (!(sec > 0)) return 0;
+            return Math.max(1_000, Math.min(600_000, (long) (sec * 1000)));
+        }
+
+        boolean ready() { return ready; }
+
+        /** 发一条请求/通知；id=0 是通知（无回执）。 */
+        private void send(int id, String method, Object params) throws Exception {
+            ObjectNode msg = om.createObjectNode().put("jsonrpc", "2.0").put("method", method);
+            if (id > 0) msg.put("id", id);
+            msg.set("params", om.valueToTree(params == null ? Map.of() : params));
+            proc.getOutputStream().write((om.writeValueAsString(msg) + "\n").getBytes(StandardCharsets.UTF_8));
+            proc.getOutputStream().flush();
+        }
+
+        /** 行 → JSON Map（解析失败返回 null——stdout 里混着 MCP server 自己的日志行，跳过即可）。 */
+        private Map<String, Object> tryParse(String line) {
+            try { return om.readValue(line, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() { }); }
+            catch (Exception e) { return null; }
+        }
+
+        /** 在 stdout 行流里等指定 id 的完整 JSON-RPC 回执（含 result 或 error，毫秒）；超时返回 null。 */
+        private Map<String, Object> await(int id, long ms) {
+            long deadline = System.currentTimeMillis() + ms;
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive()) break;
+                String snap;
+                synchronized (out) { snap = out.toString(); }
+                for (String line : snap.split("\r?\n")) {
+                    Map<String, Object> parsed = tryParse(line);
+                    if (parsed != null && parsed.get("id") instanceof Number n && n.intValue() == id) {
+                        return parsed;
+                    }
+                }
+                try {
+                    TimeUnit.MILLISECONDS.sleep(120);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        /** tools/call 一条 MCP 工具：返回 result.content 里所有 text 的拼接（isError 时以失败收）。 */
+        ToolOutcome call(String tool, String argsJson) throws Exception {
+            Map<String, Object> arguments;
+            try {
+                JsonNode a = om.readTree(argsJson == null || argsJson.isBlank() ? "{}" : argsJson);
+                arguments = om.convertValue(a, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() { });
+            } catch (Exception e) {
+                return new ToolOutcome("参数不是合法 JSON：" + e.getMessage(), false);
+            }
+            int callId = ++nextId;
+            send(callId, "tools/call", Map.of("name", tool, "arguments", arguments));
+            Map<String, Object> reply = await(callId, callMs);
+            if (reply == null) return new ToolOutcome("MCP 工具 " + tool + " 在 " + (callMs / 1000) + " 秒内没回话。", false);
+            if (reply.get("error") != null) {
+                return new ToolOutcome("MCP 工具 " + tool + " 调用被拒：" + reply.get("error"), false);
+            }
+            if (!(reply.get("result") instanceof Map<?, ?> resp)) {
+                return new ToolOutcome("MCP 工具 " + tool + " 的回执里没有 result 对象。", false);
+            }
+            StringBuilder text = new StringBuilder();
+            boolean isErr = Boolean.TRUE.equals(resp.get("isError"));
+            if (resp.get("content") instanceof List<?> l) {
+                for (Object x : l) {
+                    if (x instanceof Map<?, ?> cm && "text".equals(String.valueOf(cm.get("type")))) {
+                        if (text.length() > 0) text.append('\n');
+                        text.append(String.valueOf(cm.get("text")));
+                    }
+                }
+            }
+            String body = text.length() == 0 ? "（MCP 工具无文本回执）" : text.toString();
+            if (body.length() > MAX_TOOL_RESULT_CHARS) body = body.substring(0, MAX_TOOL_RESULT_CHARS) + "\n…[回执超长已截断]";
+            return new ToolOutcome(body, !isErr);
+        }
+
+        void close() {
+            tree.reap();
+            try { proc.getOutputStream().close(); } catch (Exception ignore) { }
+        }
+    }
+
+    /** 收尾：usage 与 result 都由这里统一发（多轮的 token 必须累加，不能让最后一轮覆盖）。 */
+    private void finish(RunContext ctx, TaskArchive ar, GatewayChat.Target tg, String model, long tokIn, long tokOut, long tokCache,
+                        int rounds, int calls, int wrote, int cmds, String answer, String stop) throws Exception {
+        ctx.sink().flushDeltas();
+        ObjectNode data = om.createObjectNode();
+        data.put("input_tokens", tokIn).put("output_tokens", tokOut)
+            .put("cache_read_tokens", tokCache).put("cost_usd", 0);
+        data.put("model", model == null || model.isEmpty()
+            ? String.valueOf(tg.defaultModel() == null ? "" : tg.defaultModel()) : model);
+        ctx.sink().addMetric("agent_rounds", rounds);
+        // 改动文件数用跨通道都认的 files_written（写盘处每次 +1，与 ACP/执行器同口径），
+        // 不再另报一个同数值的 agent_files_written——两个键一个事实，界面上就是两行互相矛盾的读法。
+        ctx.sink().addMetric("agent_commands", cmds);
+        ctx.sink().emit("usage", null, data.toString());
+
+        StringBuilder sb = new StringBuilder();
+        if (answer.isBlank()) {
+            sb.append("循环停了（").append(stop).append("），模型最后一次没有给出正文。\n")
+              .append("本轮共 ").append(rounds).append(" 轮、").append(calls).append(" 次工具调用")
+              .append("；改动 ").append(wrote).append(" 个文件、命令 ").append(cmds).append(" 条。");
+        } else {
+            sb.append(answer);
+            if (!stop.isBlank() && !"模型说完了".equals(stop)) {
+                sb.append("\n\n（循环收尾：").append(stop).append("；本轮共 ").append(rounds)
+                  .append(" 轮、").append(calls).append(" 次工具调用、改动 ").append(wrote)
+                  .append(" 个文件、命令 ").append(cmds).append(" 条。）");
+            }
+        }
+        String result = sb.toString();
+        ar.result(result);
+        ctx.sink().emit("result", result, null);
+        log.info("[{}] 平台 Agent 收尾 轮次={} 工具调用={} 改文件={} 命令={} 模型={} 收尾原因={}",
+            ctx.taskId(), rounds, calls, wrote, cmds, model, stop.isBlank() ? "—" : stop);
+    }
+
+    // ===== 工具目录 =====
+
+    /**
+     * 只读档不给写类与命令类工具：目录里没有＝模型压根提不出这一手，
+     * 比「给了再把每一次都拦下来」少一类失败文案，界面也敢说「这一档不能改文件」。
+     */
+    ArrayNode toolCatalog(boolean allowWrite, List<McpSession> mcps) {
+        // ask_user 两档都给：它不碰磁盘，只把「这几个方案选哪个」挂到审批中心去问用户。
+        List<String> names = new ArrayList<>(List.of("list_dir", "read_file", "grep", "glob", "ask_user"));
+        if (allowWrite) names.addAll(List.of("write_file", "edit_file", "delete_file", "run_command"));
+        ArrayNode tools = om.createArrayNode();
+        for (String n : names) tools.add(tool(n));
+        // MCP 工具（第六十八批③）追加进目录：inputSchema 是 MCP 协议自带的 JSON Schema，直接转发
+        if (mcps != null) for (McpSession ms : mcps) {
+            for (Map<String, Object> t : ms.tools) {
+                ObjectNode mt = om.createObjectNode().put("type", "function");
+                ObjectNode mfn = mt.putObject("function").put("name", ms.prefix + String.valueOf(t.get("name")));
+                mfn.put("description", "MCP[" + ms.id + "] " + String.valueOf(t.get("description") == null ? "" : t.get("description")));
+                if (t.get("inputSchema") instanceof Map<?, ?> is) {
+                    mfn.set("parameters", om.valueToTree(is));
+                } else {
+                    mfn.putObject("parameters").put("type", "object");
+                }
+                tools.add(mt);
+            }
+        }
+        return tools;
+    }
+
+    /** 一个工具＝ {type:function, function:{name, description, parameters:{type:object, properties, required}}}。 */
+    ObjectNode tool(String name) {
+        ObjectNode tool = om.createObjectNode().put("type", "function");
+        ObjectNode fn = tool.putObject("function").put("name", name);
+        ObjectNode params = fn.putObject("parameters").put("type", "object");
+        ObjectNode props = params.putObject("properties");
+        ArrayNode required = params.putArray("required");
+        switch (name) {
+            case "list_dir" -> {
+                fn.put("description", "列出目录下直接的子项（文件和子目录）。path 不填＝工作目录根。");
+                props.putObject("path").put("type", "string").put("description", "相对工作目录的目录路径，可为空");
+            }
+            case "read_file" -> {
+                fn.put("description", "读取一个文本文件，返回带行号的内容。只能读工作目录内的文件。");
+                props.putObject("path").put("type", "string").put("description", "相对工作目录的文件路径");
+                props.putObject("from_line").put("type", "integer").put("description", "从第几行开始读，1 起，默认 1");
+                required.add("path");
+            }
+            case "grep" -> {
+                fn.put("description", "在工作目录的文本文件里搜一段文本。默认逐字匹配；传 regex:true 按 Java 正则匹配（如 \":\\\\s*int\\\\s+\\w+\\\\(\"）。");
+                props.putObject("pattern").put("type", "string").put("description", "要找的文本或正则");
+                props.putObject("path").put("type", "string").put("description", "只搜这个子目录或文件，可为空＝整个工作目录");
+                props.putObject("regex").put("type", "boolean").put("description", "true＝pattern 按正则匹配（默认 false 逐字匹配）");
+                props.putObject("ignore_case").put("type", "boolean").put("description", "是否忽略大小写，默认 false");
+                required.add("pattern");
+            }
+            case "glob" -> {
+                fn.put("description", "按文件名模式找文件（不读内容）。pattern 用 glob 语法：*.java、**／*.xml（双星跨目录）、src/**/*.java。返回相对路径列表。");
+                props.putObject("pattern").put("type", "string").put("description", "glob 文件名模式，如 *.java 或 **/*.xml");
+                props.putObject("path").put("type", "string").put("description", "从哪个子目录开始找，可为空＝工作目录根");
+                required.add("pattern");
+            }
+            case "ask_user" -> {
+                fn.put("description", "把「这几个方案选哪个」弹给用户确认，任务原地等他点。"
+                    + "用于：有多种可行做法且代价或影响不同、缺一个只有用户能定的口径（改哪个文件、保留兼容还是直接替换、"
+                    + "要不要动某段配置）。options 给 2~" + ASK_MAX_OPTIONS + " 条互相独立的中文方案，"
+                    + "每条把自己会发生什么写进字面里（用户只看这几行字就要能选）。这不是权限申请：跑命令照样走 run_command 自己的审批。");
+                props.putObject("question").put("type", "string").put("description", "要用户定的一件事，一句中文");
+                ObjectNode opts = props.putObject("options").put("type", "array");
+                opts.put("description", "候选方案，每条一句中文（原样显示给用户，只送前 " + ASK_MAX_OPTIONS + " 条）");
+                opts.putObject("items").put("type", "string");
+                required.add("question");
+                required.add("options");
+            }
+            case "write_file" -> {
+                fn.put("description", "整文件写入（新建或整篇覆盖）。只想改几行请用 edit_file，别把整个文件重写一遍。");
+                props.putObject("path").put("type", "string").put("description", "相对工作目录的文件路径");
+                props.putObject("content").put("type", "string").put("description", "要写入的完整内容");
+                required.add("path");
+                required.add("content");
+            }
+            case "edit_file" -> {
+                fn.put("description", "替换文件里的一段原文。search 必须逐字来自 read_file 的结果（含缩进）且在该文件里只出现一次。");
+                props.putObject("path").put("type", "string").put("description", "相对工作目录的文件路径");
+                props.putObject("search").put("type", "string").put("description", "被替换的原文，逐字复制");
+                props.putObject("replace").put("type", "string").put("description", "替换成的新内容");
+                required.add("path");
+                required.add("search");
+                required.add("replace");
+            }
+            case "delete_file" -> {
+                fn.put("description", "删除一个文件（相对工作目录）。");
+                props.putObject("path").put("type", "string").put("description", "相对工作目录的文件路径");
+                required.add("path");
+            }
+            default -> {
+                fn.put("description", "在工作目录里跑一条 Windows 命令（cmd.exe /c 后面这段）。"
+                    + "每次都要先经用户审批；用户拒了就换个做法，不要换着写法硬试。");
+                props.putObject("command").put("type", "string").put("description", "完整命令行，例如 dir /b 或 mvn -q -DskipTests package");
+                required.add("command");
+            }
+        }
+        return tool;
+    }
+
+    // ===== 工具执行 =====
+
+    /**
+     * 时间线里这一行要显示什么：把参数里的字符串字段（path/pattern/command…）原样摊进 data，
+     * 界面 app.js 的 TOOL_KEY_FIELDS 就认这些键名——沿用 CLI/ACP 那条口径，不在这另加一套字段。
+     * 参数解析不了就退回整段 args，宁可不漂亮也不能不显示。
+     */
+    private ObjectNode callData(GatewayChat.ToolUse u) {
+        ObjectNode n = om.createObjectNode().put("tool", u.name()).put("args", u.argsJson());
+        try {
+            JsonNode args = om.readTree(u.argsJson() == null || u.argsJson().isBlank() ? "{}" : u.argsJson());
+            args.fields().forEachRemaining(en -> {
+                if (en.getValue().isTextual() && !en.getValue().asText().isBlank()) {
+                    n.put(en.getKey(), clip(en.getValue().asText(), 400));
+                }
+            });
+        } catch (Exception ignore) {
+            // 非法 JSON：run() 会把原因回灌给模型，这里只保留 args 原文
+        }
+        return n;
+    }
+
+
+    /**
+     * 工具执行的总闸，三件事只在这里做：
+     * ① 参数不是合法 JSON 就直接把原因回灌给模型（不猜它想干什么，也不替它补默认参数）；
+     * ② 第二道写权限门——工具目录里没给写类工具是第一道，这里再按名字判一次并落 fs_write_denied，
+     *    两处都判才不会出现"网关答应了、平台没答应"；
+     * ③ 任何异常都收成 ok=false 的回执，绝不往外抛：抛出去这条循环就断了，模型也学不到教训。
+     * 目录里没有的工具名走 default 分支，回执里把这一档真能用的工具列全（模型看不见过去的清单只会接着编）。
+     */
+    ToolOutcome run(RunContext ctx, Path base, GatewayChat.ToolUse u, List<McpSession> mcps) {
+        JsonNode args;
+        try {
+            args = om.readTree(u.argsJson() == null || u.argsJson().isBlank() ? "{}" : u.argsJson());
+        } catch (Exception e) {
+            return new ToolOutcome("参数不是合法 JSON（" + e.getMessage() + "）。请按这个工具的说明重新给一次。", false);
+        }
+        boolean writeKind = switch (u.name()) {
+            case "write_file", "edit_file", "delete_file", "run_command" -> true;
+            default -> false;
+        };
+        if (!ctx.allowWrite() && writeKind) {
+            ctx.sink().emit("fs_write_denied", u.name(), "{\"reason\":\"allowWrite=false\"}");
+            return new ToolOutcome("这一轮没勾「允许改文件」，平台不放行写文件和命令。"
+                + "请把要改的内容用中文讲清楚（改哪个文件、原文是什么、换成什么），或者让用户勾上再重发。", false);
+        }
+        try {
+            if (u.name() != null && u.name().startsWith("mcp_")) return mcpToolCall(mcps, u);
+            return switch (u.name()) {
+                case "list_dir" -> listDir(ctx, base, args);
+                case "read_file" -> readFile(ctx, base, args);
+                case "grep" -> grep(ctx, base, args);
+                case "glob" -> glob(ctx, base, args);
+                case "write_file" -> writeFile(ctx, base, args);
+                case "edit_file" -> editFile(ctx, base, args);
+                case "delete_file" -> deleteFile(ctx, base, args);
+                case "run_command" -> runCommand(ctx, base, args);
+                case "ask_user" -> askUser(ctx, base, args);
+                default -> new ToolOutcome("平台没有这个工具：" + u.name() + "。能用到的只有 list_dir / read_file / grep / ask_user / "
+                    + (ctx.allowWrite() ? "write_file / edit_file / delete_file / run_command" : "（本次只读：写文件和命令都不可用）"), false);
+            };
+        } catch (Exception e) {
+            return new ToolOutcome("执行失败：" + e.getClass().getSimpleName() + " " + e.getMessage(), false);
+        }
+    }
+
+    /**
+     * 只列直接子项（Files.list，不递归）：目录排在前面，同类按名字忽略大小写排。
+     * path 为空就是工作目录根（resolveDir 负责），条目数撞到 LIST_ENTRIES 就补一句"进子目录再看"——
+     * 上限是给模型看的下一步做法，不是把列表截了了事。
+     * 空目录回 ok=true 并写明"这个目录是空的"：搜不到东西是有效信息，回失败只会让模型换个写法硬试。
+     * 这一家不像 grep 那样跳 .git / node_modules，列目录给的是真值。
+     * 目录也算一次读，所以发 fs_read（data 里带 tool=list_dir）；条目路径统一走 relOf，与围栏内其他回执同写法。
+     */
+    private ToolOutcome listDir(RunContext ctx, Path base, JsonNode args) throws IOException {
+        Path dir = resolveDir(base, args.path("path").asText(""));
+        ctx.sink().emit("fs_read", relOf(base, dir), "{\"tool\":\"list_dir\"}");
+        List<String> out = new ArrayList<>();
+        List<Path> kids = new ArrayList<>();
+        // 不能写 s.toList()：Stream.toList() 给的是不可变表，下一行 sort() 必炸
+        // （实测 t-033276d1：模型只 list_dir(".") 列一下根目录，回执就是 UnsupportedOperationException）。
+        try (Stream<Path> s = Files.list(dir)) { s.forEach(kids::add); }
+        kids.sort((a, b) -> {
+            boolean da = Files.isDirectory(a), db = Files.isDirectory(b);
+            return da != db ? (da ? -1 : 1) : a.getFileName().toString().compareToIgnoreCase(b.getFileName().toString());
+        });
+        for (Path p : kids) {
+            if (out.size() >= LIST_ENTRIES) { out.add("…[已达 " + LIST_ENTRIES + " 条上限，用 path 进子目录再看]"); break; }
+            out.add(relOf(base, p) + (Files.isDirectory(p) ? "/" : "（" + Files.size(p) + " 字节）"));
+        }
+        return new ToolOutcome(out.isEmpty() ? "（这个目录是空的）" : String.join("\n", out), true);
+    }
+
+    /**
+     * 读一个文本文件，回 `行号| 正文`。行号从 1 起、from_line 小于 1 按 1 处理；
+     * 内容先过 lf() 归一行尾，所以模型看到的行号与 edit_file 比对的文本是同一套（CRLF 文件不会错位）。
+     * 抬头写的是 split("\n",-1) 的行数，文件以换行结尾时会多出一个空行——宁可多算，不报小。
+     * 超过 MAX_TARGET_BYTES 直接不整读（回 ok=false 并指向 grep）：这条通道靠回灌推进，
+     * 塞一个几百 KB 的文件进去下一轮就废了。
+     * 正文长度按 MAX_TOOL_RESULT_CHARS 逐行累加，抬头的几十字不计入那份预算；截断时把"下一段该带的 from_line"
+     * 直接写进回执，模型照着续读就行，不用自己数行。
+     * from_line 超出总行数只剩一句抬头，仍算 ok=true（文件确实存在，这是读到了空段不是读失败）。
+     */
+    private ToolOutcome readFile(RunContext ctx, Path base, JsonNode args) throws IOException {
+        Path p = PathKey.inside(base.toString(), args.path("path").asText(""));
+        if (!Files.isRegularFile(p)) return new ToolOutcome("文件不存在：" + relOf(base, p), false);
+        if (Files.size(p) > GatewayWriterAdapter.MAX_TARGET_BYTES) {
+            return new ToolOutcome(relOf(base, p) + " 超过 " + (GatewayWriterAdapter.MAX_TARGET_BYTES / 1024)
+                + "KB，这个通道不整读大文件（要定位内容请用 grep，或把你关心的段落讲清楚）", false);
+        }
+        ctx.sink().emit("fs_read", relOf(base, p), "{\"tool\":\"read_file\"}");
+        String[] lines = GatewayWriterAdapter.lf(Files.readString(p, StandardCharsets.UTF_8)).split("\n", -1);
+        int from = Math.max(1, args.path("from_line").asInt(1));
+        StringBuilder sb = new StringBuilder("=== ").append(relOf(base, p)).append(" 共 ").append(lines.length).append(" 行");
+        if (from > 1) sb.append("，从第 ").append(from).append(" 行起");
+        sb.append(" ===\n");
+        int chars = 0;
+        for (int i = from - 1; i < lines.length; i++) {
+            String row = (i + 1) + "| " + lines[i] + "\n";
+            if (chars + row.length() > MAX_TOOL_RESULT_CHARS) {
+                sb.append("…[已截断，下一段请带 from_line=").append(i + 1).append(" 再读一次]\n");
+                break;
+            }
+            sb.append(row);
+            chars += row.length();
+        }
+        return new ToolOutcome(sb.toString(), true);
+    }
+
+    /**
+     * 搜文本：默认逐字匹配（contains），`regex:true` 时按正则编译（第六十八批，用户点单「grep 加正则支持」）。
+     * 非法正则不抛异常——把编译错误回灌给模型让它改写（自修循环的口径）。
+     * path 指到单个文件就只搜那个文件，指目录（含留空＝根）交给 collectFiles 走。
+     * 没命中也回 ok=true 并带上扫过的文件数：空手而归是结论，回失败只会逼它换个写法硬试。
+     * 两道上限各配一句下一步：文件数撞到 GREP_FILES 提示用 path 限定目录，
+     * 命中数撞到 GREP_HITS 就整轮收（break outer）并提示缩小 pattern——两者都不静默截断。
+     * 计数与跳过要分清：.git / node_modules / target 那三类连候选都不进（collectFiles 里就滤了），
+     * 而超大文件和读不成文本的二进制是在 scanned++ 之后才跳的，所以"扫了 N 个文件"里的 N 含这两类没真读成的。
+     * 命中行只留 clip(去行首空白, 240)：行首缩进对"在哪一行"没用，长行会把整份回执撑到 MAX_TOOL_RESULT_CHARS。
+     */
+    /**
+     * 搜文本：默认逐字匹配（contains），`regex:true` 时按正则编译（第六十八批，用户点单「grep 加正则支持」）。
+     * 非法正则不抛异常——把编译错误回灌给模型让它改写（自修循环的口径）。
+     * path 指到单个文件就只搜那个文件，指目录（含留空＝根）交给 collectFiles 走。
+     * 没命中也回 ok=true 并带上扫过的文件数：空手而归是结论，回失败只会逼它换个写法硬试。
+     * 两道上限各配一句下一步：文件数撞到 GREP_FILES 提示用 path 限定目录，
+     * 命中数撞到 GREP_HITS 就整轮收（break outer）并提示缩小 pattern——两者都不静默截断。
+     * 计数与跳过要分清：.git / node_modules / target 那三类连候选都不进（collectFiles 里就滤了），
+     * 而超大文件和读不成文本的二进制是在 scanned++ 之后才跳的，所以"扫了 N 个文件"里的 N 含这两类没真读成的。
+     * 命中行只留 clip(去行首空白, 240)：行首缩进对"在哪一行"没用，长行会把整份回执撑到 MAX_TOOL_RESULT_CHARS。
+     */
+    private ToolOutcome grep(RunContext ctx, Path base, JsonNode args) throws IOException {
+        String pattern = args.path("pattern").asText("");
+        if (pattern.isEmpty()) return new ToolOutcome("grep 要给 pattern（要找的文本或正则）。", false);
+        boolean ci = args.path("ignore_case").asBoolean(false);
+        boolean useRegex = args.path("regex").asBoolean(false);
+        java.util.regex.Matcher matcher = null;
+        if (useRegex) {
+            try {
+                java.util.regex.Pattern p = java.util.regex.Pattern.compile(pattern,
+                    ci ? java.util.regex.Pattern.CASE_INSENSITIVE : 0);
+                matcher = p.matcher("");
+            } catch (java.util.regex.PatternSyntaxException e) {
+                return new ToolOutcome("正则编译失败：" + e.getMessage() + "。修一下 pattern，或改用 regex:false 的逐字匹配。", false);
+            }
+        }
+        String needle = ci ? pattern.toLowerCase() : pattern;
+        Path root = PathKey.inside(base.toString(), args.path("path").asText(""));
+        List<Path> files = new ArrayList<>();
+        if (Files.isRegularFile(root)) files.add(root);
+        else collectFiles(base, root, files);
+        if (files.isEmpty()) return new ToolOutcome("没有可搜的文本文件（跳过 .git、node_modules、target 与超大文件）。", true);
+        List<String> hits = new ArrayList<>();
+        int scanned = 0;
+        outer:
+        for (Path f : files) {
+            if (scanned >= GREP_FILES) { hits.add("…[只扫了前 " + GREP_FILES + " 个文件，请用 path 限定目录]"); break; }
+            scanned++;
+            String text;
+            try {
+                if (Files.size(f) > GatewayWriterAdapter.MAX_TARGET_BYTES) continue;
+                text = GatewayWriterAdapter.lf(Files.readString(f, StandardCharsets.UTF_8));
+            } catch (Exception notText) { continue; }    // 二进制或编码不合的整文件跳过，不硬当文本搜
+            String[] lines = text.split("\n", -1);
+            for (int i = 0; i < lines.length; i++) {
+                boolean hit;
+                if (useRegex) {
+                    matcher.reset(lines[i]);
+                    hit = matcher.find();
+                } else {
+                    String hay = ci ? lines[i].toLowerCase() : lines[i];
+                    hit = hay.contains(needle);
+                }
+                if (!hit) continue;
+                hits.add(relOf(base, f) + ":" + (i + 1) + ": " + clip(lines[i].stripLeading(), 240));
+                if (hits.size() >= GREP_HITS) {
+                    hits.add("…[命中已达 " + GREP_HITS + " 条上限，请缩小 pattern 或用 path 限定目录]");
+                    break outer;
+                }
+            }
+        }
+        ctx.sink().emit("fs_read", (useRegex ? "regex " : "grep ") + clip(pattern, 60) + "（扫了 " + scanned + " 个文件）", "{\"tool\":\"grep\"}");
+        return new ToolOutcome(hits.isEmpty()
+            ? "没找到（扫了 " + scanned + " 个文件）。" + (useRegex
+                ? "正则没命中——试试更宽的 pattern，或改用 regex:false 的逐字匹配。"
+                : "pattern 是逐字匹配，不是正则——要按正则搜传 regex:true，或换一段更短的原文再试。")
+            : String.join("\n", hits), true);
+    }
+
+    /**
+     * 按文件名模式找文件（第六十八批，借鉴清单：glob 工具）——不读内容，只回相对路径。
+     * pattern 用 glob 语法（PathMatcher）：*.java、**&#47;*.xml（双星跨目录）、src/**&#47;*.java。
+     * 遍历口径与 collectFiles 一致（跳 .git / node_modules / target、最深 8 层、最多 GREP_FILES 个候选），
+     * 命中上限 GLOB_HITS 收尾并提示用 path 缩小范围——不静默截断。
+     * 空 pattern / 非法 glob 都回 ok=false 让模型改写；没命中回 ok=true（空手而归是结论）。
+     */
+    private ToolOutcome glob(RunContext ctx, Path base, JsonNode args) throws IOException {
+        String pattern = args.path("pattern").asText("");
+        if (pattern.isBlank()) return new ToolOutcome("glob 要给 pattern（文件名模式，如 *.java 或 **/*.xml）。", false);
+        java.nio.file.PathMatcher pm;
+        try {
+            String norm = pattern.replace('\\', '/').replaceFirst("^/", "");
+            pm = java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + norm);
+        } catch (Exception e) {
+            return new ToolOutcome("glob 模式不合法：" + e.getMessage() + "。示例：*.java、**/*.xml。", false);
+        }
+        Path root = PathKey.inside(base.toString(), args.path("path").asText(""));
+        if (!Files.isDirectory(root)) return new ToolOutcome("path 不是一个存在的目录：" + relOf(base, root), false);
+        List<String> out = new ArrayList<>();
+        int scanned = 0;
+        try (Stream<Path> walk = Files.walk(root, 8)) {
+            // Stream 不是 Iterable，不能直接 for-each（实测 ClassCastException）——走迭代器
+            java.util.Iterator<Path> it = walk.iterator();
+            while (it.hasNext()) {
+                Path p = it.next();
+                if (scanned >= GREP_FILES) { out.add("…[候选已到 " + GREP_FILES + " 上限，用 path 缩小范围]"); break; }
+                scanned++;
+                String name = p.getFileName() == null ? "" : p.getFileName().toString();
+                Path rel = root.relativize(p);
+                if (rel.getNameCount() == 0) continue;                       // 根自己不算命中
+                if (name.equals(".git") || name.equals("node_modules") || name.equals("target")) {
+                    if (Files.isDirectory(p)) continue;                      // 这三类整棵跳过
+                }
+                if (!pm.matches(rel)) continue;
+                out.add(relOf(base, p));
+                if (out.size() >= GLOB_HITS) { out.add("…[命中已达 " + GLOB_HITS + " 上限，用 path 缩小范围]"); break; }
+            }
+        }
+        ctx.sink().emit("fs_read", "glob " + clip(pattern, 60) + "（扫了 " + scanned + " 项）", "{\"tool\":\"glob\"}");
+        return new ToolOutcome(out.isEmpty()
+            ? "没找到匹配（扫了 " + scanned + " 项）。glob 语法示例：*.java 单层、**/*.xml 跨目录。"
+            : String.join("\n", out), true);
+    }
+
+    /** 收集要搜的文件：跳过 .git / node_modules / target，最多 GREP_FILES 个、最深 8 层。 */
+    private void collectFiles(Path base, Path root, List<Path> out) throws IOException {
+        if (!Files.isDirectory(root)) return;
+        try (Stream<Path> s = Files.walk(root, 8)) {
+            s.filter(Files::isRegularFile)
+             .filter(p -> {
+                 String f = p.toString().replace('\\', '/');
+                 return !f.contains("/.git/") && !f.contains("/node_modules/") && !f.contains("/target/");
+             })
+             .limit(GREP_FILES)
+             .forEach(out::add);
+        }
+        if (out.isEmpty()) return;
+        out.sort(Path::compareTo);
+    }
+
+    /**
+     * 整篇写入（新建或覆盖）。正文先过 lf()、写完由 keepEol 还原原文件行尾——CRLF 的文件被换成 LF
+     * 的话 git diff 会显示整篇改动，这一手比"少改一行"严重得多。
+     * content 全空白直接不写（回 ok=false）：空文件几乎都不是模型的本意，宁可让它重发。
+     * 超过 MAX_WRITE_CHARS 拒掉并指向 edit_file——这条通道是把回执灌回模型的，整篇塞进来下一轮就废了。
+     * 只在原文件存在且不超 MAX_TARGET_BYTES 时才读它；读不到就按 old="" 处理，代价是行尾风格退回 LF
+     * （这是"不整读大文件"必须付的，别以为 keepEol 总能保住原样）。
+     * LocalSnap.beforeWrite 必须在写之前：没进版本管理的文件只有此刻还留得到改前原文。
+     * 事件文本与回执用**字符数**，data 里的 bytes 是 UTF-8 **字节数**（ACP 通道那个同名字段装的却是字符数，
+     * 两处单位不同，别拿一个换算另一个）；files_written 每次成功 +1，同一文件写三遍就记 3。
+     */
+    private ToolOutcome writeFile(RunContext ctx, Path base, JsonNode args) throws IOException {
+        Path p = PathKey.inside(base.toString(), args.path("path").asText(""));
+        String content = GatewayWriterAdapter.lf(args.path("content").asText(""));
+        if (content.isBlank()) return new ToolOutcome("write_file 的 content 是空的，不写。", false);
+        if (content.length() > MAX_WRITE_CHARS) {
+            return new ToolOutcome("新内容 " + content.length() + " 字符，超过上限 " + MAX_WRITE_CHARS
+                + "。请分文件写，或只用 edit_file 改必要段落。", false);
+        }
+        boolean existed = Files.isRegularFile(p);
+        String old = existed && Files.size(p) <= GatewayWriterAdapter.MAX_TARGET_BYTES
+            ? Files.readString(p, StandardCharsets.UTF_8) : "";
+        if (p.getParent() != null) Files.createDirectories(p.getParent());
+        LocalSnap.beforeWrite(ctx.archiveDir(), base.toString(), p);
+        // 整写也保持原文件行尾风格：CRLF 的文件被换成 LF，git diff 会显示整篇改动
+        Files.writeString(p, GatewayWriterAdapter.keepEol(old, content), StandardCharsets.UTF_8);
+        // 平台 Agent 写盘接同一个作废口（过去这条谁都不清）：只清这个文件所属仓库的那一份快照
+        com.agenthub.workspace.FsBrowser.afterDiskWrite(p, !existed);
+        int bytes = content.getBytes(StandardCharsets.UTF_8).length;
+        ctx.sink().emit("fs_write", relOf(base, p) + " ← " + content.length() + " 字符" + (existed ? "（整篇覆盖）" : "（新建）"),
+            "{\"bytes\":" + bytes + ",\"mode\":\"write_file\",\"existed\":" + existed + "}");
+        ctx.sink().addMetric("files_written", 1);
+        log.info("[{}] 平台 Agent 写盘 {} {} 字节 existed={}", ctx.taskId(), relOf(base, p), bytes, existed);
+        return new ToolOutcome("已" + (existed ? "覆盖" : "写入") + " " + relOf(base, p) + "（" + content.length() + " 字符）。", true);
+    }
+
+    /**
+     * 原地替换一段原文。文件必须已存在（不存在让模型改用 write_file）、且不超过 MAX_TARGET_BYTES
+     * ——这个通道没有"整读大文件"这一档，超大文件不做原地替换。
+     * search / replace / 比对全部在 lf() 之后的文本上做，写回时才用 keepEol(raw, ...) 还原行尾，
+     * 所以模型从 read_file 复制来的段落不会因为 CRLF 而逐字失败。
+     * 唯一性由 {@link GatewayWriterAdapter#locate} 定：没找到与命中多次两种失败**分开报**
+     * （前者教它逐字复制，后者教它多带上下文），混成一句"没找到"模型就只能换个写法硬撞。平台绝不替它猜是哪一处。
+     * 写盘前留底；files_written 每次成功 +1。
+     * 两处单位：事件文本里是字符数、data 里的 bytes 是 replace 段的 UTF-8 字节数（不是整篇）。
+     * 切串用的是 locate 带回来的**命中长度**，不是 search 自己的长度——第三十四批之前用的是后者，
+     * 命中走了"剥掉末尾换行再找"那条退路时会静默多吞原文一个字符（docs/10 §6.2-B2），现在收口了。
+     */
+    private ToolOutcome editFile(RunContext ctx, Path base, JsonNode args) throws IOException {
+        Path p = PathKey.inside(base.toString(), args.path("path").asText(""));
+        if (!Files.isRegularFile(p)) return new ToolOutcome(relOf(base, p) + " 不存在。新建文件请用 write_file。", false);
+        if (Files.size(p) > GatewayWriterAdapter.MAX_TARGET_BYTES) {
+            return new ToolOutcome(relOf(base, p) + " 超过 " + (GatewayWriterAdapter.MAX_TARGET_BYTES / 1024) + "KB，不做原地替换。", false);
+        }
+        String raw = Files.readString(p, StandardCharsets.UTF_8);
+        String cur = GatewayWriterAdapter.lf(raw);
+        String s = GatewayWriterAdapter.lf(args.path("search").asText(""));
+        String r = GatewayWriterAdapter.lf(args.path("replace").asText(""));
+        if (s.isEmpty()) return new ToolOutcome("edit_file 的 search 是空的：要替换哪一段？请从 read_file 的结果里逐字复制。", false);
+        GatewayWriterAdapter.Hit hit = GatewayWriterAdapter.locate(cur, s);
+        if (hit.idx() < 0) {
+            return new ToolOutcome(relOf(base, p) + " 里没有这段 search 的逐字原文（缩进和换行都得一致）。"
+                + "先 read_file 看清当前内容，再原样复制一段过来。", false);
+        }
+        if (hit.multi()) {
+            return new ToolOutcome(relOf(base, p) + " 里这段 search 命中了多处，平台不替你猜是哪一处。请多带几行上下文让它唯一。", false);
+        }
+        String next = cur.substring(0, hit.idx()) + r + cur.substring(hit.idx() + hit.len());
+        LocalSnap.beforeWrite(ctx.archiveDir(), base.toString(), p);
+        Files.writeString(p, GatewayWriterAdapter.keepEol(raw, next), StandardCharsets.UTF_8);
+        com.agenthub.workspace.FsBrowser.afterDiskWrite(p, false);   // 改的是已有文件的内容，目录里没多东西
+        ctx.sink().emit("fs_write", relOf(base, p) + " ← 替换 " + hit.len() + " → " + r.length() + " 字符",
+            "{\"bytes\":" + r.getBytes(StandardCharsets.UTF_8).length + ",\"mode\":\"edit_file\"}");
+        ctx.sink().addMetric("files_written", 1);
+        log.info("[{}] 平台 Agent 改文件 {}（{} 字符换成 {} 字符）", ctx.taskId(), relOf(base, p), hit.len(), r.length());
+        return new ToolOutcome("已替换 " + relOf(base, p) + " 里的那一段。", true);
+    }
+
+    /**
+     * 删一个文件。只认常规文件：先判 isRegularFile，所以目录绝不会被递归删掉
+     * （代价是目录会收到一句"不存在，无需删除"，话不够准但行为是安全的）。
+     * 不存在也回 ok=false——"没删成"必须让模型知道，静默成功会让它接着往下写依赖这个文件的部分。
+     * Files.delete 之前先 LocalSnap.beforeWrite 留底，否则交付物 diff 无从知道删掉的那份原来写了什么。
+     * fs_write 的 mode=delete_file、bytes 恒 0（没有新内容可量），files_written 照样 +1：
+     * 那一列的口径是"这轮动了几个文件"，删除同样是一次改动。
+     */
+    private ToolOutcome deleteFile(RunContext ctx, Path base, JsonNode args) throws IOException {
+        Path p = PathKey.inside(base.toString(), args.path("path").asText(""));
+        if (!Files.isRegularFile(p)) return new ToolOutcome(relOf(base, p) + " 不存在，无需删除。", false);
+        LocalSnap.beforeWrite(ctx.archiveDir(), base.toString(), p);   // 删之前留底，交付物才知道删掉的那份原来写了什么
+        Files.delete(p);
+        com.agenthub.workspace.FsBrowser.afterDiskWrite(p, false);
+        ctx.sink().emit("fs_write", "删除 " + relOf(base, p), "{\"bytes\":0,\"mode\":\"delete_file\"}");
+        ctx.sink().addMetric("files_written", 1);
+        return new ToolOutcome("已删除 " + relOf(base, p) + "。", true);
+    }
+
+    /**
+     * 命令执行：先过审批再动手，档位与 ACP 通道同一套（allow_once / allow_always / reject_once），
+     * 所以平台的授权表、审批中心、撤销、对账记录全都直接管得到这条通道。
+     * 输出与退出码原样回给模型；超时强杀，不留孤儿子进程占着这条任务。
+     */
+    private ToolOutcome runCommand(RunContext ctx, Path base, JsonNode args) throws IOException {
+        String cmd = args.path("command").asText("").strip();
+        if (cmd.isEmpty()) return new ToolOutcome("run_command 要给 command。", false);
+        List<Map<String, Object>> options = List.of(
+            Map.of("optionId", "allow_once", "name", "允许这一次", "kind", "allow_once"),
+            Map.of("optionId", "allow_always", "name", "始终允许（这个工作区里的命令）", "kind", "allow_always"),
+            Map.of("optionId", "reject_once", "name", "拒绝", "kind", "reject_once"));
+        String askTitle = "平台 Agent 想跑命令：" + clip(cmd, 120);
+        ctx.sink().notePendingApproval(askTitle);   // 等人处置期间记下这一步，超时收尾那句要念得出它
+        Decision dec = ctx.approvals().request(new Ask(ctx.taskId(),
+            askTitle, options,
+            ctx.profile().id(), base.toString(), "run_command", true, null));
+        if (!"expired".equals(dec.reason())) ctx.sink().notePendingApproval(null);
+        if (dec.optionId() == null || dec.optionId().startsWith("reject")) {
+            if ("expired".equals(dec.reason())) ctx.sink().markAbort("approval_expired");
+            return new ToolOutcome("用户没有放行这条命令（" + (dec.reason() == null ? "用户点了拒绝" : dec.reason())
+                + "）。换个不用命令的做法，或者把你想干什么讲清楚让用户决定。", false);
+        }
+        ProcessBuilder pb = new ProcessBuilder("cmd.exe", "/c", cmd);
+        pb.directory(base.toFile());
+        pb.redirectErrorStream(true);
+        for (String k : CliHeadlessAdapter.SDK_ENV) pb.environment().remove(k);
+        long t0 = System.currentTimeMillis();
+        Process p = pb.start();
+        // 带上进程树：cmd.exe /c 包一层的命令，真干活的是它的子孙，取消只杀包装层就会留下
+        // 一个继续握着管道、继续往盘上写的孤儿（与 CliHeadless/ACP 同一坑，见 core/ProcTree）。
+        // 正常跑完不在这里收树——用户批准命令时起的服务归用户，平台不替它做决定；
+        // 但用户点了「取消」就是明确说了停，那棵树由 AgentAdapter.killTree 一起收掉。
+        AgentAdapter.RUNNING.put(ctx.taskId(),
+            new AgentAdapter.Running(p, com.agenthub.core.ProcTree.watch(p)));
+        StringBuilder out = new StringBuilder();
+        boolean[] truncated = {false};
+        // 读输出必须另开线程：以前是读完再 waitFor，而"读不到 EOF"正是命令挂住的表现——
+        // 那样超时形同虚设（管道不关就永远走不到超时那一步）。用户点取消时 TaskService
+        // 会经 RUNNING 杀掉进程，管道一关这个线程自然收口，所以这里不必再查 cancelled()。
+        Thread drain = Thread.ofVirtual().start(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    synchronized (out) {
+                        if (out.length() < MAX_TOOL_RESULT_CHARS) out.append(line).append('\n');
+                        else truncated[0] = true;
+                    }
+                }
+            } catch (IOException ignore) {
+                // 进程被杀时管道断裂是正常结局，输出已有多少算多少
+            }
+        });
+        boolean settled;
+        try {
+            settled = p.waitFor(COMMAND_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            String killed = AgentAdapter.killTree(ctx.taskId());
+            if (killed == null) p.destroyForcibly();
+            log.info("[{}] 命令被中断，进程树回收：{}", ctx.taskId(), killed == null ? "只杀到根进程" : killed);
+            return new ToolOutcome("这条命令被平台中断（任务先结束了），没拿到退出码。", false);
+        }
+        if (!settled) {
+            String killed = AgentAdapter.killTree(ctx.taskId());
+            if (killed == null) p.destroyForcibly();
+            log.info("[{}] 命令超时，进程树回收：{}", ctx.taskId(), killed == null ? "只杀到根进程" : killed);
+        }
+        try { drain.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        AgentAdapter.RUNNING.remove(ctx.taskId());
+        int code = settled ? p.exitValue() : -1;
+        ctx.sink().metric("exit_code", code);
+        long ms = System.currentTimeMillis() - t0;
+        String text;
+        synchronized (out) { text = out.toString(); }
+        log.info("[{}] 平台 Agent 命令退出码={} 用时={}ms 输出={} 字符：{}", ctx.taskId(), code, ms, text.length(), clip(cmd, 120));
+        if (truncated[0]) text = text + "…[输出超过 " + MAX_TOOL_RESULT_CHARS + " 字符已截断]\n";
+        return new ToolOutcome("退出码 " + code + "（用时 " + (ms / 1000) + " 秒）"
+            + (settled ? "" : "，超过 " + (COMMAND_TIMEOUT_MS / 1000) + " 秒没结束、已被平台杀掉") + "\n"
+            + (text.isEmpty() ? "（这条命令没有输出）" : text), code == 0);
+    }
+
+    /**
+     * 问用户选方案：任务原地挂在审批中心，直到用户点、拒绝、或等到超时（跟 run_command 同一个入口，
+     * 所以横幅、审批流水、桌面通知、超时收口全都复用现成的，界面上不必再加一套「问卷」概念）。
+     *
+     * 两处与命令审批刻意的不同：
+     * 1. 不给 allow_always 档——「这次选 A」不等于「以后这类问题都选 A」，所以问卷永远不会被平台
+     *    按已记住的授权自动作答（授权表按 agent+目录+工具+写档入键，这里连 always 都点不出来）；
+     * 2. 用户没答／点了拒绝，回给模型的是「没拿到答复」，绝不替他挑一个方案——
+     *    编出来的方案看着完整，实际是平台替用户做了本该用户做的决定。
+     */
+    private ToolOutcome askUser(RunContext ctx, Path base, JsonNode args) throws IOException {
+        String q = args.path("question").asText("").strip();
+        if (q.isEmpty()) return new ToolOutcome("ask_user 要给 question：一句中文说清要用户定什么。", false);
+        List<String> labels = optionLabels(args.path("options"));
+        if (labels.size() < 2) {
+            return new ToolOutcome("ask_user 至少要有两条不同的方案（收到 " + labels.size()
+                + " 条）。只有一条就别问：直接按那条做，或者把分歧讲清楚。", false);
+        }
+        int shown = Math.min(labels.size(), ASK_MAX_OPTIONS);
+        List<Map<String, Object>> options = new ArrayList<>();
+        Map<String, String> byId = new LinkedHashMap<>();
+        for (int i = 0; i < shown; i++) {
+            String id = "opt" + (i + 1);
+            byId.put(id, labels.get(i));
+            options.add(Map.of("optionId", id, "kind", "allow_once",
+                "name", "方案 " + (i + 1) + "：" + clip(labels.get(i), 200)));
+        }
+        options.add(Map.of("optionId", "reject_once", "kind", "reject_once",
+            "name", "都不选（先别动，我把顾虑说给你／换个问法再问）"));
+        String askTitle = "要你定方案：" + clip(q, 400);
+        ctx.sink().notePendingApproval(askTitle);   // 同上：这一发没人答时，收尾要说出等的是哪一道方案确认
+        Decision dec = ctx.approvals().request(new Ask(ctx.taskId(),
+            askTitle, options, ctx.profile().id(), base.toString(),
+            "ask_user", ctx.allowWrite(), null));
+        if (!"expired".equals(dec.reason())) ctx.sink().notePendingApproval(null);
+        String chosen = dec.optionId() == null ? null : byId.get(dec.optionId());
+        if (chosen == null) {
+            if ("expired".equals(dec.reason())) ctx.sink().markAbort("approval_expired");
+            String why = dec.reason() == null ? "用户点了「都不选」" : dec.reason();
+            ctx.sink().emit("ask_user", "方案确认没有拿到答复（" + why + "）",
+                om.createObjectNode().put("answered", false).put("reason", why).put("options", shown).toString());
+            return new ToolOutcome("用户没有回答这道方案确认（" + why + "）。"
+                + "不要替他编一个方案往下做：先做不需要这一步的部分，然后把到底在等什么写清楚，"
+                + "让用户重发或回答。" + (labels.size() > shown
+                ? "（你给了 " + labels.size() + " 条，只送了前 " + shown + " 条给用户。）" : ""), false);
+        }
+        ctx.sink().emit("ask_user", "用户选了：方案「" + clip(chosen, 200) + "」",
+            om.createObjectNode().put("answered", true).put("optionId", dec.optionId())
+                .put("choice", chosen).toString());
+        log.info("[{}] 平台 Agent 问卷「{}」用户选了 {}", ctx.taskId(), clip(q, 80), clip(chosen, 120));
+        return new ToolOutcome("用户选了：「" + chosen + "」。就按这一条做下去，同一个问题不要在这一轮里再问第二次。"
+            + (labels.size() > shown ? "（后面 " + (labels.size() - shown)
+            + " 条方案没送到用户面前，真要走到那一步再问一次。）" : ""), true);
+    }
+
+    /**
+     * options 参数的取法。字段声明的是字符串数组，但网关上不同模型真会把数组写成一段文字
+     * （`"options": "[\"A\",\"B\"]"` 或三行方案）——这一手不能把整条问卷判死，
+     * 所以按「数组 → 数组字面量文本 → 换行/分号分隔」三种写法收一次，收出几条是几条，去空去重。
+     */
+    private List<String> optionLabels(JsonNode given) throws IOException {
+        List<String> out = new ArrayList<>();
+        java.util.function.Consumer<String> add = s -> {
+            String v = s == null ? "" : s.strip();
+            if (!v.isEmpty() && !out.contains(v)) out.add(v);
+        };
+        if (given.isArray()) {
+            for (JsonNode o : given) add.accept(o.isTextual() ? o.asText() : o.toString());
+            return out;
+        }
+        if (!given.isTextual()) return out;
+        String raw = given.asText("").strip();
+        if (raw.startsWith("[")) {
+            try {
+                JsonNode parsed = om.readTree(raw);
+                if (parsed.isArray()) {
+                    for (JsonNode o : parsed) add.accept(o.isTextual() ? o.asText() : o.toString());
+                    return out;
+                }
+            } catch (Exception ignore) {
+                // 不像合法 JSON：接着按分隔符拆，拆不出来再由 askUser 回「至少两条方案」
+            }
+        }
+        for (String s : raw.split("[\\r\\n;；、]+")) add.accept(s);
+        return out;
+    }
+
+    // ===== 上下文与路径 =====
+
+    private String briefPrompt(RunContext ctx, Path base) throws IOException {
+        StringBuilder sb = new StringBuilder("【工作目录】").append(base).append('\n');
+        sb.append("\n【目录结构（最多 ").append(GatewayWriterAdapter.TREE_ENTRIES).append(" 项）】\n");
+        for (String t : WorkspaceBrief.tree(base, GatewayWriterAdapter.TREE_ENTRIES, GatewayWriterAdapter.TREE_DEPTH)) {
+            sb.append(t).append('\n');
+        }
+        sb.append("\n【用户指令】\n").append(ctx.prompt()).append('\n');
+        if (!ctx.allowWrite()) {
+            sb.append("\n（本次没勾「允许改文件」：你只能看和说，改不了文件、也跑不了命令。）\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 给模型的规矩，分档依据与 toolCatalog 同一个 allowWrite：两处清单必须对得上，
+     * 否则模型会提出目录里根本没有的工具，只换回一句"平台没有这个工具"，白烧一轮。
+     * 这一段是"规矩"，tool() 里那些 description 是"接口说明"——同源但两份独立文本，改一处不会带着另一处。
+     * 两个数字是手抄的字面量，别把它们当常量：「撞三次」对应 REPEAT_LIMIT（实现是第 REPEAT_LIMIT+1 次起才拦），
+     * 「2~6 条」的 6 对应 ASK_MAX_OPTIONS（tool() 里那份是拼常量出来的，改常量只会变那一处）。
+     * 真正拦下来的一直是 execute 与 askUser 里的常量判断，这里只是提前告知模型。
+     */
+    private String systemPrompt(boolean allowWrite) {
+        return """
+你是 AgentHub「平台 Agent」通道里的编程助手。模型由本机 llmGateway 提供，工具由平台执行——
+你自己碰不到磁盘：要读要写要跑命令，都得发起工具调用，由平台校验后代做。
+
+可用工具：
+%s
+硬规矩：
+1. path 一律相对工作目录。越界（工作目录之外、.git 里面）平台直接拒，别试。
+2. 先读后改：没用 read_file 看过的文件不要凭空 edit_file——search 必须逐字来自你读到的内容，连缩进都要一样。
+3. 改几行就用 edit_file（原文要在那个文件里唯一命中）；只有新建文件或整篇重写才用 write_file。
+4. 工具回执里写了失败原因，看清原因再换做法；同一次调用重复发没有意义，平台撞三次就会拦下。
+5. 有多种做法、代价或影响不一样，而这个口径只有用户能定（改哪个文件、保兼容还是直接替换、要不要动某段配置）：
+   用 ask_user 问，一次问一件事、给 2~6 条中文方案、每条把自己会发生什么写进字面。能自己读文件查到的别问；
+   用户没答或选了「都不选」，就不要替他挑——先做不用定的部分，然后在结论里写清卡在等什么。
+6. 做完或者确实做不了，就用中文正文给结论：改了哪些文件、还差什么、用户怎么验证。
+7. 面向用户的文字一律中文。
+""".formatted(allowWrite
+    ? "- list_dir(path?)：列目录\n- read_file(path, from_line?)：读文本文件（带行号）\n"
+      + "- grep(pattern, path?, regex?, ignore_case?)：搜文本（默认逐字，regex:true 按正则）\n"
+      + "- glob(pattern, path?)：按文件名模式找文件（*.java 单层、**/*.xml 跨目录）\n"
+      + "- ask_user(question, options[])：要用户在几个方案里定一个（任务原地等答复）\n"
+      + "- write_file(path, content)：新建或整篇覆盖\n- edit_file(path, search, replace)：替换一段原文\n- delete_file(path)：删文件\n"
+      + "- run_command(command)：跑一条命令，每次先经用户审批\n"
+    : "- list_dir(path?)：列目录\n- read_file(path, from_line?)：读文本文件（带行号）\n"
+      + "- grep(pattern, path?, regex?, ignore_case?)：搜文本（默认逐字，regex:true 按正则）\n"
+      + "- glob(pattern, path?)：按文件名模式找文件\n"
+      + "- ask_user(question, options[])：要用户在几个方案里定一个（任务原地等答复）\n"
+      + "（本次没勾「允许改文件」：写文件、改文件、删文件、跑命令都不可用；需要它们就用文字说清要改什么，让用户勾上再重发。）");
+    }
+
+    /** 目录类工具的路径解析：空串＝工作目录根；越界照样由 PathKey.inside 拒。 */
+    private Path resolveDir(Path base, String rel) throws IOException {
+        if (rel == null || rel.isBlank()) return base;
+        Path p = PathKey.inside(base.toString(), rel);
+        if (!Files.isDirectory(p)) throw new IOException(relOf(base, p) + " 不是目录（要读文件请用 read_file）");
+        return p;
+    }
+
+    /**
+     * 围栏内路径的统一展示写法：相对 base 再换成正斜杠。根目录 relativize 出来是空串，这里改回 "."——
+     * 空串进事件文本就是一行空白，界面上会被读成"没取到路径"。
+     * 只能用在 PathKey.inside 之后：越界路径交给 relativize 只会得到一串 "../"，
+     * 那类路径本该在围栏处就被拒，不该由这一层把它显示出去。
+     */
+    private static String relOf(Path base, Path p) {
+        String r = base.relativize(p).toString().replace('\\', '/');
+        // 列根目录时 relativize 给的是空串，界面那一行就成了一片空白；根用 "." 说。
+        return r.isEmpty() ? "." : r;
+    }
+
+    /**
+     * 折成一行：\r 与 \n 一律换成空格，再按**字符数**截断，超长补一个省略号——返回值最长 n+1，
+     * 别拿它的长度去验预算；null 回空串。
+     * 与 cut 的分工要说死：clip 给标题、命令行这类必须占一行的文案，cut 保留换行给"点开看原文"用。
+     * 该让用户看出那是多行文本的地方用了 clip，就等于把它压成一句话。
+     */
+    static String clip(String s, int n) {
+        if (s == null) return "";
+        String t = s.replace('\r', ' ').replace('\n', ' ');
+        return t.length() <= n ? t : t.substring(0, n) + "…";
+    }
+
+    /** 给界面看的回执原文：只截长度，换行留着（点开「原文」时要能看出那是个文件）。 */
+    static String cut(String s, int n) {
+        if (s == null) return "";
+        return s.length() <= n ? s : s.substring(0, n) + "\n…[点开看不全，完整回执在运行档案 frames.jsonl]";
+    }
+}

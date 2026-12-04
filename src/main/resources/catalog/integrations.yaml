@@ -1,0 +1,746 @@
+# 集成目录（「集成中心」视图的数据源）。
+#
+# 这是一份**静态内置**名单，打进 jar，运行时不联网抓取——界面显示的每一项都能在这里核对。
+# 名单来源：https://agentclientprotocol.com/get-started/agents （核对日期见 version）。
+#
+# 字段口径（缺省值由 cfg/Integrations.java 决定，不在这里重复一遍规则）：
+#   protocol   acp＝它自己讲 ACP（平台用 AcpAdapter 直连）| cli＝只有无头 CLI（走 CliHeadlessAdapter）
+#              unknown＝有 ACP 相关记载但启动参数没核对过 | none＝本机探过、确认没有无头入口
+#   command    要在 PATH 上找的命令名；留空＝命令名未知（不猜，界面会显示「未知」并允许你填）
+#   extraPaths 不在 PATH 时的补充探测位置：支持 %APPDATA% 这类环境变量；给目录则取其中最新的一份 exe
+#   acpArgs    protocol=acp 时启动 ACP 服务端的参数。**显式写 `acpArgs: []`＝核对过、它零参数就能起**
+#              （如 vibe-acp）；整个字段不写＝没核对过，接入草稿会拦住要你手填。这两种不能混，
+#              否则「不需要参数」会被当成「没核对」而判成接不了
+#   install    安装文档。**只写现场核对过的命令**（写法里带核对方式与日期）；没核对的就只给官方链接
+#   login      「打开它自己的 CLI → 登录 → 验证登录成功」这三步到底敲什么，写成 open/auth/verify/notes 四个键：
+#              前三条每行一条**能整行复制到终端**的原文命令（只写现场核对过的，查不到就留空字符串 ""，
+#              界面上显示「官方没给这条命令」而不是给你编一条看着像的）；notes 是必须在终端外做的事
+#              （比如要在 TUI 里再挑一次模型），逐行显示、不给复制按钮
+#   personalLogin free＝个人有免费档 / paid＝个人能登录但要付费订阅 / key＝只能自带 API key / none＝官方已撤个人入口
+#              字段缺失＝没查到（界面按「未核实」显示，不并进推荐区）
+#   license    现场核对到的许可证。平台依赖白名单是 Apache/MIT/BSD；专有许可的这一家**不拦接入**
+#              （二进制是你自己装的、平台不打包也不分发），但界面上会把许可原样标出来，要不要用由你判断
+#   update     「查更新」用（对应界面「集成中心」那条版本药丸）。两个键都必须**现场核对过**：
+#                pkg  它真身的 npm 包名（用来问一次更新源的 latest 版本号）
+#                cmd  装到这台机器上的那条更新命令**原文**（界面只给复制按钮，平台绝不自己执行）
+#              两个键齐了才查，缺一个就整条算「没登记」——界面上恒显「没登记更新源 · 平台不猜」。
+#              为什么不按命令名猜包名：npm 上同名的东西未必是它（opencode 就是本机桌面版 CLI 与 npm 的
+#              opencode-ai 两条线、两套版本号，猜上去等于把用户骗去降级装另一个产品）。
+#              为什么 cmd 也要核对而不是拼 `npm install -g <pkg>`：本机三家 npm 装的前缀各不相同
+#              （D:\ai-cli\OpenAI、D:\ai-cli\CodeBuddy、D:\nodejs），少半句 --prefix 就装到别处去了。
+#   redline    平台红线：写了就在界面上标灰、不给「接入」按钮（禁 Docker / 默认不接 都走这里）
+#   note       本机实测结论或注意事项，界面原样显示
+#
+# 想在不动 jar 的前提下改这份名单：在运行根建 config/integrations.yaml，同 id 的条目按字段覆盖。
+# 名单核对日期：ACP 名单本体是 2026-10-20 核对的；deveco-code 是 2026-11-12 按 npm 更新源与包内
+# README 增补并现场握手的（它不在 agentclientprotocol.com 那份名单里），所以来源写成两处。
+version: "2026-11-12"
+source: "https://agentclientprotocol.com/get-started/agents（2026-10-20 核对）＋ npm 更新源与包内 README（deveco-code，2026-11-12 核对）"
+entries:
+  # ---------- 本机已实测过的 ----------
+  - id: opencode
+    name: OpenCode
+    protocol: acp
+    docs: https://github.com/sst/opencode
+    command: opencode
+    extraPaths:
+      - "%LOCALAPPDATA%/Programs/@opencodedesktop/resources/opencode-cli.exe"
+      - "%APPDATA%/ai.opencode.desktop/cli"
+    acpArgs: ["acp"]
+    install:
+      - "本机已经有：桌面版自带的 CLI（opencode v2.0.20），实测不在 PATH 里，靠 extraPaths 探到"
+      - "命令行版看官方文档；npm 上的 opencode-ai 现场核对是 1.19.2（2026-10-16 npm view），和本机 2.0.20 不是一条线，别照着它装"
+      - "Windows 官方只给这三条（2026-10-19 核对 opencode.ai/docs）：scoop install opencode / choco install opencode / npm install -g opencode-ai"
+      - "别去找 PowerShell 一行式：官方 https://opencode.ai/install.ps1 现场核对是 404，装了个不存在的脚本只会浪费你十分钟"
+    login:
+      open: opencode
+      auth: opencode auth login
+      verify: ""
+      notes:
+        - "打开：终端里直接敲 opencode 进 TUI（官方文档：Windows 推荐在 WSL 里跑）"
+        - "登录：TUI 里输 /connect 选提供商——它个人入口叫 /connect，不是别家那种 /login；上面那条 opencode auth login 是它的命令行等价写法"
+        - "验证：没有能整条复制的命令行——在 TUI 里输 /models，能列出模型并选中一个，才算真登进去了"
+    personalLogin: key
+    license: "MIT（npm 包 opencode-ai 1.19.3 的 license 字段，2026-10-19 npm view；仓库自身的 license 字段仍未核到）"
+    note: >-
+      实测 2026-10-16：initialize→session/new→session/set_config_option 全通，agentInfo=OpenCode 2.0.20，
+      session/new 回里带 model 选项（当前 opencode/exo-free，另有 plan 只读模式）。
+      它用的是自己的登录态与额度，不吃 8317 网关。
+      官方 Zen 页确实挂着「Free models」专区（限时免费模型），但接入路径要求先在控制台补计费信息再粘 API key，
+      所以个人档算 key 不算 free。另注意官方文档写明 OpenCode 1 与 2 不能并存安装，
+      npm 上 @opencode/cli 那个包自述是 "package bootstrap — not a functional release"，别照它装。
+
+  - id: claude-agent
+    name: Claude Agent（Claude Code）
+    protocol: cli
+    docs: https://platform.claude.com/docs/en/agent-sdk/overview
+    command: claude
+    install:
+      - "本机已装：D:/nodejs/claude.cmd（已在注册表里，走 CLI_HEADLESS 通道，不是 ACP）"
+    update:
+      pkg: "@anthropic-ai/claude-code"
+      cmd: 'npm install -g @anthropic-ai/claude-code'
+    license: "专有（npm 包 @anthropic-ai/claude-code 2.1.304 的 license 字段写作 SEE LICENSE IN README.md，2026-10-20 向更新源现场核对）"
+    note: "已接入为 claude-code（CLI 无头 + 提示词走 stdin）。名单里它另有 ACP 路线（Zed 的 SDK 适配器），两条通道别同时接成两家。"
+
+  - id: qoder-cli
+    name: Qoder CLI
+    protocol: cli
+    docs: https://docs.qoder.com/cli/acp
+    command: qodercli
+    install:
+      - "本机已装：C:/Users/PC/.qoder/bin/qodercli/qodercli.exe（已在注册表里，走 CLI_HEADLESS 通道）"
+    note: "已接入为 qoder-cli（CLI 无头 + --list-models 现读模型）。官方另有 ACP 文档，需要时再单独接一家。"
+
+  # ---------- 用户点过名、本机探过的 ----------
+  - id: trae
+    name: Trae（字节 IDE / TRAE CLI）
+    protocol: acp
+    docs: https://docs.trae.cn/cli
+    command: trae-cli
+    extraPaths:
+      - "D:/ai-cli/trae-cli/bin/trae-cli.exe"
+    acpArgs: ["acp", "serve"]
+    install:
+      - "本机已装：D:/ai-cli/trae-cli/bin/trae-cli.exe（version 0.121.3，build 2026-10-09；同目录 ta/trae-agent/traecli 是同一个二进制的别名）"
+      - "平台不下载、不执行任何第三方安装：这个路径是你自己装的，这里只登记它"
+      - "官方 Windows 一行式（2026-10-19 核对 docs.trae.cn 快速开始）：irm https://trae.cn/trae-cli/install_v2.ps1 | iex"
+      - "macOS/Linux 官方写法：sh -c \"$(curl -fsSL https://trae.cn/trae-cli/install_v2.sh)\""
+    login:
+      open: traecli
+      auth: traecli login
+      verify: traecli login status
+      notes:
+        - "打开：本机 trae-cli / ta / trae-agent 三个别名都认（实测它 --help 的 Aliases 段），进的是同一个交互式 TUI"
+        - "登录：官方子命令表原文 Manage authentication (default, PAT, status, logout)；走访问令牌那档是 traecli login --with-trae-pat，令牌在 TRAE 企业版控制台 → 个人信息 → 访问令牌 → 生成 CLI 登录令牌"
+        - "验证：login status 回登录态之后，再敲 traecli models 能列出模型才算真通（本机实测：没登录时这条一个字符都不输出）"
+        - "还差一步：TUI 里输 /model 挑一个。不挑的话它自己的 doctor 会一直报 no effective model configured，走 ACP 时 session/prompt 被顶回「Models is required」"
+    license: "专有（2026-10-19 未见到官方开源仓库；接入需你自己放行）"
+    note: >-
+      实测 2026-10-17（用户放行接入，撤掉原来的「默认不接」红线）：trae-cli acp serve 走 stdio ACP 能握手——
+      initialize 回 protocolVersion=1，session/new 给出 sessionId。但 agentCapabilities 里没报 loadSession 之外的模型，
+      session/new 的 models.availableModels=null、configOptions 里 id=model 那项 0 个可选项，
+      所以此刻它没有模型可指：session/prompt 直接被顶回来「failed to create agent: Models is required」，
+      它自己的 doctor 也报「no effective model configured」，日志里是「secret not found in keyring」＝没登录。
+      要真跑起来，先在你自己的终端里 trae-cli 交互界面登录并选一次模型（/model），平台这边不代你登录。
+      方法探测：session/set_model 它认（回「model 'x' not found」而不是 method not found），
+      session/set_mode 可用（modes 给了 default / bypass_permissions / plan 三档），session/list 也有。
+      两条要注意：① 它的写权限不看我们声明的 fs.writeTextFile，而是看 mode——只读档要不要顺手设 plan 还没定，
+      设了它可能改成只出方案不作答，所以平台现在不动它的 mode；② 它自己往
+      C:/Users/PC/AppData/Local/trae-cli/（日志、sessions、crashmarks）和 C:/Users/PC/.trae（配置，首次配模型时建）写东西，
+      实测它只认 TRAE_CLI_API_HOST 一个环境变量，没有改落盘目录的开关，平台拦不住。
+
+  - id: codebuddy
+    name: CodeBuddy Code（腾讯云 AI 编程 CLI）
+    protocol: acp
+    docs: https://www.codebuddy.cn/docs/cli/acp
+    command: codebuddy
+    extraPaths:
+      - "D:/ai-cli/CodeBuddy/codebuddy.cmd"
+      - "D:/nodejs/codebuddy.cmd"
+      - "%APPDATA%/npm/codebuddy.cmd"
+    acpArgs: ["--acp"]
+    install:
+      - "本机已装（2026-10-17 按用户要求装到 D 盘）：D:/ai-cli/CodeBuddy/codebuddy.cmd，version 2.168.2"
+      - "装法（npm 前缀与缓存都指到 D 盘，一个字节都不落 C）：npm install -g --prefix D:\\ai-cli\\CodeBuddy --cache D:\\ai-cli\\.npm-cache @tencent-ai/codebuddy-code"
+      - "别照命令名去装：npm 上单名的 codebuddy（1.0.0，MIT）是个 Hello-World 占位包，装上来不是它；真身是 @tencent-ai/codebuddy-code"
+      - "同包一次给出四个命令名：codebuddy / cbc / codebuddy-code / codebuddy-lowmem（bin 字段现场核对），本目录条目认 codebuddy"
+    login:
+      open: codebuddy
+      auth: ""
+      verify: ""
+      notes:
+        - "打开：同包的 cbc / codebuddy-code / codebuddy-lowmem 都进同一个交互模式"
+        - "登录：官方没给独立的 login 子命令（2026-10-19 没查到原话），实测是首次跑它自己引导。它 ACP initialize 回包自报四条 authMethods——iOA、external Google/Github、internal WeChat、selfhosted 企业域（2026-10-17 现场读回包，不是抄文档），个人微信/Google/GitHub 都在里面"
+        - "验证：回这一页点「重新探测」，模型下拉能列出 18 个模型（默认 hy4-preview）就说明登录态通了；探得到可执行文件却列不出模型，多半还卡在登录"
+        - "一个坑：接入后头两次 session/new 会报 Authentication required，其实是它拿迁移过来的旧配置做 SQLite 迁移与会话分片修复，隔一分钟再点一次刷新才是它的真相"
+    update:
+      pkg: "@tencent-ai/codebuddy-code"
+      cmd: 'npm install -g --prefix D:\ai-cli\CodeBuddy --cache D:\ai-cli\.npm-cache @tencent-ai/codebuddy-code'
+    license: "专有（包 license 字段写作 SEE LICENSE IN README.md，2026-10-17 现场核对）"
+    note: >-
+      实测 2026-10-17（用户放行安装并接入，已跑通）：codebuddy --acp 就是 stdio ACP——initialize 回 protocolVersion=1、
+      agentInfo 空、agentCapabilities 里 loadSession=true / multitaskSupport=true / metaPromptSupport=true，
+      authMethods 给了四条（iOA、external Google/Github、internal WeChat、selfhosted 企业域）。
+      端到端证据：用户自己下发的 t-06806da9「测试CodeBuddy是否能通」走这家、点名模型 step-5-preview，
+      31.4 秒 / 75 帧 / stopReason=end_turn / succeeded，结果正文已进会话 s-4015d779。
+      一个坑值得记住：接入后头两次 session/new 被顶回来 {"code":-32000,"message":"Authentication required"}，
+      当时以为要用户自己登录；其实它正拿迁移过来的旧配置做 SQLite 迁移与会话分片修复，修完再探测就认证过了，
+      session/new 回 18 个模型（默认 hy4-preview）外加 mode / thought_level / sandbox / multitask 四组 configOptions。
+      所以「第一次探测报 auth」不等于没登录，隔一分钟再点一次刷新才是它的真相。
+      模型名单里的 x0.29 credits 这类倍率它写在 description 里，平台没拿来当成本显示（这条通道 costTier=quota，
+      花的是它自己的登录额度，不吃本平台的 8317 网关）。
+      权限：它自带八档 permission mode（default＝每个工具首次都要批准），平台没有去改它的 mode，
+      按它当前值跑；它真发 session/request_permission 时走平台的审批中心，用户在界面上批准/驳回。
+      进程树：接入实测抓到 .cmd 启动器要 cmd.exe 包一层、只杀包装层会让真 ACP 服务活成孤儿
+      （一次探测留过 4 个 node.exe、它们还在往下 spawn 插件 MCP），已按通用机制修好（core/ProcTree，
+      实测一次探测回收 18 个子孙、一次真任务回收 30 个）。
+      落盘：CODEBUDDY_CONFIG_DIR=D:/ai-cli/CodeBuddy/config 与 CODEBUDDY_CODE_DEBUG_LOGS_DIR=D:/ai-cli/CodeBuddy/config/logs
+      两个开关实测都认（会话、local_storage、插件市场、调试日志全进了 D 盘），这两个变量已经写进你的用户级环境变量；
+      唯一漏网的是内存看门狗——dist/codebuddy.js 里 resolveCliMemWatchLogPath 写死 os.homedir()/.codebuddy/logs/memwatch/，
+      两个开关都管不到它，每次跑留一个 cli-memwatch-<pid>.log 在 C 盘（几 KB，它自带清理：最多 100 份、留 7 天）。
+      两条没核对过的：官方页还出现 --serve 与 --multitask，与 --acp 的分工没写清楚；
+      它的多 Agent「团队」用 _meta 的 codebuddy.ai/teamUpdate 与 session_info_update 传，平台按标准 sessionUpdate 处理，
+      这些私有扩展目前会被忽略掉——等它真派子 Agent 跑一轮才知道会不会漏显示。
+      路由不会自己挑它：config/routes.yaml 的 prefer 名单里没有 codebuddy，只有你在下拉框里点名才走它；
+      写进注册表时 parallelSafe=false，所以它不进赛马名单（它会往工作目录写盘，两家并写同一目录会互相覆盖）。
+      包 license 字段写作 "SEE LICENSE IN README.md"，不是白名单里的 Apache/MIT/BSD——
+      平台只按你本机已有路径调用它，不打包也不分发。
+
+  - id: dsh
+    name: DSH Desktop
+    protocol: unknown
+    docs: ""
+    command: dsh
+    install:
+      - "本机已有桌面端：C:/Users/PC/AppData/Roaming/DSH Desktop（cli/<hash>/ 里只有 launch.cmd、welcome.cmd）"
+      - "launch.cmd 实测是 start 一个 PowerShell 交互窗口（-NoExit），不是无头协议入口"
+    note: >-
+      实测 2026-10-16：PATH 上找不到 dsh；C:/Users/PC/.dsh 下是 agents-anywhere/bridge、profiles、sessions、settings.yaml。
+      要接得先知道它的无头命令名——你给命令名我再探一次。
+
+  - id: zcode
+    name: ZCode
+    protocol: unknown
+    docs: ""
+    command: "D:/nodejs/node.exe"
+    install:
+      - "CLI 主程序就在桌面端安装目录里：resources/glm/zcode.cjs（0.17.1，2026-11-14 实测 --version/--help 可跑）；"
+      - "跑法：node zcode.cjs -p <提示词> --output-format stream-json --mode plan|edit --cwd <目录>（node 用系统 D:/nodejs/node.exe 实测可跑）"
+    note: >-
+      实测 2026-11-14（第五十七批同期专项探查；更新 2026-10-16 旧结论「没探到可执行文件」——当时只扫了 PATH 与 AppData）：
+      桌面端安装目录里有完整无头 CLI（resources/glm/zcode.cjs，0.17.1，15.7MB Node 包），命令面含
+      -p 无头单发 / --output-format text|json|stream-json / --mode build|edit|plan|yolo|guarded / --cwd /
+      --resume <sessionId> / --attach / --disallowed-tools / app-server（stdio 协议）。
+      **接入被厂商架构挡死（2026-11-14 五种库状态 × 多环境配方全部复现）**：会话库
+      C:/Users/PC/.zcode/cli/db/db.sqlite 的路径在包内硬编码（homedir 拼接，ZCODE_STORAGE_DIR/DATA_BASE_DIR 改不动），
+      且引擎 bootstrap 对该库做「单属主」校验（0024_session_database_identity 引入）——桌面端主进程/常驻引擎持有属主时，
+      任何独立 spawn 的引擎进程（-p / app-server --stdio）都在 migrate_session_db 阶段死于
+      「Migration transaction ownership mismatch」；全新空库、一致性快照副本同样失败；
+      zcode-runtime-host.exe 离开桌面主进程也无法独立运行（control pipe failed (2)，它要桌面当管道服务端）。
+      官方出路：智谱提供 (a) CLI 会话库路径可配 / 独立数据目录支持，或 (b) app-server 允许外部客户端接入——
+      两者居一即可接（命令面与协议面都已备好，session/create|send|events|stop|setMode… 与平台 AgentAdapter 一一对应）。
+      桌面私有管道（zcode-runtime-* / ZCODE_OFFICIAL_ENDPOINT）桥接属逆向路径，按平台红线不做。
+      **第三方桥接方案存在（2026-11-14 网络核查）**：zcode-open-bridge（github.com/tizerluo/zcode-open-bridge，MIT，
+      纯 Python 标准库单文件组件）——acp-bridge 组件把 ZCode 桥成标准 ACP Agent（session/new|prompt|subscribe，
+      真流式事件流），平台的 ACP 适配器可直连；另有 mcp-server（stable）与 agent-help（stable）组件。
+      官方复查文档（recheck-3.16.2，macOS）确认：**桌面 App 运行时桥接可用**（desktop-continuous 订阅模式，
+      create→subscribe→send→事件流→stop→resume 全通），核心机制绕开本条目的会话库单属主冲突。
+      未决事项：① 桥作者只验证过 macOS，Windows 未测（桥是纯 stdlib Python，理论跨平台）；② 本机安装的
+      桌面 3.18.2 晚于作者最后复查的 3.16.2 一档；③ 本机网络到 GitHub 不稳（raw 域名被干扰），桥本体
+      （175KB Python 脚本）暂未下载成功，Windows 实测待网络可用或用户手动下载后进行。
+
+  - id: deveco-code
+    name: DevEco Code（华为 HarmonyOS AI Agent）
+    protocol: acp
+    docs: https://gitcode.com/openharmony-sig/deveco-code
+    command: deveco
+    extraPaths:
+      - "D:/ai-cli/DevEcoCode-cli/node_modules/@deveco/deveco-code/bin/deveco.exe"
+      - "D:/ai-cli/DevEcoCode-cli/deveco.cmd"
+      - "D:/nodejs/deveco.cmd"
+      - "%APPDATA%/npm/deveco.cmd"
+    acpArgs: ["acp"]
+    install:
+      - "本机已装（2026-11-12 按用户要求装到 D 盘）：D:/ai-cli/DevEcoCode-cli，真身 node_modules/@deveco/deveco-code/bin/deveco.exe（186,251,264 字节），deveco.exe --version 现场回 0.2.5"
+      - "装法（npm 前缀与缓存都指到 D 盘，与 CodeBuddy 同一路数；2026-11-12 真跑过，added 259 packages in 6m）：npm install -g --prefix D:\\ai-cli\\DevEcoCode-cli --cache D:\\ai-cli\\.npm-cache --registry=https://registry.npmjs.org/ @deveco/deveco-code"
+      - "官方 README 给的通用装法是 npm install -g @deveco/deveco-code（2026-11-12 核对包内 README.md 原文）；本目录登记的是带 --prefix 的那条，因为本机就装在这个前缀下"
+      - "别装错包：真身是 @deveco/deveco-code（bin 字段＝deveco）；npm 上还有 @deveco-test/deveco-code（测试版）、@bitfun-test/deveco-code（别家占位）与 deveco-harness / @deveco/deveco-cli-knowledgebase 这些插件包，都不是它"
+      - "前置：Node.js 22 及以上（README 原文；本机 v22.14.0）。DevEco Studio 6.1+ 与 DEVECO_HOME 是**可选**，只影响编译构建/推包/真机调试；本机没装 DevEco Studio（C:/Program Files/Huawei/DevEco Studio 不存在、DEVECO_HOME 未设，2026-11-12 现场查）"
+      - "平台：README 只列 Windows x64 与 macOS（arm64/x64），明写暂不支持 Linux；Windows 推荐 Win11 22H2+，本机是 Win10 19045，实测 --version / --help / acp 握手都正常"
+    login:
+      open: deveco
+      auth: deveco auth login
+      verify: deveco models
+      notes:
+        - "打开：终端里敲 deveco 进 TUI（README 原文：首次执行 deveco 时会在终端内引导完成登录）"
+        - "登录：要华为账号。README 原文命令是 deveco auth login；登出是 deveco auth logout"
+        - "一个坑：它 ACP initialize 回包里的 authMethods 还留着 OpenCode 的原文——id=opencode-login、description=Run `opencode auth login` in the terminal（2026-11-12 现场读回包）。别照这句去敲 opencode，本机这条通道要用 deveco auth login"
+        - "验证：deveco models 能列出模型才算登录态通了（2026-11-12 未登录时这条命令空输出、ACP session/new 的 model options 也是空数组）；或回这一页点「重新探测」看模型下拉"
+        - "登录后 README 写明有免费模型通道：当前免费 GLM-5.1，单账号默认每分钟 50 次请求；TUI 里 /models 选模型、/connect 配第三方 Provider"
+    personalLogin: free
+    update:
+      pkg: "@deveco/deveco-code"
+      cmd: 'npm install -g --prefix D:\ai-cli\DevEcoCode-cli --cache D:\ai-cli\.npm-cache --registry=https://registry.npmjs.org/ @deveco/deveco-code'
+    license: "MIT（npm 包 @deveco/deveco-code 0.2.5 的 license 字段，2026-11-12 向更新源现场核对；包内 LICENSE 与 README 徽章同为 MIT）"
+    note: >-
+      实测 2026-11-12（用户点名要接，已装已握手）：deveco acp 就是 stdio ACP——--help 原文
+      「deveco acp  start ACP (Agent Client Protocol) server」。只握手不发提示词的探针回包：
+      protocolVersion=1、agentInfo={name: DevEco Code, version: 0.2.5}、loadSession=true、
+      promptCapabilities.image=true / embeddedContext=true、mcpCapabilities http+sse、
+      sessionCapabilities close/fork/list/resume；session/new 回 sessionId 与两组 configOptions——
+      id=model（未登录时 currentValue=unknown/unknown、options=[]）与 id=mode（build/goal/plan 三档，
+      对应 README 的 Build/Plan/Goal 三个 Agent）。探针 cwd 事后核对一个字节没被写。
+      它是 OpenCode 的 fork（README 原文：基于开源项目 OpenCode 扩展开发，保留终端交互、配置体系、
+      Provider/MCP/Skill/Plugin 能力），但与本目录里已接的 opencode 是两家不同产品：不同登录态、
+      不同数据目录，互不影响。README 另声明它并非 OpenCode 团队出品。
+      模型名单当下是空的，原因是没登录华为账号，不是通道接不通——登录这一步要用户自己在终端做
+      （会开浏览器走华为账号授权），平台不代做、也不在集成页做登录体检。
+      数据落盘：~/.config/deveco/deveco.jsonc 与 ~/.local/share/deveco（deveco.db、log、skills、specs、
+      analytics），都在 C 盘用户目录，2026-11-12 核对没找到改位置的开关；analytics 是它的体验数据上报目录。
+      鸿蒙场景能力（build_project / start_app / hdc_log / verify_ui / switch_cwd）依赖 DevEco Studio，
+      本机没装，所以这几样当下用不了；代码问答、读改文件不受影响。
+      它另有 deveco run（无头跑一句）与 deveco serve（无头服务端）两条路，本目录选 ACP，
+      因为平台已有 AcpAdapter，握手实测通过，不需要再挂第三方适配器。
+
+  # ---------- 官方 ACP agents 名单（其余条目）----------
+  - id: agentpool
+    name: AgentPool
+    protocol: unknown
+    docs: https://phil65.github.io/agentpool/advanced/acp-integration/
+    note: "ACP 集成方式见官方页；启动参数未核对，接入前手填。"
+
+  - id: augment-code
+    name: Augment Code
+    protocol: unknown
+    docs: https://docs.augmentcode.com/cli/acp
+    command: augment
+    note: "官方有 CLI 的 ACP 文档页；启动参数照那一页填。"
+
+  - id: autodev
+    name: AutoDev
+    protocol: unknown
+    docs: https://github.com/phodal/auto-dev
+
+  - id: blackbox-ai
+    name: Blackbox AI
+    protocol: unknown
+    docs: https://docs.blackbox.ai/features/blackbox-cli/introduction
+
+  - id: bub
+    name: Bub
+    protocol: unknown
+    docs: https://github.com/bubbuild/bub
+    note: "经 bub-acp-server 转 ACP；启动参数照官方 README。"
+
+  - id: claw-orchestrator
+    name: Claw Orchestrator
+    protocol: unknown
+    docs: https://github.com/Enderfga/claw-orchestrator/blob/main/skills/references/acp.md
+
+  - id: cline
+    name: Cline
+    protocol: acp
+    docs: https://docs.cline.bot/usage/acp
+    command: cline
+    acpArgs: ["--acp"]
+    install:
+      - "跨平台一条：npm i -g cline（包名就是单名 cline；官方 CLI 文档 2026-10-19 核对，没有 Windows 专用脚本）"
+      - "ACP 启动参数：cline --acp（官方 CLI 文档原话 Cline CLI speaks the Agent Client Protocol (ACP)）"
+    login:
+      open: cline
+      auth: cline auth
+      verify: cline doctor
+      notes:
+        - "登录：cline auth 不带参数会进交互式选择；不想进交互就直接给 CLINE_API_KEY / ANTHROPIC_API_KEY 环境变量"
+        - "验证：doctor 跑的是诊断，官方没给「查登录态」的专门命令（2026-10-19 没查到）"
+    personalLogin: key
+    license: "Apache-2.0（npm 包 cline 3.0.73 的 license 字段，2026-10-19 npm view）"
+    note: "CLI 文档没写免费额度，Cline Provider 是按用量计费、ClinePass 是 $9.99/月——对个人来说基本等于自带 key，所以归 key 不算免费档。"
+
+  - id: codex-cli
+    name: Codex CLI
+    protocol: cli
+    docs: https://developers.openai.com/codex/cli
+    command: codex
+    install:
+      - "npm 包名现场核对（2026-11-19 npm view）：@openai/codex 当前 latest 0.170.0"
+      - "安装/升级命令：npm install -g @openai/codex  （装进 npm 默认前缀——本机是 D:\\nodejs，PATH 上的 codex 就是它）"
+      - "本机现状（2026-11-19 现场核对）：PATH 上这份在 D:/nodejs（0.165.0，即实际执行的那份）；"
+      - "D:/ai-cli/OpenAI 是另一份 --prefix 前缀（0.170.0）——2026-10 旧的升级命令带 --prefix 指到这里，"
+      - "升级装进了它而 PATH 上的还是老的，两份漂移（用户实报『按指令升级了但版本还是老的』即此）。"
+      - "所以升级命令一律不带 --prefix，装默认前缀的那份（PATH 上真正跑的）；探测与本条都按 command: codex 走。"
+    login:
+      open: codex
+      auth: codex login
+      verify: codex doctor
+      notes:
+        - "上面三条是 2026-10-19 从本机 codex --help 现场读的原文（login＝Manage login，logout＝Remove stored authentication credentials，doctor＝Diagnose local Codex installation, config, auth, and runtime health），不是抄文档"
+        - "但注意：本机这份 ~/.codex/config.toml 指的是第三方 provider，所以 codex login 这条在你这台机器上没实跑过"
+        - "个人免费档确实包含 Codex：官方帮助中心《Using Codex with your ChatGPT plan》原话（2026-10-19 从搜索摘要读到，正文页两次 403 没抓到）——Codex is included across ChatGPT plans, including Free and Go. Usage limits vary by plan. 也就是免费档能用，但给多少量按计划分档"
+    personalLogin: free
+    update:
+      pkg: "@openai/codex"
+      cmd: 'npm install -g @openai/codex'
+    license: "Apache-2.0（npm 包 @openai/codex 0.163.0 的 license 字段，2026-10-19 npm view）"
+    note: >-
+      已接入为 codex-cli（CLI 无头：codex exec --json，提示词走 stdin；streamFormat 新值 codex-json——
+      它的帧名是 thread.started / item.completed / turn.completed 一族，和 Claude 的 stream-json 不同族）。
+      它 --help 里没有 acp 子命令，官方 ACP 名单里 Codex 是经第三方适配器接入的，要 ACP 得另起一家。
+      模型名单有两条口径（2026-10-19 本机实测）：codex debug models 读的是 config.toml 里 model_catalog_json
+      指的那份文件（本机被第三方切换器接管，只有 2 条）；加 --bundled 才吐随二进制打包的官方 11 条。
+      想用 OpenAI 自己那批，注册表里另有一条 codex-openai：它用 -c model_provider=openai 单次覆盖，
+      不改你那份 config.toml，也不影响 codex-cli 这条——但前提是你自己在终端跑过一次 codex login。
+      （-c model_catalog_json=null/[]/"" 三种写法都会让命令直接不吐 JSON，所以名单只能走 --bundled。）
+      沙箱实测（本机 2026-10-18）：-s read-only 与 -s workspace-write 下模型发起的 shell 命令一律被
+      "rejected: blocked by policy" 拦回，只有 --dangerously-bypass-approvals-and-sandbox（完全不带沙箱）才放行，
+      平台默认不挂那个旗标——所以这条通道当下能问答出方案，命令执行要等沙箱策略放开再验。
+
+  - id: code-assistant
+    name: Code Assistant
+    protocol: unknown
+    docs: https://github.com/stippi/code-assistant?tab=readme-ov-file#configuration
+
+  - id: construct
+    name: Construct
+    protocol: unknown
+    docs: https://github.com/construct-worlds/construct
+
+  - id: crow-cli
+    name: crow-cli
+    protocol: unknown
+    docs: https://crow-ai.dev
+
+  - id: cuga
+    name: CUGA
+    protocol: unknown
+    docs: https://github.com/cuga-project/cuga-agent/tree/main/docs/examples/acp_stdio
+    note: "官方页写作 cuga-acp（ACP stdio 示例）；启动参数照那一页。"
+
+  - id: cursor
+    name: Cursor（CLI 命令名是 agent）
+    protocol: acp
+    docs: https://cursor.com/docs/cli/acp
+    command: agent
+    acpArgs: ["acp"]
+    install:
+      - "官方 Windows PowerShell 一行式（2026-10-19 核对 cursor.com/docs/cli/installation）：irm 'https://cursor.com/install?win32=true' | iex"
+      - "macOS/Linux 官方写法：curl https://cursor.com/install -fsS | bash"
+      - "装完拿 agent --version 验一下"
+    login:
+      open: agent
+      auth: agent login
+      verify: ""
+      notes:
+        - "打开：命令名是 agent，不是 cursor 也不是 cursor-agent（官方安装脚本装出来的就是这个名）"
+        - "登录：官方 ACP 页建议起服务前先预认证；另两条是 --api-key（或环境变量 CURSOR_API_KEY）与 --auth-token"
+        - "验证：官方 CLI 文档没给「查登录态」的命令（2026-10-19 没查到），只能起一次 agent 交互看它还要不要你登录；ACP 侧它的认证方法名是 cursor_login"
+    personalLogin: free
+    license: "专有（2026-10-19 未见开源仓库，不在平台依赖白名单里）"
+    note: >-
+      ACP 入口官方原文：You can run `agent acp` and connect a custom client over stdio using JSON-RPC。
+      定价页 Free 档列了 CLI 但写的是 Limited agent requests（限量），所以算个人免费档、额度很小。
+      本机没装。零参数以外不需要额外配置，但专有许可这一条要你自己在界面上看清楚再决定接不接。
+
+  - id: cagent
+    name: Docker's cagent
+    protocol: unknown
+    docs: https://github.com/docker/cagent
+    redline: "需要 Docker——平台硬约束禁用 Docker，只做列出，不给接入按钮"
+
+  - id: fast-agent
+    name: fast-agent
+    protocol: unknown
+    docs: https://fast-agent.ai/acp
+
+  - id: factory-droid
+    name: Factory Droid
+    protocol: acp
+    docs: https://docs.factory.com/ide-integrations
+    command: droid
+    acpArgs: ["exec", "--output-format", "acp"]
+    install:
+      - "官方安装（macOS/Linux）：curl -fsSL https://app.factory.ai/cli | sh；npm 路线：npm install -g droid"
+      - "Windows 流传的 irm https://app.factory.ai/cli/windows | iex 只在第三方转述里出现，factory.com 官方页 2026-10-19 没直接抓到——别当官方命令用"
+      - "ACP 入口官方配置块原文：droid exec --output-format acp（Zed 页写作 npx droid exec --output-format acp）"
+    login:
+      open: droid
+      auth: ""
+      verify: ""
+      notes:
+        - "登录：没有可抄的独立命令（2026-10-19 官方文档没查到）——首次起交互模式会拉浏览器登录 Factory 账号（app.factory.ai），或直接给 API key"
+        - "验证：官方没给查登录态的命令（没查到就是不写，不编）"
+    personalLogin: paid
+    license: "专有（2026-10-19 未见开源仓库）"
+    note: "官方定价页原文 Paid plans start at $20/month——个人能注册能登录，但没有免费档，所以不进「个人免费」那一档。"
+
+  - id: fount
+    name: fount
+    protocol: unknown
+    docs: https://github.com/steve02081504/fount
+
+  - id: gemini-cli
+    name: Gemini CLI
+    protocol: acp
+    docs: https://github.com/google-gemini/gemini-cli
+    command: gemini
+    acpArgs: ["--acp"]
+    install:
+      - "npm 包名现场核对（2026-10-16 npm view）：@google/gemini-cli 当前 0.64.0"
+      - "安装命令：npm install -g @google/gemini-cli"
+      - "ACP 模式的启动参数照官方页：geminicli.com/docs/cli/acp-mode（本机核对到的写法是 gemini --acp）"
+      - "Windows 官方没给 PowerShell 一行式，只有 npx / npm 两条（brew 与 port 那条是 mac/linux 的）"
+    login:
+      open: gemini
+      auth: /auth
+      verify: ""
+      notes:
+        - "登录：首次起来选 Sign in with Google，浏览器 OAuth 走完凭据存在本地；/auth 是 TUI 里随时切换认证方式的命令（不是终端命令）"
+        - "验证：官方没给查登录态的独立命令（2026-10-19 没查到），/auth 那个弹窗会显示当前用的是哪条"
+    personalLogin: none
+    license: Apache-2.0
+    note: >-
+      ⚠ 2026-10-19 核对：官方 README 顶部原文「Unpaid tier and Google One users: Gemini CLI was replaced by
+      Antigravity CLI on June 18th, 2026」，另有官方 discussion 写明停止服务个人 AI Pro / AI Ultra / 免费档账号——
+      个人免费登录这条路已经撤了，装得上、握手得了，但没有能用的账号档，所以这一条不进推荐区。
+      本机没装（PATH 上没有 gemini）。装上后点「接入」就能生成草稿。
+      ACP 启动参数有两个说法：官方页（geminicli.com/docs/cli/acp-mode）写 gemini --acp，
+      Zed 早期博客（2025-08）写 --experimental-acp；源码 packages/cli/src/config/config.ts 里
+      experimental-acp 标了 deprecated（"use --acp instead"），所以认 --acp。
+      ACP 模式下它选模型走 unstable_setSessionModel，平台现在的 set_config_option 对它暂不生效。
+
+  - id: github-copilot
+    name: GitHub Copilot CLI
+    protocol: acp
+    docs: https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server
+    command: copilot
+    acpArgs: ["--acp"]
+    install:
+      - "Windows 官方安装（2026-10-19 核对 docs.github.com）：winget install GitHub.Copilot（预发布版 winget install GitHub.Copilot.Prerelease）"
+      - "跨平台 npm：npm install -g @github/copilot（现场核对 latest 1.0.98；官方注明要带 npm_config_ignore_scripts=false，否则它的安装脚本被跳过）"
+      - "官方没有 PowerShell 一行式；curl -fsSL https://gh.io/copilot-install | bash 那条只给 macOS/Linux"
+    login:
+      open: copilot
+      auth: ""
+      verify: ""
+      notes:
+        - "登录：没有独立 login 命令可抄（2026-10-19 官方文档没查到）——首次起交互模式走浏览器 OAuth（SSH/headless 下默认设备码）；也可以给 COPILOT_GITHUB_TOKEN / GH_TOKEN，或让已登录的 gh 自动兜底"
+        - "验证：官方原文只写 Once authenticated, Copilot CLI remembers your login and automatically uses the token，没给查登录态的命令；实操就是起一次交互问它一句"
+    personalLogin: free
+    license: "专有（npm license 字段写作 SEE LICENSE IN LICENSE.md，不在平台依赖白名单里）"
+    note: >-
+      ACP 是 public preview，官方参数原文：copilot --acp（默认 stdio），另有 copilot --acp --stdio 与 TCP 模式
+      copilot --acp --port 3000（--stdio 与 --port 互斥）。
+      个人档能用：官方写 Copilot CLI 在所有 Copilot 套餐里都有，明确含 Copilot Free；BYOK 时甚至不需要 GitHub 认证。
+      本机没装。
+
+  - id: goose
+    name: Goose（已搬到 aaif-goose）
+    protocol: acp
+    docs: https://goose-docs.ai/docs/guides/goose-cli-commands/
+    command: goose
+    acpArgs: ["acp"]
+    install:
+      - "Windows 官方文档给的是两步 PowerShell（2026-10-19 核对 goose-docs.ai 安装页）："
+      - "Invoke-WebRequest -Uri \"https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1\" -OutFile \"download_cli.ps1\""
+      - ".\\download_cli.ps1"
+      - "Git Bash 一条：curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash"
+      - "ACP 启动参数：goose acp（官方原话 'goose acp' runs goose as an ACP agent server；另有 --enable-scheduler 与 --with-builtin developer,memory）"
+    login:
+      open: goose
+      auth: goose configure
+      verify: ""
+      notes:
+        - "登录：configure 选的是 provider（用哪家模型/本地推理），它本身没有账号体系"
+        - "验证：官方没给查登录态的命令（2026-10-19 没查到）；无人值守那条路是 GOOSE_DISABLE_KEYRING=1 加模型 key 环境变量直接起 goose acp"
+    personalLogin: free
+    license: Apache-2.0
+    note: >-
+      ⚠ 2026-10-19 核对：它搬家了。block.github.io/goose 现在只剩「goose has moved — Redirecting…」，
+      文档已到 goose-docs.ai，GitHub 组织从 block 变成 aaif-goose（移交 Agentic AI Foundation）——
+      注册表里旧地址探不到东西不是它没了，是地址老了。
+      个人免费这条路官方博客写得很直白：no server, no API key, no cost（内置 llama.cpp 本地推理）。
+      默认用系统 keyring 存凭据。
+
+  - id: hermes-agent
+    name: Hermes Agent
+    protocol: unknown
+    docs: https://hermes-agent.nousresearch.com/docs/user-guide/features/acp
+
+  - id: junie
+    name: Junie by JetBrains
+    protocol: unknown
+    docs: https://junie.jetbrains.com
+
+  - id: kaagum
+    name: Kaagum
+    protocol: unknown
+    docs: https://git.systemreboot.net/kaagum/about/
+
+  - id: kimi-code
+    name: Kimi Code CLI（Moonshot）
+    protocol: acp
+    docs: https://github.com/MoonshotAI/kimi-code
+    command: kimi
+    acpArgs: ["acp"]
+    install:
+      - "官方 Windows PowerShell 一行式（2026-10-19 核对仓库 README 原文）：irm https://code.kimi.com/kimi-code/install.ps1 | iex"
+      - "npm 路线：npm install -g @moonshot-ai/kimi-code（现场核对 latest 2.2.0，license MIT，要求 Node 22.19+）"
+      - "Windows 官方还要求先装 Git for Windows（它内部要用自带的 Git Bash）"
+      - "别照包名装：npm 上的 kimi 是动画库、kimi-code 是第三方的 anthropic 代理，两个都不是官方（2026-10-19 现场核对）"
+    login:
+      open: kimi
+      auth: /login
+      verify: /status
+      notes:
+        - "打开：先 cd 到你的项目目录再敲 kimi（它按工作目录起会话）"
+        - "登录：/login 是 TUI 里的命令，选 Kimi Code (OAuth) —— 设备码流程：在任意设备打开它给的链接、登录、回填验证码；另一条是 Kimi Platform API key"
+        - "验证：/status 回当前会话运行态（版本、模型、工作目录、权限档），/usage 回 token 用量与额度"
+    personalLogin: paid
+    license: MIT
+    note: >-
+      仓库换过：旧的 MoonshotAI/kimi-cli 已标 [Archived]（Legacy Python 版），现在官方是 MoonshotAI/kimi-code，
+      ACP 入口也从「没有」变成 kimi acp（官方参考页原文：kimi acp switches Kimi Code CLI to ACP … JSON-RPC over stdin/stdout）。
+      个人能登录（设备码 OAuth），但官方对比表把 Kimi Code 平台计费写成「会员订阅，按月/年付费，有频控限制」，
+      会员与 FAQ 页全文检索都没出现「免费/试用」字样（2026-10-19）——所以归 paid，不算免费档。
+
+  - id: kiro-cli
+    name: Kiro CLI（AWS）
+    protocol: acp
+    docs: https://kiro.dev/docs/cli/acp/
+    command: kiro-cli
+    acpArgs: ["acp"]
+    install:
+      - "官方 Windows PowerShell 一行式（2026-10-19 核对 kiro.dev/cli）：irm 'https://cli.kiro.dev/install.ps1' | iex"
+      - "macOS/Linux 官方写法：curl -fsSL https://cli.kiro.dev/install | bash"
+      - "ACP 入口原文见官方文档：kiro-cli acp（Run Kiro as an ACP agent）；官方配置块还特意提醒编辑器里要写 kiro-cli 的绝对路径"
+    login:
+      open: kiro-cli
+      auth: kiro-cli login
+      verify: kiro-cli whoami
+      notes:
+        - "登录：起来后按官方原文选 Use with Builder ID（也支持 Google / GitHub）——Builder ID 用个人邮箱就能申请，不需要企业账号"
+        - "验证：whoami 回当前用户与认证状态（官方描述里写明含 Builder ID 对应的邮箱地址）"
+    personalLogin: free
+    license: "未核实（2026-10-19 未核对到 CLI 本体的开源许可证，疑似专有）"
+    note: >-
+      这一家的四步最干净：PowerShell 一行式装 + kiro-cli login 走 Builder ID + whoami 验登录 + kiro-cli acp 讲 ACP，
+      而且官方计费页写「新用户自动进入永久 Kiro Free 档」（50 credits）——是这次调研里唯一「个人免费档」有官方明文的一家。
+      本机没装（PATH 上没有 kiro-cli）。
+
+  - id: localharness
+    name: localharness
+    protocol: unknown
+    docs: https://github.com/compusophy/localharness#quickstart
+
+  - id: minion-code
+    name: Minion Code
+    protocol: unknown
+    docs: https://github.com/femto/minion-code
+
+  - id: mistral-vibe
+    name: Mistral Vibe
+    protocol: acp
+    docs: https://github.com/mistralai/mistral-vibe/blob/main/docs/acp-setup.md
+    command: vibe-acp
+    # 显式空列表＝核对过：它的 ACP 入口本身就是 vibe-acp 这个命令，不带参数。
+    # 这一条是「acpArgs 字段缺失＝没核对」这条规则的对照面：写成缺字段就会把一家能接的说成接不了。
+    acpArgs: []
+    install:
+      - "⚠ npm 路线现场核对装不上：npm view @mistralai/mistral-vibe 回 404（2026-10-19），README 里那条 npm install -g 的包名在 registry 里没有——别照抄"
+      - "Python 路线（README 另有给）：uv tool install mistral-vibe 或 pip install mistral-vibe"
+      - "官方脚本只有 bash 这一条：curl -LsSf https://mistral.ai/vibe/install.sh | bash；没给 PowerShell 一行式，别自己拼"
+      - "ACP 启动参数：vibe-acp（它是包自带的可执行文件，零参数起 ACP 服务；官方 acp-setup 文档就用 command -v vibe-acp 检查它在不在）"
+      - "配置向导：vibe acp setup（README 原文另给这一步）"
+    login:
+      open: vibe
+      auth: vibe login
+      verify: ""
+      notes:
+        - "走 API key 那条是给环境变量 MISTRAL_API_KEY，它会存进 ~/.vibe/.env"
+        - "验证：官方 install-setup 页有「Verify the setup」一节，但页面抓取失败，具体命令 2026-10-19 没查到——不编"
+    personalLogin: key
+    license: MIT
+    note: >-
+      官方 README 写 Sign in with a Mistral account 能用自己套餐里的 Vibe Code（按套餐与用量限额），
+      但免费档是否存在 2026-10-19 没查到官方明文，所以按 key（要 Mistral 账号或 API key）保守归档，不当免费档推荐。
+
+  - id: muse-spark-code
+    name: Muse Spark Code
+    protocol: unknown
+    docs: https://github.com/RandyNorthrup/muse-spark-code/blob/main/docs/acp.md
+
+  - id: openclaw
+    name: OpenClaw
+    protocol: unknown
+    docs: https://docs.openclaw.ai/cli/acp
+
+  - id: openhands
+    name: OpenHands
+    protocol: unknown
+    docs: https://docs.openhands.dev/openhands/usage/run-openhands/acp
+    redline: "常规部署要容器（平台硬约束禁用 Docker）；本机要跑通得先确认它能纯本地起"
+
+  - id: pi
+    name: Pi
+    protocol: unknown
+    docs: https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent
+
+  - id: poolside
+    name: Poolside
+    protocol: unknown
+    docs: https://github.com/poolsideai/pool
+
+  - id: qwen-code
+    name: Qwen Code
+    protocol: acp
+    docs: https://github.com/QwenLM/qwen-code
+    command: qwen
+    acpArgs: ["--acp"]
+    install:
+      - "npm 包名现场核对（2026-10-16 npm view）：@qwen-code/qwen-code 当前 0.25.2"
+      - "安装命令：npm install -g @qwen-code/qwen-code"
+      - "官方 Windows PowerShell 一行式（2026-10-19 核对仓库 README 原文）：irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex"
+      - "ACP 入口原文见官方 Zed 集成页与 ACP Bridge 文档：跑的是 qwen --acp（stdio 管道）"
+    login:
+      open: qwen
+      auth: /auth
+      verify: /model
+      notes:
+        - "装没装上另用 qwen --version 验，它不验登录"
+        - "登录：/auth 是 TUI 里的命令。2026-10-19 官方文档现存三条：Alibaba ModelStudio（Coding Plan / Token Plan / Standard API Key）、Third-party Providers(API key)、Custom Provider"
+        - "验证：/auth 选完再 /model 能列出并切模型，才算配好"
+    personalLogin: key
+    license: "Apache-2.0（仓库）；npm 包 @qwen-code/qwen-code 0.25.2 没写 license 字段值（2026-10-19 npm view）"
+    note: >-
+      ⚠ 2026-10-19 核对：官方 auth 文档写明「Qwen OAuth free tier 已于 2026-04-15 停止」，
+      /auth 弹窗里已经没有那个入口了——所以它算 key（自带 key / 付费 Coding Plan）而不是免费个人档。
+      ACP 参数已核对（qwen --acp），可以直接生成接入草稿。
+
+  - id: raven
+    name: Raven
+    protocol: unknown
+    docs: https://evermind-ai.github.io/Raven/agent-protocols/
+    note: "官方页写作 raven acp。"
+
+  - id: raxol
+    name: Raxol
+    protocol: unknown
+    docs: https://github.com/DROOdotFOO/raxol/blob/master/docs/features/CODING_AGENT.md
+    note: "官方页写作 raxol acp。"
+
+  - id: sigit-code
+    name: siGit Code
+    protocol: unknown
+    docs: https://github.com/getsigit/sigit
+
+  - id: stakpak
+    name: Stakpak
+    protocol: acp
+    docs: https://github.com/stakpak/agent?tab=readme-ov-file#agent-client-protocol-acp
+    command: stakpak
+    acpArgs: ["acp"]
+    install:
+      - "官方安装（2026-10-19 核对 README）：curl -sSL https://stakpak.dev/install.sh | sh；macOS 也可 brew tap stakpak/stakpak && brew install stakpak；Rust 路线 cargo install stakpak-agent"
+      - "Windows 官方给了两条：scoop install stakpak，或到 releases 下 stakpak-windows-x86_64.zip 手工解压"
+      - "ACP 入口官方原文：stakpak acp"
+    login:
+      open: stakpak
+      auth: stakpak login --api-key YOUR_API_KEY
+      verify: ""
+      notes:
+        - "打开：README 原文是 Just run stakpak and follow the instructions which will create a new API key for you（直接跑它就能给你建一把 key）"
+        - "模型提供商是另一层：stakpak auth login --provider anthropic --api-key YOUR_API_KEY（把 YOUR_API_KEY 换成真 key；尖括号那种写法在 cmd 与 PowerShell 里是重定向，粘下去只会报错，所以这里不用）"
+        - "验证：官方没给查登录态的命令（2026-10-19 没查到）"
+    personalLogin: key
+    license: "未核实（2026-10-19 未核到许可证字段）"
+
+  - id: stdio-bus
+    name: stdio Bus
+    protocol: unknown
+    docs: https://github.com/stdiobus/stdiobus
+
+  - id: vt-code
+    name: VT Code
+    protocol: unknown
+    docs: https://github.com/vinhnx/vtcode/blob/main/README.md#zed-ide-integration-agent-client-protocol

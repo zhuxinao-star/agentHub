@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="AgentHub">
+  <!-- 平台自己的图标（不是第三方素材）：浏览器标签页用它，也顺带堵住浏览器自动来要 /favicon.ico 的那个 404。 -->
+  <rect width="32" height="32" rx="7" fill="#1f6feb"/>
+  <path d="M16 7 24 25h-4.2l-1.6-3.8h-4.4L12.2 25H8L16 7Z" fill="#fff"/>
+  <rect x="13.4" y="14.6" width="5.2" height="2" fill="#1f6feb"/>
+</svg>
