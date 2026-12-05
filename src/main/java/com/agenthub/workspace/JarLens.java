@@ -207,6 +207,145 @@ public final class JarLens {
         return out.size() > max ? out.subList(0, max) : out;
     }
 
+    // ===== fs/list：包文件与包内虚拟目录 → 条目列表（第八十二批） =====
+
+    /**
+     * 列一个包（jar/war/ear）里面某一层的条目，载荷与 {@code FsBrowser.list} 同形——磁盘目录树与包内
+     * 虚拟树共用前端同一套展开机制，前端只多认一种「包文件行」。
+     *
+     * <p>path 两种来路：包文件本身的盘上路径（列包根），或 {@code <jar>!/com/x} 这样的包内虚拟目录
+     * （列这一层）。返回条目的 path 一律继续用伪路径（子目录 {@code <jar>!/com/x}、文件
+     * {@code <jar>!/com/x/Y.class}），前端点开/再展开把伪路径原样送回来就是下一层。
+     *
+     * <p>边界（与 {@link #searchInJar} 同一条底线）：
+     * <ul>
+     * <li><b>只读</b>：条目 status 恒空串——版本状态是盘上文件的事，前端据此不给包内行挂勾选/提交/历史；</li>
+     * <li><b>嵌套 jar 不展开</b>：列出来的内层包（fat jar 的 BOOT-INF/lib/*.jar）只是普通文件行，
+     *     点开在 {@link #readEntry} 里给人话说明；继续展开不做——展开内层要先把内层提取成临时文件，
+     *     复杂度翻倍而收益很小；</li>
+     * <li><b>围栏照旧</b>：包本体过 {@link FsBrowser#refuseAbs}，平台配置/凭据目录里的包照旧不碰；</li>
+     * <li><b>上限复用</b>：单层 {@link FsBrowser#MAX_ENTRIES} 条，超了 truncated 如实说明；
+     *     走一遍中央目录就是毫秒级，不做分页。</li>
+     * </ul>
+     */
+    public static Map<String, Object> listEntries(String pseudo, List<Path> fences) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        String p = pseudo == null ? "" : pseudo.trim();
+        if (p.endsWith("!/")) p = p.substring(0, p.length() - 2);   // 末尾多带的 !/ 当包根看，不报错
+        Path jar;
+        String prefix = "";
+        if (p.contains("!/")) {
+            JarRef ref = parse(p);
+            if (ref == null) {
+                out.put("error", "这不是能展开的包内路径（要形如 xxx.jar 或 xxx.jar!/com/x）：" + p);
+                return out;
+            }
+            jar = ref.jar();
+            prefix = ref.entry();
+            if (!prefix.endsWith("/")) prefix = prefix + "/";
+        } else {
+            if (p.isEmpty()) { out.put("error", "path 不能为空"); return out; }
+            try { jar = Path.of(p).toAbsolutePath().normalize(); }
+            catch (Exception e) { out.put("error", "路径不合法: " + p); return out; }
+            if (!Files.isRegularFile(jar)
+                || !isJarName(jar.getFileName().toString().toLowerCase(Locale.ROOT))) {
+                out.put("error", "不是打包文件（jar/war/ear）: " + jar);
+                return out;
+            }
+        }
+        String why = FsBrowser.refuseAbs(jar, fences);
+        if (why != null) { out.put("error", why); out.put("refused", true); return out; }
+
+        // 一趟中央目录归并出这一层：直接文件进 files，带 / 的归出虚拟子目录（TreeSet 顺带去重）
+        java.util.SortedSet<String> dirs = new java.util.TreeSet<>();
+        java.util.SortedSet<String> files = new java.util.TreeSet<>();
+        Map<String, Long> sizes = new java.util.HashMap<>();
+        int nestedJars = 0;
+        try (ZipFile zf = new ZipFile(jar.toFile())) {
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry e = en.nextElement();
+                if (e.isDirectory()) continue;
+                String name = e.getName();
+                String rel;
+                if (prefix.isEmpty()) rel = name;
+                else {
+                    if (!name.startsWith(prefix)) continue;
+                    rel = name.substring(prefix.length());
+                    if (rel.isEmpty()) continue;
+                }
+                int slash = rel.indexOf('/');
+                if (slash >= 0) dirs.add(rel.substring(0, slash));
+                else {
+                    files.add(rel);
+                    long sz = e.getSize();
+                    sizes.put(rel, sz >= 0 ? sz : -1L);
+                    if (isJarName(rel.toLowerCase(Locale.ROOT))) nestedJars++;
+                }
+            }
+        } catch (IOException io) {
+            out.put("error", "打不开这个包（" + io.getMessage() + "）");
+            return out;
+        }
+        // 目录在前文件在后、各自按拼音序：与磁盘树同一排序口径；条目总数同一个上限
+        java.text.Collator byName = java.text.Collator.getInstance(Locale.CHINA);
+        List<String> dirList = new ArrayList<>(dirs);
+        List<String> fileList = new ArrayList<>(files);
+        dirList.sort(byName);
+        fileList.sort(byName);
+        List<Map<String, Object>> entries = new ArrayList<>();
+        boolean truncated = false;
+        for (String d : dirList) {
+            if (entries.size() >= FsBrowser.MAX_ENTRIES) { truncated = true; break; }
+            entries.add(entryRow(d, jar + "!/" + prefix + d, true, -1L));
+        }
+        for (String f : fileList) {
+            if (entries.size() >= FsBrowser.MAX_ENTRIES) { truncated = true; break; }
+            entries.add(entryRow(f, jar + "!/" + prefix + f, false, sizes.getOrDefault(f, -1L)));
+        }
+        // 目录伪路径不带结尾斜杠：前端拿它原样回来列下一层，parse/前缀拼接都按这个口径
+        out.put("path", jar + (prefix.isEmpty() ? "" : "!/" + prefix.substring(0, prefix.length() - 1)));
+        out.put("parent", prefix.isEmpty() ? (jar.getParent() == null ? "" : jar.getParent().toString())
+            : upPseudo(jar, prefix));
+        out.put("entries", entries);
+        out.put("fileCount", fileList.size());
+        out.put("dirCount", dirList.size());
+        out.put("withFiles", true);
+        out.put("truncated", truncated);
+        // 说明只挂在包根这一层：每个包说一遍就够，往下钻不重复念
+        if (prefix.isEmpty()) {
+            StringBuilder note = new StringBuilder(
+                "包内条目 · 只读：双击文件看正文（class 自动反编译），目录点开往下走。");
+            if (nestedJars > 0) note.append("这一层有 ").append(nestedJars)
+                .append(" 个内层包（jar/war/ear），嵌套包不展开——要看的类多半在外层包的 classes 目录里。");
+            out.put("note", note.toString());
+        }
+        return out;
+    }
+
+    /** 一条包内条目：字段与 {@code FsBrowser.Entry} 同形（前端同一套渲染）。 */
+    private static Map<String, Object> entryRow(String name, String path, boolean dir, long size) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        m.put("path", path);
+        m.put("directory", dir);
+        m.put("readable", true);
+        m.put("git", false);
+        m.put("vcs", "");
+        m.put("vcsIn", "");
+        m.put("size", size);
+        m.put("status", "");
+        m.put("statusCount", 0);
+        return m;
+    }
+
+    /** 包内虚拟目录的上一层伪路径：com/x/ → {@code jar!/com}；com/ → jar 本身。 */
+    private static String upPseudo(Path jar, String prefix) {
+        String p = prefix.substring(0, prefix.length() - 1);
+        int i = p.lastIndexOf('/');
+        return i < 0 ? jar.toString() : jar + "!/" + p.substring(0, i);
+    }
+
     // ===== fs/read：伪路径 → 条目正文 =====
 
     /**
@@ -240,6 +379,12 @@ public final class JarLens {
                 return out;
             }
             if (e.isDirectory()) { out.put("error", "这是包里的目录不是文件"); return out; }
+            // 内层包（fat jar 嵌套的 jar/war/ear）：读出来只会是一坨压缩字节，明确说不展开、不打开
+            if (isJarName(ref.entry().toLowerCase(Locale.ROOT))) {
+                out.put("error", "这是包里的内层包（fat jar 嵌套的 jar/war/ear），不展开也不打开。"
+                    + "要看的类多半在外层包的 classes 目录里：回到包根一层层往下走。");
+                return out;
+            }
             long size = e.getSize();
             // 超限条目也读（截到上限+1 用于判 capped），不读成空的——空的会被误判成文本
             byte[] raw;

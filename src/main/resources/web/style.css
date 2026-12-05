@@ -448,6 +448,9 @@ ol.steps li { margin-bottom: 6px; }
 .encrow .enc { flex: none; font-variant-numeric: tabular-nums; color: var(--muted); }
 .encsample { white-space: pre-wrap; max-height: 110px; overflow: auto; margin: 6px 0 0; font-size: 12px; }
 .fsn .tw { flex: 0 0 12px; color: var(--muted); }
+/* 包文件行（jarfile）行首那枚 ▸（第八十二批）：它是可点的展开钮，给可点暗示；摊开后 treeSetOpen 换成 ▾ */
+.fsn .tw.jarx { cursor: pointer; }
+.fsn .tw.jarx:hover { color: var(--fg); }
 .fsn .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fsn.dir .nm { color: var(--fg); font-weight: 600; }
 .fsn.file .nm { color: var(--fg2); }

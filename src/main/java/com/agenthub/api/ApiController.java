@@ -1827,9 +1827,31 @@ public class ApiController {
                                @RequestParam(defaultValue = "false") boolean files,
                                @RequestParam(defaultValue = "false") boolean fresh) {
         freshDrop(fresh);
+        // 包文件与包内伪路径（第八十二批）：jar/war/ear 的展开走 JarLens——包内虚拟树与磁盘目录树
+        // 同一套载荷形状，前端展开机制零分叉；围栏在 JarLens 里照旧过一遍。
+        if (isPkgPath(path)) {
+            Map<String, Object> r = com.agenthub.workspace.JarLens.listEntries(path, readFences());
+            if (r.containsKey("error")) log.warn("fs/list(jar) {} → {}", path, r.get("error"));
+            else log.info("fs/list(jar) {} → {} 目录 / {} 文件", path, r.get("dirCount"), r.get("fileCount"));
+            return r;
+        }
         Map<String, Object> r = fs.list(path, files);
         if (r.containsKey("error")) log.warn("fs/list {} → {}", path, r.get("error"));
         return r;
+    }
+
+    /**
+     * 路径是不是「包」：包内伪路径（含 {@code !/}）直接算，盘上路径看文件名是不是 jar/war/ear。
+     * 路径写坏（Windows 认不了的字符）不抛——当普通路径交给磁盘列表，让那边把原因说清楚。
+     */
+    private static boolean isPkgPath(String p) {
+        if (p == null || p.isBlank()) return false;
+        if (p.contains("!/")) return true;
+        try {
+            java.nio.file.Path f = java.nio.file.Paths.get(p.trim()).getFileName();
+            return f != null && com.agenthub.workspace.JarLens.isJarName(
+                f.toString().toLowerCase(java.util.Locale.ROOT));
+        } catch (Exception e) { return false; }
     }
 
     /**

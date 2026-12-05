@@ -5416,6 +5416,8 @@ window.addEventListener('resize', () => { if (HIST.open && HIST.anchor) histPlac
 function fsEntriesHtml(list, top) {
   return list.map(e => {
     const st = e.status || '', dir = !!e.directory;
+    // 包内伪路径（jar!/com/x 这种）：磁盘上没有这个目录，「在资源管理器打开」给不出东西，不挂那枚按钮
+    const pseudo = String(e.path).includes('!/');
     if (dir) {
       const expBtn = top ? expBtnHtml() : '';
       // 行末那两枚小图标只挂在「这一层自己就是仓库根」的目录上（分支与拉取都是仓库这一级的事，
@@ -5436,7 +5438,20 @@ function fsEntriesHtml(list, top) {
       <div class="fsn dir" data-d="${escA(e.path)}" title="${escA(e.path + (st ? ' · ' + (VST_ZH[st] || st) : '') + (e.readable ? '' : '（不可读）'))}">
         <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>
         ${fsStatusPill(st, e.statusCount || 0)}
-        ${badge}${badge ? '' : openDirBtnHtml(e.path)}${fsActsHtml(e.path, e.vcs, e.vcsIn)}${vcsAddDirBtnHtml(e.path)}${expBtn}${e.readable ? '' : '<span class="fsNote">无权限</span>'}</div>
+        ${badge}${badge || pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}${e.readable ? '' : '<span class="fsNote">无权限</span>'}</div>
+      <div class="fsKids" hidden></div>`;
+    }
+    // jar/war/ear（第八十二批）：包文件行也挂 .fsKids，点行首的 ▸（或双击整行）展开包内条目——
+    // 下级走 /api/fs/list 的包内分支（JarLens），包内虚拟树复用目录的同一套展开机制。
+    // 其余行为与普通文件行一致（勾选/提交/历史照旧）：包本体还是盘上版本管理的文件。
+    if (!dir && /\.(jar|war|ear)$/i.test(e.name)) {
+      const on = fsSel.has(normAbs(e.path));
+      if (st) fsSt.set(normAbs(e.path), st); else fsSt.delete(normAbs(e.path));
+      return `<div class="fsn file jarfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}" title="${escA(e.path + ' · ' + fmtSize(e.size)
+        + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 或双击展开包内条目；包内只读，class 条目点开自动反编译）')}">
+        <span class="tw jarx" role="button" tabindex="0" aria-label="展开包内条目" title="${escA('展开这个包里的文件与目录（包内只读；点包名其余部分仍是选中/勾选）')}">▸</span>${st ? `<span class="cpick ${on ? 'on' : ''}" role="checkbox" tabindex="0" aria-checked="${on}"
+          data-vcs-act="pick" data-scope="fs" data-p="${escA(e.path)}" title="勾选这个文件，稍后在下面一起提交"></span>` : ''}<span class="nm">${esc(e.name)}</span>
+        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     const on = fsSel.has(normAbs(e.path));
@@ -5463,11 +5478,13 @@ function fsNoteHtml(r, top, repoUp) {
       r.statusNote ? ' · ' + esc(r.statusNote) : ''}</div>` : '';
   // 纳管情况问不成那一句话要恒显：少了它，界面只是「这一层没挂标识」，用户分不清是没纳入还是没读到。
   const kidNote = r.svnKidNote ? `<div class="fsNote">⚠ ${esc(r.svnKidNote)}</div>` : '';
+  // 包根那一层（第八十二批）的说明后端随载荷带来：包内只读、内层包不展开这些边界在这句话说清
+  const pkgNote = r.note ? `<div class="fsNote">${esc(r.note)}</div>` : '';
   const cnt = !list.length
     ? '<div class="fsNote">这一层是空的</div>'
     : top ? `<div class="fsNote">${d} 个文件夹 · ${f} 个文件${
-      r.truncated ? ' · 条目过多，只列了前 400 条' : ''}</div>` : '';
-  return cnt + (r.truncated && list.length && !top ? '<div class="fsNote">条目过多，只列了前 400 条</div>' : '') + repo + kidNote;
+      r.truncated ? ' · 条目过多，只列了前一部分' : ''}</div>` : '';
+  return cnt + (r.truncated && list.length && !top ? '<div class="fsNote">条目过多，只列了前一部分</div>' : '') + repo + kidNote + pkgNote;
 }
 /** 这一层往上看，最近一层「已经报过版本库归属」的那条路径（容器目录里跨进另一个仓库要用它判断）。
  *  树容器自己（`#fsTree`／`#edTree`）也带这个标记，所以顶层报过一次后，同仓库的子层不会再报第二遍。 */
@@ -5704,8 +5721,11 @@ async function fsToggle(el) {
  *  缓存里连「这一层报过的版本库」一起存（第二十八批）：子层要不要重复那行「版本库：…」，
  *  问的是往上最近一层报过什么，重画缓存时也得拿得到同一个答案。 */
 async function fsKidsLoad(el, kids) {
-  const p = el.dataset.d;
-  if (fsMemo.has(p)) {
+  const p = el.dataset.d || el.dataset.f;
+  // 包文件与包内虚拟层（第八十二批）不吃 memo：包会在平台外被重新打包（mvn package），条目名单要每次真问
+  // （走一遍中央目录毫秒级，绕过缓存不伤体验）；磁盘目录照旧缓存。
+  const pkg = el.classList.contains('jarfile') || p.indexOf('!/') >= 0;
+  if (!pkg && fsMemo.has(p)) {
     const c = fsMemo.get(p);
     kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; fsApplySel(kids); return true;
   }
@@ -5715,7 +5735,8 @@ async function fsKidsLoad(el, kids) {
     const html = fsEntriesHtml(r.entries || [], samePath(p, fsRoot))
       + fsNoteHtml(r, samePath(p, fsRoot), repoAbove(kids));
     kids.dataset.repo = r.statusRepo || repoAbove(kids);
-    fsMemo.set(p, { html, repo: kids.dataset.repo }); kids.innerHTML = html; fsApplySel(kids);
+    if (!pkg) fsMemo.set(p, { html, repo: kids.dataset.repo });
+    kids.innerHTML = html; fsApplySel(kids);
     return true;
   } catch (e) {
     kids.innerHTML = '<div class="err">' + esc(e.message) + '</div>';
@@ -5737,6 +5758,9 @@ $('#fsTree').addEventListener('click', (e) => {
   // 「历史」这一枚每一行都有：点它只弹那一张小屏，不许顺带把这一行当成点目录展开 / 打开文件
   const hi = e.target.closest('[data-hist]');
   if (hi) { e.preventDefault(); e.stopPropagation(); openHist(hi.dataset.hist, hi); return; }
+  // 包文件行的 ▸（第八十二批）：只展开包内条目，不落到下面「点目录展开」与全局选中那几条上
+  const jx = e.target.closest('.jarx');
+  if (jx) { e.preventDefault(); e.stopPropagation(); fsToggle(jx.closest('.fsn')); return; }
   const exp = e.target.closest('.expbtn');
   if (exp) { e.preventDefault(); e.stopPropagation(); treeExpClick(exp.closest('.fsn.dir'), fsKidsLoad); return; }
   const dir = e.target.closest('.fsn.dir');
@@ -7790,11 +7814,22 @@ const EDT = { root: '', memo: new Map(), seq: 0, qSeq: 0, timer: 0, at: 0, reope
 function edTreeEntriesHtml(list, top) {
   return list.map(e => {
     const st = e.status || '', dir = !!e.directory;
+    // 包内伪路径（jar!/com/x）：磁盘上没有这个目录，「在资源管理器打开」给不出东西，不挂那枚按钮
+    const pseudo = String(e.path).includes('!/');
     if (dir) {
       const expBtn = top ? expBtnHtml() : '';
       // 这一栏没有仓库标签，所以每一行都挂一枚「打开目录」（第五十一批）：跟抽屉那份同一个口子，只是入口形状不同。
       return `<div class="fsn dir" data-d="${escA(e.path)}" title="${escA(e.path + (e.readable ? '' : '（不可读）'))}">
-        <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>${fsStatusPill(st, e.statusCount || 0)}${openDirBtnHtml(e.path)}${fsActsHtml(e.path, e.vcs, e.vcsIn)}${vcsAddDirBtnHtml(e.path)}${expBtn}</div>
+        <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>${fsStatusPill(st, e.statusCount || 0)}${pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}</div>
+      <div class="fsKids" hidden></div>`;
+    }
+    // jar/war/ear（第八十二批）：包文件行挂 .fsKids，点行首的 ▸（或双击整行）展开包内条目——
+    // 与抽屉那棵树同一套机制；历史按钮照旧（包本体是盘上文件），「跑 Maven」只认 pom 天然不会挂。
+    if (!dir && /\.(jar|war|ear)$/i.test(e.name)) {
+      return `<div class="fsn file jarfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}"
+      title="${escA(e.path + ' · ' + fmtSize(e.size) + '（点 ▸ 或双击展开包内条目；双击文件名仍是开成标签页）')}">
+      <span class="tw jarx" role="button" tabindex="0" aria-label="展开包内条目" title="${escA('展开这个包里的文件与目录（包内只读；双击包名其余部分仍是开成标签页）')}">▸</span><span class="nm">${esc(e.name)}</span>
+      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     return `<div class="fsn file ${st ? 'vcs-' + escA(st) : ''}" data-f="${escA(e.path)}"
@@ -7951,8 +7986,10 @@ async function edTreeToggle(el) {
  *  第二十八批：这一栏的行没有「git 仓库」药丸，所以「版本库：…」那行仍要说清归属——
  *  但只在第一次落地、或这一层跨进另一个仓库时说，同一个仓库往下钻十层不念十遍。 */
 async function edKidsLoad(el, kids) {
-  const p = el.dataset.d, seq = EDT.seq;
-  if (EDT.memo.has(p)) {
+  const p = el.dataset.d || el.dataset.f, seq = EDT.seq;
+  // 包文件与包内虚拟层（第八十二批）不吃 memo：包会在平台外被重新打包，条目名单要每次真问
+  const pkg = el.classList.contains('jarfile') || p.indexOf('!/') >= 0;
+  if (!pkg && EDT.memo.has(p)) {
     const c = EDT.memo.get(p);
     kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; return true;
   }
@@ -7963,7 +8000,7 @@ async function edKidsLoad(el, kids) {
     const above = repoAbove(kids);
     const html = edTreeEntriesHtml(r.entries || [], false) + fsNoteHtml(r, false, above);
     kids.dataset.repo = r.statusRepo || above;
-    EDT.memo.set(p, { html, repo: kids.dataset.repo });
+    if (!pkg) EDT.memo.set(p, { html, repo: kids.dataset.repo });
     kids.innerHTML = html;
     edTreeMarkOpen();
     return true;
@@ -8049,6 +8086,9 @@ $('#edTree').addEventListener('click', (e) => {
   if (up) { e.preventDefault(); e.stopPropagation(); openUpdateModal(up.dataset.up); return; }
   const hi = e.target.closest('[data-hist]');
   if (hi) { e.preventDefault(); e.stopPropagation(); openHist(hi.dataset.hist, hi); return; }
+  // 包文件行的 ▸（第八十二批）：只展开包内条目；双击整行展开走全局那条 dblclick
+  const jx = e.target.closest('.jarx');
+  if (jx) { e.preventDefault(); e.stopPropagation(); edTreeToggle(jx.closest('.fsn')); return; }
   const exp = e.target.closest('.expbtn');
   if (exp) { e.preventDefault(); e.stopPropagation(); treeExpClick(exp.closest('.fsn.dir'), edKidsLoad); return; }
   const dir = e.target.closest('.fsn.dir');
@@ -10156,6 +10196,12 @@ function openFile(p) { return edOpen(p, 0); }
 document.addEventListener('dblclick', (e) => {
   const f = e.target.closest('.fsn.file');
   if (!f || f.dataset.open === 'diff' || f.classList.contains('edhit') || !f.dataset.f) return;
+  // 包文件行（第八十二批）：双击＝展开包内条目——原文件是压缩字节，开成标签页只会看到一句报错。
+  // 箭头上连点的两次已经被单击委托各展开/收起过一次，这里不重复 toggle。
+  if (f.classList.contains('jarfile')) {
+    if (!e.target.closest('.jarx')) (f.closest('#edTree') ? edTreeToggle : fsToggle)(f);
+    return;
+  }
   openFile(f.dataset.f);
 });
 document.addEventListener('click', (e) => {
