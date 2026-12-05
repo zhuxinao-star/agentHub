@@ -2651,6 +2651,16 @@ public class ApiController {
      * Cloudflare Quick Tunnel 的当前公网地址（第六十二批补）：从隧道进程写的日志里抓最新一条
      * trycloudflare URL。地址随隧道进程/电脑重启会变，卡里显示实时值——用户复制到的永远是能用的那个。
      * 路径是第六十二批的安装约定（无空格目录），文件不在/没有 URL 都如实回空，前端显示「隧道未启动」。
+     *
+     * <p>两条口径（第八十二批修，用户实报「手机地址打不开」）：
+     * <ol>
+     * <li><b>只认快速隧道的域名形态</b>：真实地址是至少两段词用连字符连着（xx-yy-zz.trycloudflare.com）。
+     *     {@code api.trycloudflare.com} 这类单词域是 Cloudflare 自家的 API 地址，隧道<b>建不起来</b>时
+     *     失败日志的错误信息里就有它——老正则把它当隧道地址抓走，卡里显示「隧道运行中」+ 一条
+     *     根本不是隧道的地址，手机打开自然不通。要求带连字符后这类域天然被排除；</li>
+     * <li><b>取最后一条而不是第一条</b>：日志是追加式的，隧道重启后新地址写在尾部——
+     *     此前实现抓第一条，注释里「最新一条」从来没兑现过。</li>
+     * </ol>
      */
     private static String tunnelUrl() {
         Path f = java.nio.file.Paths.get("D:\\ah_tools\\cloudflared\\tunnel.log");
@@ -2660,28 +2670,40 @@ public class ApiController {
             // 严格 UTF-8 解码会整份抛异常。要抓的 URL 是纯 ASCII，宽松解码不影响。
             String t = new String(Files.readAllBytes(f), java.nio.charset.StandardCharsets.ISO_8859_1);
             java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("https://[a-z0-9][a-z0-9-]*\\.trycloudflare\\.com").matcher(t);
-            return m.find() ? m.group() : "";
+                .compile("https://[a-z0-9]+(?:-[a-z0-9]+)+\\.trycloudflare\\.com").matcher(t);
+            String url = "";
+            while (m.find()) url = m.group();
+            return url;
         } catch (Exception e) { return ""; }
     }
 
     /** 本机所有非回环 IPv4（局域网访问地址就从这里面挑一个）。
      *  Tailscale（第六十二批补，外网访问方案）的虚拟 IP 在 100.64.0.0/10（CGNAT 段）——
-     *  Java 的 isSiteLocalAddress 不认这个段，单独加判定，工具箱卡才能给出 Tailscale 地址。 */
+     *  Java 的 isSiteLocalAddress 不认这个段，单独加判定，工具箱卡才能给出 Tailscale 地址。
+     *
+     *  <p>排序（第八十二批修）：192.168.* / 10.* 这类常规私网排前，172.16/12 与 CGNAT 靠后——
+     *  手机访问几乎总是走 192.168 的 WiFi 段；172.16/12 是 WSL/Hyper-V 虚拟交换机的常见落点
+     *  （Java 的 isVirtual() 在 Windows 上认不出它们，实测 172.16.20.170 排到了真 WiFi 地址前面），
+     *  手机在同一 WiFi 里根本连不上那串 IP。排序而不是过滤：172 段也可能是真网卡，放后面不误伤。 */
     private static List<String> lanIps() {
-        List<String> out = new ArrayList<>();
+        List<String> common = new ArrayList<>(), other = new ArrayList<>();
         try {
             for (java.net.NetworkInterface ni : Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
                 for (java.net.InetAddress a : Collections.list(ni.getInetAddresses())) {
                     boolean v4 = a instanceof java.net.Inet4Address;
-                    if (v4 && (a.isSiteLocalAddress() || isCgnat(a)) && !out.contains(a.getHostAddress())) {
-                        out.add(a.getHostAddress());
-                    }
+                    if (!v4 || !(a.isSiteLocalAddress() || isCgnat(a))) continue;
+                    String ip = a.getHostAddress();
+                    if (common.contains(ip) || other.contains(ip)) continue;
+                    byte[] b = a.getAddress();
+                    int b1 = b[1] & 0xFF;
+                    boolean home = ((b[0] & 0xFF) == 192 && b1 == 168) || (b[0] & 0xFF) == 10;
+                    (home ? common : other).add(ip);
                 }
             }
         } catch (Exception ignored) { }
-        return out;
+        common.addAll(other);
+        return common;
     }
 
     /** 100.64.0.0/10（CGNAT 段）：Tailscale 等虚拟组网工具给设备分配的地址就落在这里。 */
