@@ -33,8 +33,8 @@
 <div class="gsbar" id="gsBar">
   <label for="gsQ">搜文件</label>
   <div class="gs" id="gs">
-    <input id="gsQ" type="search" placeholder="输文件名或正文里的关键字，停一下就开始列（Ctrl+Shift+F 随时跳到这里）"
-      title="输入文件名或正文里的关键字，300 毫秒不打字了就自动搜；回车立刻搜。范围＝工作台里选定的工作区；内置排除 . 开头的目录与文件、target/build/docs 这些生成目录，以及 .py .log 之类不算项目文件的扩展名（结果下方逐条列出口径）。">
+    <input id="gsQ" type="search" placeholder="输文件名或正文里的关键字（支持 * 通配，如 abc*def、*ServiceImpl），停一下就开始列（Ctrl+Shift+F 随时跳到这里）"
+      title="输入文件名或正文里的关键字，300 毫秒不打字了就自动搜；回车立刻搜。支持 * 通配：* 代替任意一段连续字符（含空段，** 视同 *），如 abc*def、*ServiceImpl、Config*；? 不支持。范围＝工作台里选定的工作区；内置排除 . 开头的目录与文件、target/build/docs 这些生成目录，以及 .py .log 之类不算项目文件的扩展名（结果下方逐条列出口径）。">
   </div>
   <label for="gsMode">搜什么</label>
   <select id="gsMode" class="ghost" title="搜什么：文件名＋正文（默认，读正文慢一些）／只比文件名（一趟目录，亚秒）／只读正文">

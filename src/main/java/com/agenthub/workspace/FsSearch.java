@@ -31,6 +31,10 @@ import java.util.regex.Pattern;
  * <p>两档代价分开走，界面按同一份口径显示：{@code name} 只比文件名（一趟目录走查，本机一万六千个文件
  * 量级亚秒级返回），{@code text} 才读正文（并行读、单文件封顶 1 MB、二进制不读、围栏里的不读）。
  * 任何一条限制走到头都要在 notes 里说出口——「没命中」和「没扫全」在用户眼里是一件事，只有说得分开才分得开。
+ *
+ * <p>关键字支持 {@code *} 通配（第七十四批，用户点单「不记得连续名字」）：{@code abc*def}、
+ * {@code *ServiceImpl}、{@code Config*}。编译一次成 {@link Glob}，name / 正文预筛 / 逐行三处共用同一份，
+ * 实现刻意不走正则（取舍见 {@link Glob} 的注释），所以两档性能与纯子串几乎无差别。
  */
 public final class FsSearch {
     private FsSearch() {}
@@ -192,6 +196,7 @@ public final class FsSearch {
         if (!Files.isDirectory(root)) { out.put("error", "目录不存在或不是目录: " + root); return out; }
         String ql = query.toLowerCase(Locale.ROOT);
         boolean pathish = query.indexOf('/') >= 0 || query.indexOf('\\') >= 0;
+        Glob glob = compileQuery(ql);
 
         List<String> extra = splitPatterns(exclude);
         List<IncRule> inc = parseInclude(include);
@@ -215,6 +220,7 @@ public final class FsSearch {
         }
         scopeBad.forEach(x -> notes.add("这一条范围没用上：" + x));
         notes.add("匹配不区分大小写" + (pathish ? "（关键字带 / 或 \\，所以也比相对路径）" : ""));
+        if (glob.starred()) notes.add("关键字带 *：按通配符匹配（* 代替任意一段连续字符，含空段；? 不支持），两档同一口径");
         if (w.cutoff) notes.add("目录走查撞到 " + MAX_SCAN_FILES + " 个文件的上限，这个工作区没扫完");
         if (!extra.isEmpty()) notes.add("额外排除：" + String.join("、", extra));
         if (!inc.isEmpty()) {
@@ -261,7 +267,7 @@ public final class FsSearch {
                 if (hits.get() >= MAX_HITS) { capped.set(true); break; }
                 Cand j = sel.get(i);
                 jarSearched++;
-                List<Map<String, Object>> jh = JarLens.searchInJar(j.p(), relOf(root, j.p()), ql, wantName, wantText, js, jarDeadline);
+                List<Map<String, Object>> jh = JarLens.searchInJar(j.p(), relOf(root, j.p()), glob, wantName, wantText, js, jarDeadline);
                 for (Map<String, Object> h : jh) {
                     if (hits.get() >= MAX_HITS) { capped.set(true); break; }
                     found.add(h);
@@ -295,12 +301,12 @@ public final class FsSearch {
             Cand c = w.cands.get(i);
             String name = c.p().getFileName().toString();
             String rel = relOf(root, c.p());
-            boolean nh = wantName && (name.toLowerCase(Locale.ROOT).contains(ql)
-                || (pathish && rel.toLowerCase(Locale.ROOT).contains(ql)));
+            boolean nh = wantName && (glob.matches(name.toLowerCase(Locale.ROOT))
+                || (pathish && glob.matches(rel.toLowerCase(Locale.ROOT))));
             List<Map<String, Object>> lines = null;
             if (wantText) {
                 if (System.nanoTime() > deadline) { timedOut.set(true); }
-                else lines = textHits(c, ql, reads, tooBig, binary, classText, fenced, unread);
+                else lines = textHits(c, glob, reads, tooBig, binary, classText, fenced, unread);
             }
             if (!nh && (lines == null || lines.isEmpty())) return;
             Map<String, Object> hm = new LinkedHashMap<>();
@@ -351,10 +357,10 @@ public final class FsSearch {
     }
 
     /** 读一个候选文件的正文，返回带行号的命中行；顺手把「为什么不读」计入对应计数器。 */
-    private static List<Map<String, Object>> textHits(Cand c, String ql, Reads reads,
-                                                     AtomicInteger tooBig, AtomicInteger binary,
-                                                     AtomicInteger classText,
-                                                     AtomicInteger fenced, AtomicInteger unread) {
+    private static List<Map<String, Object>> textHits(Cand c, Glob glob, Reads reads,
+                                                      AtomicInteger tooBig, AtomicInteger binary,
+                                                      AtomicInteger classText,
+                                                      AtomicInteger fenced, AtomicInteger unread) {
         if (UiLimits.overRead(c.size())) { tooBig.incrementAndGet(); return List.of(); }
         Read rd = readFile(c, reads);
         if (rd.entry() == null) {
@@ -368,11 +374,11 @@ public final class FsSearch {
         }
         if (rd.why() == Read.CLASS_TEXT) classText.incrementAndGet();
         String text = rd.entry().text;
-        if (!rd.entry().lower().contains(ql)) return List.of();
+        if (!glob.matches(rd.entry().lower())) return List.of();
         List<Map<String, Object>> lines = new ArrayList<>();
         String[] arr = text.split("\r?\n", -1);
         for (int i = 0; i < arr.length && lines.size() < MAX_LINES_PER_HIT; i++) {
-            if (!arr[i].toLowerCase(Locale.ROOT).contains(ql)) continue;
+            if (!glob.matches(arr[i].toLowerCase(Locale.ROOT))) continue;
             String s = arr[i].trim();
             Map<String, Object> lm = new LinkedHashMap<>();
             lm.put("no", i + 1);
@@ -380,6 +386,47 @@ public final class FsSearch {
             lines.add(lm);
         }
         return lines;
+    }
+
+    // ===== 关键字 * 通配（第七十四批） =====
+
+    /**
+     * 关键字的通配编译产物：一次编译、三处匹配共用（name 档、正文预筛、逐行）。
+     *
+     * <p>实现刻意<b>不走正则</b>：按 {@code *} 切成字面量段，段间用原生 {@code indexOf} 顺序衔接——
+     * 与纯 {@code contains} 同量级（正文扫描的大头是读文件的 I/O，匹配多两三次原生子串扫描不可测）。
+     * 真上正则的话，text 档每行一次 {@code find()} 实测慢 5–15 倍，8 秒墙钟就是被它吃光的。
+     *
+     * <p>语义是「子串语境的通配」，不是 glob：{@code abc*def}＝「先出现 abc，其后出现 def」，
+     * <b>首尾不锚定</b>（初版锚定过，实测 {@code Fs*Search} 匹配不了 {@code FsSearch.java}——
+     * 文件名不以 search 结尾；用户在搜索框里要的是「不记得中间连续叫啥」，不是「以…开头以…结尾」，
+     * 严格 glob 语义留给「额外包含」那条正则路）。首尾的 {@code *} 因此是冗余但无害的写法。
+     *
+     * <p>只支持 {@code *}（任意一段连续字符，含空段，{@code **} 视同 {@code *}）；
+     * {@code ?} 不做——单字符通配退不成 indexOf、必须正则，与上面这条取舍冲突，真有需要再议。
+     */
+    record Glob(String raw, String[] parts, boolean starred) {
+        /** 匹配已小写的文本。无 * 走原 contains 快路径，不让普通搜索多一次方法转发。 */
+        boolean matches(String lower) {
+            if (!starred) return lower.contains(raw);
+            int from = 0;
+            for (String part : parts) {              // 段按顺序衔接：上一段结束处接着找下一段
+                int idx = lower.indexOf(part, from);
+                if (idx < 0) return false;
+                from = idx + part.length();
+            }
+            return true;
+        }
+    }
+
+    /** 编译小写查询关键字：无 * 原样走 contains；有 * 按段拆（连续 * 合并，空段丢弃）。
+     *  与「额外包含」用的 {@link #compileGlob}（返回正则）不是一回事：这条路径刻意零正则。 */
+    static Glob compileQuery(String lowerQuery) {
+        boolean starred = lowerQuery.indexOf('*') >= 0;
+        if (!starred) return new Glob(lowerQuery, new String[0], false);
+        List<String> parts = new ArrayList<>();
+        for (String seg : lowerQuery.split("\\*+", -1)) if (!seg.isEmpty()) parts.add(seg);
+        return new Glob(lowerQuery, parts.toArray(new String[0]), true);
     }
 
     /**

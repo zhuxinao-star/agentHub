@@ -110,9 +110,10 @@ public final class JarLens {
 
     /**
      * 翻一个包：条目名比关键字（{@code wantName}），文本条目读正文（{@code wantText}）。
+     * 关键字是编译好的 {@link FsSearch.Glob}——带 {@code *} 时的通配口径与工作区搜索同一份（第七十四批）。
      * 命中按条目名排序交回；预算/上限撞了就停并记账，绝不硬扫到底。
      */
-    public static List<Map<String, Object>> searchInJar(Path jar, String jarRel, String ql,
+    public static List<Map<String, Object>> searchInJar(Path jar, String jarRel, FsSearch.Glob glob,
                                                         boolean wantName, boolean wantText,
                                                         Stats st, long deadline) {
         List<Map<String, Object>> out = new ArrayList<>();
@@ -128,7 +129,7 @@ public final class JarLens {
                 String name = e.getName();
                 String ln = name.toLowerCase(Locale.ROOT);
                 if (isJarName(ln)) { st.nested.incrementAndGet(); continue; }   // 嵌套 jar：只记账，不展开
-                if (ln.contains(ql)) {
+                if (glob.matches(ln)) {
                     if (nameHits < MAX_ENTRY_NAME_HITS) { nameHits++; out.add(hit(jar, jarRel, name, true, List.of())); }
                     else st.nameCapped.incrementAndGet();
                 }
@@ -150,11 +151,11 @@ public final class JarLens {
                 if (FsBrowser.looksBinary(raw)) { st.binaryEntries.incrementAndGet(); continue; }
                 String text = FsBrowser.decode(raw);
                 if (text.length() > 0 && text.charAt(0) == (char) 0xFEFF) text = text.substring(1);
-                if (!text.toLowerCase(Locale.ROOT).contains(ql)) continue;
+                if (!glob.matches(text.toLowerCase(Locale.ROOT))) continue;
                 List<Map<String, Object>> lines = new ArrayList<>();
                 String[] arr = text.split("\r?\n", -1);
                 for (int i = 0; i < arr.length && lines.size() < FsSearch.MAX_LINES_PER_HIT; i++) {
-                    if (!arr[i].toLowerCase(Locale.ROOT).contains(ql)) continue;
+                    if (!glob.matches(arr[i].toLowerCase(Locale.ROOT))) continue;
                     String s = arr[i].trim();
                     Map<String, Object> lm = new LinkedHashMap<>();
                     lm.put("no", i + 1);

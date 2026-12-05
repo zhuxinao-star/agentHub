@@ -7163,19 +7163,33 @@ function gsFlagPaint() {
     + (ex ? '\n额外排除（全局记在本机浏览器里，跟选不选工作区无关）：' + ex : '');
 }
 
-/** 关键字在正文里的那一段要能一眼看见：转义后按命中位置切开，包一层 .gshl。 */
+/** 关键字在正文里的那一段要能一眼看见：转义后按命中位置切开，包一层 .gshl。
+ *  关键字带 * 时（第七十四批）按字面量段分别找命中再合并区间——不能对已转义的 HTML 二次处理，
+ *  也不能只亮第一段（用户写的 abc*def 两段都该亮）。整条只有 * 没有字面量就不亮。 */
 function gsHl(s, q) {
   s = String(s == null ? '' : s); q = String(q || '').trim();
   if (!q) return esc(s);
-  const ls = s.toLowerCase(), lq = q.toLowerCase();
-  let out = '', i = 0;
-  for (;;) {
-    const j = ls.indexOf(lq, i);
-    if (j < 0) { out += esc(s.slice(i)); break; }
-    out += esc(s.slice(i, j)) + '<em class="gshl">' + esc(s.slice(j, j + q.length)) + '</em>';
-    i = j + q.length;
+  const lits = q.indexOf('*') >= 0 ? q.split(/\*+/).filter(x => x) : [q];
+  if (!lits.length) return esc(s);
+  const ls = s.toLowerCase();
+  // 各字面量段的所有命中先收成区间再合并，重叠的跳过；超长行封顶 200 段防刷屏
+  const spans = [];
+  for (const lit of lits) {
+    const ll = lit.toLowerCase();
+    for (let i = ls.indexOf(ll); i >= 0; i = ls.indexOf(ll, i + ll.length)) {
+      spans.push([i, i + lit.length]);
+      if (spans.length >= 200) break;
+    }
   }
-  return out;
+  if (!spans.length) return esc(s);
+  spans.sort((a, b) => a[0] - b[0]);
+  let out = '', pos = 0;
+  for (const sp of spans) {
+    if (sp[0] < pos) continue;
+    out += esc(s.slice(pos, sp[0])) + '<em class="gshl">' + esc(s.slice(sp[0], sp[1])) + '</em>';
+    pos = sp[1];
+  }
+  return out + esc(s.slice(pos));
 }
 
 function gsRows(r, q) {
