@@ -1,0 +1,588 @@
+/* ==================== AgentHub · SQL 台（独立样式） ====================
+   只作用于 #v-sqlconsole 与 SQL 台自己的弹屏/提示/数据源卡片；AgentHub 其它页面一条都不碰。
+   颜色全部取 AgentHub 主题变量（--card/--line/--fg/--acc/--ok/--warn/--err…），深浅两套都跟着换。
+   与 PreFlight 那份浅色 CSS 的差别：结果表把浅色写死的 #f1f5f9/#dbeafe 换成主题档；
+   其余尺寸口径（表头钉顶、行号钉左、双向滚动）原样保留。 */
+
+/* 迁来的代码里有一批内联 style 写着 PreFlight 的色名（--red/--amber/--green/--ink/--amber-soft）。
+   AgentHub 没有这几个变量，不映射的话会静默退回正文色——「已提交，永久生效」这类警示就看不见了。
+   只在 SQL 台自己的容器上做别名，改一处全对上，也不往全站渗。 */
+#v-sqlconsole, .sq-modal, #sqDsCard, #sqToastRoot {
+  --red: var(--err);
+  --amber: var(--warn);
+  --green: var(--ok);
+  --ink: var(--fg);
+  --amber-soft: var(--mark-del);
+}
+
+/* ---------- 作用域内的通用小件（AgentHub 全局没有 .mt/.mb/.f/.empty/…） ---------- */
+#v-sqlconsole .mt, .sq-modal .mt { margin-top: 10px; }
+#v-sqlconsole .mb, .sq-modal .mb { margin-bottom: 10px; }
+#v-sqlconsole .f, .sq-modal .f { display: block; font-size: 12.5px; color: var(--fg2); margin: 10px 0 4px; }
+#v-sqlconsole .wrap, .sq-modal .wrap { word-break: break-all; }
+#v-sqlconsole .empty, .sq-modal .empty { text-align: center; color: var(--muted); padding: 26px 0; font-size: 13px; }
+#v-sqlconsole .tbl-scroll, .sq-modal .tbl-scroll { overflow: auto; max-width: 100%; max-height: 62vh; }
+#v-sqlconsole .actions, .sq-modal .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+#v-sqlconsole .json, .sq-modal .json { background: var(--input); color: var(--fg); border: 1px solid var(--line);
+  padding: 10px 12px; border-radius: 6px; font: 12px/1.55 var(--mono); overflow: auto; margin: 0; }
+#v-sqlconsole button.danger, .sq-modal button.danger { background: var(--err); border-color: var(--err); color: var(--acc-fg); font-weight: 600; }
+
+/* 迁来的弹屏里用的普通表格（结构屏 / 报错链 / 整批确认…）：AgentHub 全局只给 .tb/.mt 上过样式 */
+#v-sqlconsole table:not(.cs):not(.cs-bind), .sq-modal table:not(.cs):not(.cs-bind) {
+  border-collapse: collapse; font-size: 12.5px; margin-top: 6px; width: 100%; }
+#v-sqlconsole table:not(.cs):not(.cs-bind) th, .sq-modal table:not(.cs):not(.cs-bind) th {
+  text-align: left; color: var(--fg2); font-weight: 600; background: var(--card2); }
+#v-sqlconsole table:not(.cs):not(.cs-bind) th, #v-sqlconsole table:not(.cs):not(.cs-bind) td,
+.sq-modal table:not(.cs):not(.cs-bind) th, .sq-modal table:not(.cs):not(.cs-bind) td {
+  padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+
+/* ---------- 状态徽标（AgentHub 的 .badge 是计数红点，不复用） ---------- */
+.sq-badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.sq-b-green { background: var(--diff-add); color: var(--ok); }
+.sq-b-red { background: var(--diff-del); color: var(--err); }
+.sq-b-amber { background: rgba(240, 166, 58, .18); color: var(--warn); }
+.sq-b-gray { background: var(--chip); color: var(--fg2); }
+.sq-ok { color: var(--ok); }
+.sq-err { color: var(--err); }
+
+/* ---------- 页面骨架 ---------- */
+#v-sqlconsole { font-size: 13px; }
+#v-sqlconsole > .card { padding: 12px 14px; }
+#v-sqlconsole .cs-toolbar {
+  position: sticky; top: 8px; z-index: 60; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--r); padding: 7px 9px; box-shadow: var(--shadow);
+  display: flex; flex-wrap: nowrap; gap: 6px; align-items: center; margin-top: 8px;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+#v-sqlconsole .cs-toolbar > * { flex: 0 0 auto; }
+/* 全局 input/select 是 width:100%（给竖排表单用的）；进了这一排横向工具条必须回到「按内容宽」，
+   否则每一项都吃满一整行，工具条会变成二十多行 */
+#v-sqlconsole .cs-toolbar select, #v-sqlconsole #csEnv, #v-sqlconsole #csMode { width: auto; min-width: 110px; max-width: 300px; margin: 0; }
+#v-sqlconsole #csEnv { min-width: 220px; }
+#v-sqlconsole #csMode { min-width: 88px; max-width: 136px; }
+#v-sqlconsole .cs-toolbar input:not([type=checkbox]) { width: 190px; }
+#v-sqlconsole .cs-toolbar button, #v-sqlconsole .cs-toolbar select { margin: 0; }
+#v-sqlconsole .cs-toolbar .ghost.small, #v-sqlconsole .cs-toolbar .ghost { min-width: 30px; padding: 5px 7px; text-align: center; }
+#v-sqlconsole .cs-toolbar .cs-run { background: var(--acc); border-color: var(--acc); color: var(--acc-fg); font-weight: 700; min-width: 36px; padding: 6px 13px; }
+#v-sqlconsole .cs-toolbar .cs-sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 2px; }
+#v-sqlconsole .cs-toolbar label { display: inline-flex; align-items: center; gap: 4px; margin: 0; white-space: nowrap; font-size: 13px; }
+#v-sqlconsole .cs-toolbar .cs-tgl input { display: none; }
+#v-sqlconsole .cs-toolbar .cs-tgl span {
+  display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px;
+  border-radius: var(--r); border: 1px solid var(--line); background: var(--input); cursor: pointer; font-size: 15px; }
+#v-sqlconsole .cs-toolbar .cs-tgl input:checked + span { background: var(--acc); border-color: var(--acc); color: var(--acc-fg); }
+#v-sqlconsole .cs-toolbar .cs-stat { font-size: 12px; flex: 0 1 240px; min-width: 0; max-width: 260px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v-sqlconsole .cs-toolbar .cs-stat-end { margin-left: auto; }
+#v-sqlconsole .cs-state, .sq-modal .cs-state { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12px; margin-top: 8px; }
+#v-sqlconsole #csStateRow { margin-top: 6px; }
+#v-sqlconsole #csBindsLabel { margin-top: 10px; }
+#v-sqlconsole #csBinds .empty { padding: 2px 0; text-align: left; }
+#v-sqlconsole #csResult { margin-top: 14px; margin-bottom: 0; }
+#v-sqlconsole #csResult.result-ok { border-left: 4px solid var(--ok); }
+#v-sqlconsole #csResult.result-fail { border-left: 4px solid var(--err); }
+.sq-modal .result-fail { color: var(--err); }
+.sq-modal .result-ok { color: var(--ok); }
+
+/* ---------- 语句框（CodeMirror 5 / textarea 回落） ---------- */
+#v-sqlconsole #csSql, #v-sqlconsole textarea.code { min-height: max(360px, 55vh); font: 13px/1.6 var(--mono);
+  white-space: pre; overflow: auto; resize: vertical; tab-size: 2; }
+#v-sqlconsole .CodeMirror { border: 1px solid var(--line); border-radius: var(--r); background: var(--input);
+  color: var(--fg); font: 13px/1.6 var(--mono); }
+#v-sqlconsole .CodeMirror-gutters { background: var(--bg2); border-right: 1px solid var(--line); }
+#v-sqlconsole .CodeMirror-linenumber { color: var(--muted); }
+#v-sqlconsole .CodeMirror-selected { background: var(--sel); }
+#v-sqlconsole .CodeMirror-cursor { border-left: 1px solid var(--fg); }
+#v-sqlconsole .CodeMirror .pf-cerr { background: var(--diff-del); }
+#v-sqlconsole .CodeMirror .pf-cerr-text { box-shadow: inset 3px 0 0 var(--err); }
+
+/* ---------- 语法着色（默认主题是浅色配色，在深色底上读不出来：两套各给一份） ---------- */
+#v-sqlconsole .CodeMirror, .sq-modal .CodeMirror {
+  --sq-kw: #82aaff; --sq-str: #8fd48f; --sq-num: #ffb86c; --sq-com: #8b95a7;
+  --sq-op: #a9b1d6; --sq-def: #f6c177; --sq-var: #c9a6ff; }
+[data-theme="light"] #v-sqlconsole .CodeMirror, [data-theme="light"] .sq-modal .CodeMirror {
+  --sq-kw: #0550ae; --sq-str: #0a6b2e; --sq-num: #b45309; --sq-com: #6b7280;
+  --sq-op: #47546b; --sq-def: #953800; --sq-var: #6639ba; }
+#v-sqlconsole .cm-keyword, .sq-modal .cm-keyword { color: var(--sq-kw); font-weight: 600; }
+#v-sqlconsole .cm-string, #v-sqlconsole .cm-string-2, .sq-modal .cm-string, .sq-modal .cm-string-2 { color: var(--sq-str); }
+#v-sqlconsole .cm-number, #v-sqlconsole .cm-atom, .sq-modal .cm-number, .sq-modal .cm-atom { color: var(--sq-num); }
+#v-sqlconsole .cm-comment, .sq-modal .cm-comment { color: var(--sq-com); font-style: italic; }
+#v-sqlconsole .cm-operator, #v-sqlconsole .cm-bracket, .sq-modal .cm-operator, .sq-modal .cm-bracket { color: var(--sq-op); }
+#v-sqlconsole .cm-def, .sq-modal .cm-def { color: var(--sq-def); }
+#v-sqlconsole .cm-variable, #v-sqlconsole .cm-variable-2, .sq-modal .cm-variable, .sq-modal .cm-variable-2 { color: var(--sq-var); }
+
+/* ---------- 绑定值表 ---------- */
+#v-sqlconsole table.cs-bind { font-size: 12px; border-collapse: collapse; }
+#v-sqlconsole table.cs-bind th, #v-sqlconsole table.cs-bind td { padding: 3px 5px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+#v-sqlconsole table.cs-bind th { color: var(--fg2); text-align: left; font-weight: 600; }
+#v-sqlconsole table.cs-bind input:not([type=checkbox]), #v-sqlconsole table.cs-bind select { min-height: 32px; padding: 4px 7px; font-size: 12px; }
+#v-sqlconsole table.cs-bind select { min-width: 108px; width: 100%; }
+#v-sqlconsole table.cs-bind input[data-csv] { width: 300px; max-width: 100%; }
+
+/* ---------- 结果表：表头钉顶、行号钉左、外层双向滚动 ---------- */
+#v-sqlconsole .cs-scroll { overflow: auto; max-width: 100%; max-height: 68vh; border: 1px solid var(--line);
+  border-radius: var(--r); background: var(--card); margin-top: 8px; }
+#v-sqlconsole table.cs { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+#v-sqlconsole table.cs th { cursor: pointer; user-select: none; position: sticky; top: 0; z-index: 3;
+  background: var(--card2); color: var(--fg2); text-align: left; vertical-align: middle; padding: 0; min-width: 88px; max-width: none;
+  border-bottom: 2px solid var(--line); border-right: 1px solid var(--line); }
+#v-sqlconsole table.cs th.cs-rn { cursor: default; }
+#v-sqlconsole table.cs .cs-sort { color: var(--acc); font-size: 10px; font-weight: 700; }
+#v-sqlconsole table.cs td { padding: 5px 9px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); font-size: 12px; vertical-align: top; }
+#v-sqlconsole table.cs tr:hover td { background: var(--hover); }
+#v-sqlconsole table.cs th.cs-rn, #v-sqlconsole table.cs td.cs-rn { position: sticky; left: 0; z-index: 4; width: 54px; min-width: 54px;
+  max-width: 54px; background: var(--bg2); color: var(--muted); text-align: right; padding: 5px 8px; font-weight: 400; }
+#v-sqlconsole table.cs th.cs-rn { z-index: 6; border-bottom: 2px solid var(--line); }
+#v-sqlconsole table.cs tr:hover td.cs-rn, #v-sqlconsole table.cs tr:hover th.cs-rn { background: var(--card2); }
+/* 表头只有字段名这一行（第 89 轮）：类型／中文注释在 data-tip 里看，不再占两行；名字整条给全不截断。 */
+#v-sqlconsole table.cs .cs-f { display: inline-block; padding: 5px 9px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+#v-sqlconsole table.cs td.nullv { color: var(--muted); font-style: italic; }
+#v-sqlconsole td.cs-cell { cursor: pointer; }
+#v-sqlconsole td.cs-cell:hover { background: var(--sel); }
+#v-sqlconsole td.cs-cell.on { background: var(--sel); box-shadow: inset 3px 0 0 var(--acc); }
+
+/* ---------- 「这一格」面板 ---------- */
+#v-sqlconsole .cell-panel { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--card2); padding: 12px 14px; box-shadow: var(--shadow); }
+#v-sqlconsole .cell-panel .cell-ta { height: 320px; min-height: 120px; max-height: 70vh; font-size: 13px; line-height: 1.6;
+  white-space: pre-wrap; word-break: break-word; overflow: auto; resize: both; width: 100%;
+  font-family: var(--mono); background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r); }
+
+/* ---------- 弹屏 / toast / 悬停说明 ---------- */
+.sq-modal-mask { position: fixed; inset: 0; background: rgba(5, 8, 15, .58); display: flex;
+  align-items: flex-start; justify-content: center; z-index: 800; padding: 5vh 16px; }
+.sq-modal-wrap { position: relative; }
+/* 关闭统一钉右上角：面板内部滚动时它不跟着跑 */
+.sq-modal-x { position: absolute; top: 10px; right: 12px; z-index: 6; width: 30px; height: 30px;
+  padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--card2);
+  color: var(--fg2); font-size: 14px; line-height: 1; cursor: pointer; }
+.sq-modal-x:hover { background: var(--hover); color: var(--fg); }
+.sq-modal { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px;
+  width: 720px; max-width: 96vw; max-height: 88vh; overflow: auto; padding: 18px 20px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .5); font-size: 13px; }
+.sq-modal.wide { width: 1180px; }
+.sq-modal h3 { margin: 0 0 12px; font-size: 15px; padding-right: 42px; }
+.sq-modal label { display: block; margin: 10px 0 4px; font-size: 12.5px; color: var(--fg2); }
+.sq-modal label:has(> input[type=checkbox]) { display: flex; align-items: center; gap: 6px; }
+.sq-modal input, .sq-modal select, .sq-modal textarea { background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; }
+.sq-modal .row > label { margin: 0; }
+
+#sqToastRoot { position: fixed; top: 18px; right: 18px; z-index: 950; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.sq-toast { background: var(--card2); color: var(--fg); border: 1px solid var(--line); padding: 9px 14px;
+  border-radius: 8px; font-size: 13px; max-width: 560px; box-shadow: 0 10px 28px rgba(0, 0, 0, .45); }
+.sq-toast.err { background: var(--err); border-color: var(--err); color: var(--acc-fg); }
+
+#sqTip { position: fixed; z-index: 960; max-width: 460px; background: var(--bg2); color: var(--fg);
+  border: 1px solid var(--line); padding: 8px 11px; border-radius: 6px; font-size: 12px; line-height: 1.55;
+  white-space: pre-wrap; box-shadow: 0 10px 28px rgba(0, 0, 0, .45); opacity: 0; pointer-events: none; transition: opacity .12s; }
+#sqTip.on { opacity: 1; }
+#sqTip b { color: var(--acc); display: block; margin-bottom: 2px; }
+
+/* ---------- 对象源码编辑器（弹屏内，只读） ---------- */
+.sq-modal .os-ed .ed-bar { font-size: 12px; padding-bottom: 8px; }
+.sq-modal .os-ed .CodeMirror { height: 60vh; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--input); color: var(--fg); font: 13px/1.7 var(--mono); }
+.sq-modal .os-ed .CodeMirror-gutters { background: var(--bg2); border-right: 1px solid var(--line); }
+.sq-modal .os-ed .CodeMirror-linenumber { color: var(--muted); }
+.sq-modal .os-ed .CodeMirror-cursors { visibility: hidden; }
+.sq-modal .os-ed .CodeMirror-selected { background: var(--sel); }
+.sq-modal .os-ed .pf-hit { background: var(--mark-del); }
+.sq-modal .os-ed .pf-hit-text { box-shadow: inset 3px 0 0 var(--warn); }
+.sq-modal .os-ed .CodeMirror .pf-line { width: 58px; min-width: 58px; }
+.sq-modal .pf-line-no { padding-right: 8px; text-align: right; color: var(--muted); font: 12px var(--mono); }
+.sq-modal .os-pre { max-height: 58vh; overflow: auto; white-space: pre; word-break: normal; font-size: 12px; line-height: 1.55;
+  background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; }
+.sq-modal .os-how { font-size: 12px; line-height: 1.5; margin-top: 6px; padding: 5px 8px;
+  border-left: 3px solid var(--warn); background: var(--bg2); border-radius: 3px; }
+
+/* ---------- 对象浏览（第 76 轮）：类型 → 属主 → 对象 三档 ---------- */
+.sq-modal .sq-browse { max-height: 56vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--input); padding: 6px 8px; font-size: 12.5px; }
+.sq-modal .cs-brow-cat { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px;
+  cursor: pointer; user-select: none; }
+.sq-modal .cs-brow-cat.open { background: var(--hover); }
+.sq-modal .cs-brow-cat.na { cursor: default; align-items: flex-start; color: var(--muted); }
+.sq-modal .cs-brow-na { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.sq-modal .cs-brow-cat .cs-caret, .sq-modal .cs-brow-own .cs-caret { width: 14px; flex: 0 0 14px; color: var(--muted); }
+.sq-modal .cs-brow-cat .cs-cnt, .sq-modal .cs-brow-own .cs-cnt { color: var(--muted); font-size: 12px; }
+.sq-modal .cs-brow-cat:hover, .sq-modal .cs-brow-own:hover, .sq-modal .cs-brow-it:hover { background: var(--hover); }
+/* 展开那一档的名字在自己的小窗里滚（最高 34vh）：表几千条也只占一块，下面的类型标题始终看得见 */
+.sq-modal .cs-brow-body { max-height: 34vh; overflow: auto; margin: 2px 0 6px 12px; padding-left: 4px;
+  border-left: 2px solid var(--line); }
+.sq-modal .cs-brow-own { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 26px; border-radius: 6px; cursor: pointer; }
+/* 单击只选中：类别／属主行也给出选中底色（否则分不清「选中」与「展开」） */
+.sq-modal .cs-brow-cat.sel, .sq-modal .cs-brow-own.sel { background: var(--sel); }
+.sq-modal .cs-brow-it { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px 48px; border-radius: 6px;
+  cursor: pointer; user-select: none; }
+.sq-modal .cs-brow-it.sel { background: var(--sel); }
+.sq-modal .cs-brow-it .cs-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 12.5px; }
+.sq-modal .cs-brow-it .cs-acts { display: flex; gap: 4px; flex: 0 0 auto; opacity: .35; transition: opacity .1s; }
+.sq-modal .cs-brow-it:hover .cs-acts { opacity: 1; }
+.sq-modal .cs-brow-it .cs-acts button { padding: 0 5px; font-size: 12px; min-width: 0; }
+/* 重新编译那颗不放在 .cs-acts 里（要恒显，不跟悬停浮出来），吃不到上面那条；
+   只给 font-size 的 .small 拦不住全局 button 的 7px 上下内边距，会把整行撑高。
+   这里按行内动作键同尺寸补一条：19px 高，和普通行一样高（第 82 轮修）。 */
+.sq-modal .cs-brow-it > button[data-b-act="recompile"] {
+  flex: none; height: 19px; line-height: 17px; padding: 0 5px; min-width: 0; font-size: 12px;
+}
+/* 行内动作键（↩ ▶ 👁 ⟳）按下时不吃全局 button:active 的 translateY(1px)：
+   这一栏的小窗是 overflow:auto，过滤后只剩一两行时内容正好和窗高一样高（实测 40px）；
+   按下最后一行那颗键，1px 位移会把内容顶出 1px → 浏览器当场给纵向滚动条（15px）→
+   右侧一列键整体左移，松开时落到隔壁／空档，click 最后落在 .cs-acts 上，
+   三个键看着都「点了没反应」（第 83 轮按用户截图在 env 11 过滤 100128 复现）。
+   底色／变暗的按下反馈照旧，只收掉这 1px 位移。 */
+.sq-modal .cs-brow-it button:active, .sq-modal .cs-brow-sub button:active { transform: none; }
+.sq-modal .cs-brow-more { padding: 4px 8px 4px 48px; color: var(--acc); cursor: pointer; font-size: 12px; }
+.sq-modal .cs-brow-more:hover { text-decoration: underline; }
+.sq-modal .cs-brow-loading, .sq-modal .cs-brow-err { padding: 5px 8px 5px 26px; font-size: 12px; color: var(--muted); }
+.sq-modal .cs-brow-err { color: var(--err); }
+.sq-modal .cs-browse-note { font-size: 12px; color: var(--fg2); margin-top: 8px; line-height: 1.55; min-height: 18px; }
+
+/* ---------- 包展开的子程序清单 + 右键菜单 + 执行弹屏（第 78 轮） ---------- */
+.sq-modal .cs-pkg-caret { width: 14px; flex: 0 0 14px; color: var(--muted); text-align: center; }
+.sq-modal .cs-brow-mems { margin: 0 6px 6px 62px; padding-left: 8px; border-left: 2px solid var(--line); }
+.sq-modal .cs-brow-sub { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-radius: 6px;
+  cursor: pointer; user-select: none; }
+.sq-modal .cs-brow-sub.sel { background: var(--sel); }
+.sq-modal .cs-brow-sub:hover { background: var(--hover); }
+.sq-modal .cs-brow-sub .cs-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 12.5px; }
+.sq-modal .cs-brow-sub .cs-acts { display: flex; gap: 4px; flex: 0 0 auto; opacity: .35; transition: opacity .1s; }
+.sq-modal .cs-brow-sub:hover .cs-acts { opacity: 1; }
+.sq-modal .cs-brow-sub .cs-acts button { padding: 0 5px; font-size: 12px; min-width: 0; }
+/* 库里标 INVALID（编译没通过）：名字底色标红（第 81 轮起不再画 ✕，原来 ✕ 的位置换成 ⟳ 重新编译）。
+   底色只包住名字本身：外层 .cs-nm 仍是 flex:1（长名字照样省略号），里面这层 inline 才有红底。
+   第 82 轮按「底色用红色」改成实心红底白字：半透明红在浅色卡上看不清是哪一格。 */
+.sq-modal .cs-brow-it .cs-nm-t.bad {
+  background: #cc2f3b; color: #fff; border-radius: 3px; padding: 0 3px; font-weight: 600;
+}
+.cs-mem-note { font-size: 11.5px; color: var(--muted); padding: 2px 8px; line-height: 1.5; }
+.cs-ctx { position: fixed; z-index: 12000; min-width: 200px; background: var(--bg, #fff);
+  border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.18);
+  padding: 4px; font-size: 13px; }
+.cs-ctx-it { padding: 6px 10px; border-radius: 6px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+.cs-ctx-it:hover { background: var(--hover); }
+.cs-ctx-it.dis { opacity: .5; cursor: default; }
+.cs-ctx-it.dis:hover { background: transparent; }
+.cs-ctx-why { color: var(--muted); font-size: 11px; margin-left: auto; }
+.cs-ctx-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+/* 预览行现在是可编辑的 input（用户直接在这行里填值）：撑满一行、等宽字体、能横向滚 */
+.sq-modal .cs-exec-prev { font: 12px/1.6 var(--mono); background: var(--input);
+  border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px;
+  display: block; width: 100%; box-sizing: border-box; color: var(--text, inherit); }
+.sq-modal table.cs-exec-res { border-collapse: collapse; font-size: 12px; }
+.sq-modal table.cs-exec-res th, .sq-modal table.cs-exec-res td { padding: 3px 6px; border-bottom: 1px solid var(--line);
+  vertical-align: top; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- 工具箱：数据源维护卡片 ---------- */
+/* 这张卡是「表格 + 表单」，按工具箱默认的三列卡片摆会把每列挤到要横向滚才摸得到按钮：
+   独占整行（其余工具卡照旧并排）。 */
+#sqDsCard { grid-column: 1 / -1; }
+#sqDsCard .sq-ds-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+#sqDsCard .sq-ds-hbtns { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+#sqDsCard .sq-ds-list { margin-top: 6px; max-height: 46vh; overflow: auto; }
+#sqDsCard .sq-ds-form { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+#sqDsCard .sq-ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 2px 14px; }
+#sqDsCard .sq-ds-grid label { font-size: 12.5px; color: var(--fg2); }
+#sqDsCard .sq-ds-grid input, #sqDsCard .sq-ds-grid select { width: 100%; margin-top: 3px; }
+#sqDsCard .sq-ds-grid .sq-ds-chk { display: flex; align-items: center; gap: 6px; margin-top: 20px; }
+#sqDsCard .sq-ds-grid .sq-ds-chk input { width: auto; margin: 0; }
+#sqDsCard .sq-ds-actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#sqDsCard .sq-ds-tb td { vertical-align: middle; }
+#sqDsCard .sq-ds-check { white-space: nowrap; }
+#sqDsCard .tbl-scroll { overflow: auto; max-width: 100%; }
+#sqDsCard .empty { text-align: center; color: var(--muted); padding: 22px 0; font-size: 13px; }
+
+/* ==================== 第 79 轮：布局改成 SSH 终端那种左右分栏 ====================
+   左：数据源卡片 + 点开即展开的对象浏览树；右：按钮区钉顶 → 页签 → 编辑框 → 绑定值 → 结果。
+   只动摆法：所有既有控件（#csEnv/#csMode/#csSql/#csBinds/#csResult、工具栏每一颗）都还在，ID 一个没改。 */
+/* 第 86 轮：整页高度吃满主区（原来写死 100vh-200px，窗口越高底下空得越多）。
+   先给一条与当前顶栏／搜索条高度对得上的兜底，进页面后由 csFitPage() 按实际量一次覆盖；
+   顶部那 22px 也收成 8px（主区留白 14px，视图上提 6px）。 */
+#v-sqlconsole { margin-top: -6px; }
+#v-sqlconsole .sq-page {
+  display: grid; grid-template-columns: var(--cs-side-w, 300px) 7px minmax(0, 1fr); gap: 0 3px;
+  height: calc(100vh - 129px); min-height: 560px; margin-top: 0;
+}
+@media (max-width: 1100px) { #v-sqlconsole .sq-page { grid-template-columns: var(--cs-side-w, 250px) 7px minmax(0, 1fr); } }
+
+/* 左栏与右栏之间那条：拖它调左栏宽度（双击恢复默认 300）。
+   手柄自己占 7px 的一列，线画在正中，悬停／拖动时变强调色。 */
+#v-sqlconsole .sq-vsplit { position: relative; cursor: col-resize; touch-action: none; }
+#v-sqlconsole .sq-vsplit::after {
+  content: ""; position: absolute; top: 4px; bottom: 4px; left: 3px; width: 1px;
+  background: var(--line); border-radius: 1px;
+}
+#v-sqlconsole .sq-vsplit:hover::after, #v-sqlconsole .sq-vsplit.drag::after {
+  left: 2px; width: 3px; background: var(--acc);
+}
+
+/* 编辑框与结果区之间的横条：拖它调上下高度（双击恢复默认比例）。 */
+#v-sqlconsole .sq-hsplit { flex: none; height: 7px; margin: 0 10px; position: relative; cursor: row-resize; touch-action: none; }
+#v-sqlconsole .sq-hsplit::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 3px; height: 1px;
+  background: var(--line); border-radius: 1px;
+}
+#v-sqlconsole .sq-hsplit:hover::after, #v-sqlconsole .sq-hsplit.drag::after {
+  top: 2px; height: 3px; background: var(--acc);
+}
+/* 横条自己就是那条分隔线，结果区不再叠一条边框 */
+#v-sqlconsole .sq-hsplit + .sq-resultbox { border-top: 0; }
+
+/* ---------- 左：数据源 ---------- */
+#v-sqlconsole .sq-side {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+#v-sqlconsole .sq-side-h {
+  flex: none; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--card2);
+  display: flex; align-items: center; gap: 6px; font-weight: 600;
+}
+#v-sqlconsole .sq-side-h .sq-sp { margin-left: auto; }
+#v-sqlconsole .sq-side-h button { margin: 0; padding: 2px 8px; font-size: 12px; }
+#v-sqlconsole .sq-ds-list { flex: 1; min-height: 0; overflow: auto; padding: 6px; }
+
+/* 数据源卡片：当前页那条恒显高亮；点开的那一条带对象树；单击选中的那张加一圈虚框 */
+#v-sqlconsole .sq-ds-card { border: 1px solid transparent; border-radius: 7px; margin-bottom: 3px; }
+#v-sqlconsole .sq-ds-card.focus { outline: 1px dashed var(--muted); outline-offset: 1px; }
+#v-sqlconsole .sq-ds-card.on { background: var(--sel); border-color: var(--acc); }
+#v-sqlconsole .sq-ds-card-h {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none;
+  border-radius: 7px;
+}
+#v-sqlconsole .sq-ds-card-h:hover { background: var(--hover); }
+#v-sqlconsole .sq-ds-card.on .sq-ds-card-h:hover { background: transparent; }
+#v-sqlconsole .sq-ds-caret { flex: none; width: 13px; color: var(--muted); font-size: 11px; }
+#v-sqlconsole .sq-ds-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600; font-size: 12.5px;
+}
+/* 名字后面那颗 ＋：以这一家新开一页（紧凑方框，悬停时着色） */
+#v-sqlconsole .sq-ds-add {
+  flex: none; margin: 0; padding: 0 4px; min-width: 19px; height: 19px; line-height: 17px;
+  font-size: 13px; font-weight: 700; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--chip); color: var(--fg2);
+}
+#v-sqlconsole .sq-ds-add:hover { border-color: var(--acc); color: var(--acc); background: var(--hover); }
+#v-sqlconsole .sq-ds-type {
+  flex: none; font-size: 10.5px; padding: 0 5px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--chip); color: var(--fg2); font-weight: 400;
+}
+
+/* 停靠式对象浏览（第 79 轮）：工具栏那份弹屏整块搬进左栏——
+   去掉遮罩的宽度／内边距／边框／阴影，只留类别 → 属主 → 对象那棵树；树跟着侧栏一起滚。 */
+#v-sqlconsole .sq-ob-host { border-top: 1px dashed var(--line); padding: 0 2px 4px; }
+#v-sqlconsole .sq-ob-host .sq-modal-dock {
+  width: auto; max-width: none; max-height: none; overflow: visible; padding: 0;
+  border: 0; border-radius: 0; background: transparent; box-shadow: none;
+}
+#v-sqlconsole .sq-ob-host .sq-dock-bar { display: flex; align-items: center; gap: 4px; padding: 2px 2px 4px; }
+#v-sqlconsole .sq-ob-host .sq-dock-bar input {
+  flex: 1; min-width: 0; width: auto; margin: 0; height: 24px; padding: 1px 6px; font-size: 11.5px;
+}
+#v-sqlconsole .sq-ob-host .sq-dock-bar button { margin: 0; padding: 1px 6px; font-size: 11px; flex: none; }
+#v-sqlconsole .sq-ob-host .sq-browse {
+  max-height: none; overflow: visible; border: 0; background: transparent; padding: 0; font-size: 12px;
+}
+/* 行上的 ▶／👁／🪜／↩ 在停靠态常显（不再等悬停才浮出来）：按钮就是这一轮要补的东西 */
+#v-sqlconsole .sq-ob-host .cs-brow-it .cs-acts,
+#v-sqlconsole .sq-ob-host .cs-brow-sub .cs-acts { opacity: .8; }
+#v-sqlconsole .sq-ob-host .cs-brow-it:hover .cs-acts,
+#v-sqlconsole .sq-ob-host .cs-brow-sub:hover .cs-acts { opacity: 1; }
+#v-sqlconsole .sq-ob-host .cs-brow-cat, #v-sqlconsole .sq-ob-host .cs-brow-own,
+#v-sqlconsole .sq-ob-host .cs-brow-it, #v-sqlconsole .sq-ob-host .cs-brow-sub { padding-left: 2px; gap: 4px; }
+/* 第 82 轮：对象树行收紧——名字行不再上下各留 4px，按钮也压到 19px 高；
+   侧栏能拖宽以后，横向靠拖、纵向每一行都省下来。类别行同样只留 2px 上下。 */
+#v-sqlconsole .sq-ob-host .cs-brow-cat { padding-top: 2px; padding-bottom: 2px; line-height: 1.4; }
+#v-sqlconsole .sq-ob-host .cs-brow-it,
+#v-sqlconsole .sq-ob-host .cs-brow-own,
+#v-sqlconsole .sq-ob-host .cs-brow-sub {
+  padding-top: 0; padding-bottom: 0; min-height: 20px; line-height: 1.35;
+}
+#v-sqlconsole .sq-ob-host .cs-brow-it .cs-acts button,
+#v-sqlconsole .sq-ob-host .cs-brow-sub .cs-acts button {
+  height: 19px; line-height: 17px; padding: 0 4px; font-size: 11.5px;
+}
+#v-sqlconsole .sq-ob-host .cs-brow-body { margin: 0 0 2px 8px; max-height: 32vh; }
+#v-sqlconsole .sq-ob-host .sq-dock-bar { padding: 1px 2px 2px; }
+/* 说明行只在真有进度／错误原话时出现；空着不占一行（第 82 轮） */
+#v-sqlconsole .sq-ob-host .cs-browse-note { font-size: 11px; margin-top: 2px; min-height: 0; }
+.sq-modal .cs-browse-note:empty { display: none; }
+#v-sqlconsole .sq-ob-host .cs-brow-mems { margin-left: 16px; }
+#v-sqlconsole .sq-ob-host .cs-brow-more { padding-left: 16px; }
+#v-sqlconsole .sq-ob-host .cs-browse-note { font-size: 11px; margin-top: 4px; }
+#v-sqlconsole .sq-ob-err { padding: 5px 6px; font-size: 11.5px; color: var(--err); line-height: 1.5; }
+
+/* ---------- 右：按钮区钉顶 + 编辑框 + 结果 ---------- */
+#v-sqlconsole .sq-main {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+#v-sqlconsole .sq-top { flex: none; border-bottom: 1px solid var(--line); background: var(--card2); }
+#v-sqlconsole .sq-top > .row { padding: 7px 10px 0; }
+/* 工具条不再 sticky（右栏自己就不滚）：它就是这块钉顶区的一部分 */
+#v-sqlconsole .sq-top .cs-toolbar {
+  position: static; top: auto; z-index: auto; box-shadow: none; border: 0; border-radius: 0;
+  background: transparent; margin: 0; padding: 7px 10px;
+}
+#v-sqlconsole .sq-top .cs-state { padding: 0 10px 7px; margin-top: 0; }
+#v-sqlconsole .sq-sheets-row {
+  flex: none; padding: 6px 8px 0 !important; border-bottom: 1px solid var(--line);
+  overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap !important;
+  background: var(--card);
+}
+#v-sqlconsole .sq-sheets-row > button { flex: none; }
+#v-sqlconsole .sq-editor-wrap {
+  flex: 1 1 auto; min-height: 150px; padding: 8px 10px 4px; position: relative; overflow: hidden;
+}
+#v-sqlconsole .sq-editor-wrap #csSql {
+  width: 100%; height: 100%; min-height: 0; margin: 0; resize: none; box-sizing: border-box;
+}
+#v-sqlconsole .sq-editor-wrap .CodeMirror { height: 100%; box-sizing: border-box; }
+/* ---------- 语句框里的查找与替换（第 88 轮）：Ctrl+F／Ctrl+H 唤出，浮在编辑框右上 ---------- */
+#v-sqlconsole .cs-findbar {
+  position: absolute; top: 14px; right: 20px; z-index: 30;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  background: var(--card2); border: 1px solid var(--line); border-radius: var(--r);
+  box-shadow: var(--shadow); padding: 6px 8px; max-width: calc(100% - 36px);
+}
+#v-sqlconsole .cs-findbar[hidden] { display: none; }
+#v-sqlconsole .cs-findbar .cs-fb-title { font-size: 12.5px; font-weight: 600; color: var(--fg); margin-right: 2px; }
+#v-sqlconsole .cs-findbar input[type=text] {
+  width: 210px; max-width: 30vw; min-height: 28px; margin: 0; padding: 3px 8px; font-size: 12.5px;
+}
+#v-sqlconsole .cs-findbar input#csFindR { width: 170px; }
+#v-sqlconsole .cs-findbar label { margin: 0; white-space: nowrap; font-size: 12px; color: var(--fg2); }
+#v-sqlconsole .cs-findbar .cs-fb-count { font-size: 12px; color: var(--muted); min-width: 54px; white-space: nowrap; }
+#v-sqlconsole .cs-findbar .cs-fb-count.bad { color: var(--err); font-weight: 600; }
+#v-sqlconsole .cs-findbar button { margin: 0; padding: 3px 9px; }
+#v-sqlconsole .cs-findbar .cs-fb-close { border: 0; background: transparent; font-size: 16px; line-height: 1; padding: 0 4px; }
+#v-sqlconsole .sq-sqlhint { flex: none; padding: 0 10px; max-height: 88px; overflow: auto; }
+#v-sqlconsole .sq-sqlhint:empty { display: none; }
+#v-sqlconsole .sq-binds {
+  flex: none; max-height: 168px; overflow: auto; padding: 2px 10px 8px;
+  border-top: 1px solid var(--line); background: var(--card);
+}
+#v-sqlconsole .sq-binds #csBindsLabel { margin: 6px 0 3px; }
+#v-sqlconsole .sq-resultbox {
+  flex: 0 0 34%; min-height: 150px; max-height: 46%; display: flex; flex-direction: column;
+  border-top: 1px solid var(--line); background: var(--card);
+}
+#v-sqlconsole .sq-sec-h {
+  flex: none; display: flex; align-items: center; gap: 8px; padding: 5px 10px;
+  background: var(--card2); border-bottom: 1px solid var(--line); font-size: 12px;
+}
+#v-sqlconsole .sq-result-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; }
+#v-sqlconsole .sq-result-body > #csResultEmpty { padding: 26px 10px; }
+#v-sqlconsole #csResultEmpty { color: var(--muted); font-size: 12.5px; }
+#v-sqlconsole .sq-result-body #csResult { margin: 0; padding: 0; background: transparent; border: 0; }
+#v-sqlconsole .sq-result-body #csResult.result-ok { border: 0; border-left: 4px solid var(--ok); padding-left: 10px; }
+#v-sqlconsole .sq-result-body #csResult.result-fail { border: 0; border-left: 4px solid var(--err); padding-left: 10px; }
+/* 结果表在结果区里：让外层 .sq-result-body 当唯一的滚动口，表头 sticky 才会钉在它顶上；
+   以前这里 overflow:auto 却又不限高，表头挂在「永远不滚的那一层」上，一滚结果区就跟着跑（第 88 轮）。 */
+#v-sqlconsole .sq-result-body .cs-scroll { max-height: none; overflow: visible; border: 0; border-radius: 0; }
+#v-sqlconsole .sq-result-body table.cs th { box-shadow: 0 1px 0 var(--line); }
+/* 滚动口自己带 8px/10px 内边距：钉住的表头／行号列要越过这段内边距贴住结果区边缘，
+   否则滚起来左/上会漏出一条被滚走的列内容（第 89 轮量到 10px / 8px）。 */
+#v-sqlconsole .sq-result-body table.cs th { top: -8px; }
+#v-sqlconsole .sq-result-body table.cs th.cs-rn,
+#v-sqlconsole .sq-result-body table.cs td.cs-rn { left: -10px; }
+/* 「这一格」面板停靠在结果区下沿（第 80 轮）：点哪一格都直接看得到，不用把长表滚到底。
+   面板一开，结果区自己长高一截；关掉恢复原比例。 */
+#v-sqlconsole .sq-resultbox.has-cell { flex: 0 0 56%; max-height: 64%; }
+#v-sqlconsole .sq-resultbox > .cell-panel {
+  flex: none; margin-top: 0; max-height: 64%; overflow: auto;
+  border-radius: 0; border-left: 0; border-right: 0; border-bottom: 0;
+  box-shadow: none; padding: 4px 10px 5px;
+}
+/* 第 86 轮：这一排恒显（列头注释开关、全部直测记录都并进来），只有装内容的那一格框在没点格时收起。 */
+#v-sqlconsole .sq-resultbox > .cell-panel .cell-ta { display: none; height: 64px; min-height: 40px; max-height: 16vh; }
+#v-sqlconsole .sq-resultbox > .cell-panel.on .cell-ta { display: block; margin-bottom: 5px; }
+#v-sqlconsole .sq-resultbox > .cell-panel .cp-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+#v-sqlconsole .sq-resultbox > .cell-panel .cp-row > * { flex: 0 0 auto; }
+#v-sqlconsole .sq-resultbox > .cell-panel .cp-row label { display: inline-flex; align-items: center; gap: 5px;
+  margin: 0; white-space: nowrap; font-size: 12.5px; color: var(--fg2); }
+#v-sqlconsole .sq-resultbox > .cell-panel .cp-hint { font-size: 11.5px; color: var(--muted); flex: 0 1 260px;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v-sqlconsole .sq-resultbox > .cell-panel .cp-hist { margin-left: auto; }
+/* 结果里那张表自己双向滚，外面的结果区再滚一层：两层都能滚，但横竖都不丢表头 */
+
+/* 第 92 轮：过滤框右侧的 ✕ —— 有字才出现（placeholder-shown 的同级选择器），一下清空过滤词；
+   只清词，不收起用户手点开的类别。放进输入框内右侧，不额外占工具栏宽度。 */
+.cs-qwrap { position: relative; display: flex; flex: 1 1 auto; min-width: 0; }
+.cs-qwrap > input { flex: 1 1 auto; min-width: 0; padding-right: 22px; }
+.cs-qwrap > .cs-qx {
+  position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+  display: flex; align-items: center; justify-content: center;
+  width: 17px; height: 17px; min-width: 0; padding: 0; margin: 0;
+  border: 0; border-radius: 50%; background: transparent; color: var(--muted);
+  font: 12px/1 inherit; cursor: pointer;
+}
+.cs-qwrap > .cs-qx:hover { background: var(--hover); color: var(--fg); }
+.cs-qwrap > input:placeholder-shown + .cs-qx { visibility: hidden; }
+#v-sqlconsole .sq-ob-host .sq-dock-bar .cs-qwrap { flex: 1 1 auto; }
+#v-sqlconsole .sq-ob-host .sq-dock-bar .cs-qwrap > input { padding-right: 22px; }
+#v-sqlconsole .sq-ob-host .sq-dock-bar .cs-qwrap > .cs-qx { flex: none; padding: 0; margin: 0; }
+
+/* ==================== 第 95 轮：执行弹屏里的调试面板 ====================
+   执行按钮后面那颗【🐞 调试】打开；它插在参数体前面，参数体整体收起。
+   左源码（行号可点设断点）／右控制（状态色恒显 + 继续／单步／步入／跳出／停止 + 断点清单 + 读变量）；
+   面板底部两块：单步那趟的回显／结果（dres），跟踪执行的回显／结果（dtres），各管各的。 */
+.sq-modal .cs-dbg { margin: 2px 0 12px; }
+.sq-modal .cs-dbg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-bottom: 6px; }
+.sq-modal .cs-dbg-head button { margin: 0; }
+.sq-modal .cs-dbg-cap { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; border: 1px solid var(--line); background: var(--chip); color: var(--fg2); }
+.sq-modal .cs-dbg-cap.ok { background: var(--diff-add); border-color: var(--ok); color: var(--ok); }
+.sq-modal .cs-dbg-cap.no { background: rgba(240, 166, 58, .16); border-color: var(--warn); color: var(--warn); }
+.sq-modal .cs-dbg-warn { font-size: 12px; line-height: 1.5; padding: 5px 8px; margin: 2px 0 8px;
+  border-left: 3px solid var(--warn); background: var(--bg2); border-radius: 3px; color: var(--fg2); }
+.sq-modal .cs-dbg-main { display: grid; grid-template-columns: minmax(0, 1fr) 236px; gap: 10px; align-items: stretch; }
+.sq-modal .cs-dbg-src { min-height: 220px; max-height: 48vh; overflow: auto; border: 1px solid var(--line);
+  border-radius: var(--r); background: var(--input); font: 12px/1.5 var(--mono); }
+.sq-modal .cs-dbg-line { display: flex; align-items: flex-start; white-space: pre; }
+.sq-modal .cs-dbg-line code { font: inherit; color: var(--fg); padding: 0 8px; }
+.sq-modal .cs-dbg-gut { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 3px;
+  width: 56px; padding: 0 5px 0 2px; color: var(--muted); cursor: pointer; user-select: none;
+  border-right: 1px solid var(--line); background: var(--bg2); position: sticky; left: 0; }
+.sq-modal .cs-dbg-gut:hover { color: var(--acc); background: var(--hover); }
+.sq-modal .cs-dbg-bp { width: 9px; flex: none; color: var(--err); font-size: 10px; text-align: center; }
+.sq-modal .cs-dbg-line.cur { background: rgba(240, 166, 58, .18); }
+.sq-modal .cs-dbg-line.cur .cs-dbg-gut { background: rgba(240, 166, 58, .28); color: var(--warn); font-weight: 700; }
+.sq-modal .cs-dbg-note { font-size: 11.5px; color: var(--muted); padding: 5px 8px; border-bottom: 1px dashed var(--line); }
+.sq-modal .cs-dbg-side { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.sq-modal .cs-dbg-state { border: 1px solid var(--line); border-left-width: 4px; border-radius: 6px;
+  padding: 7px 9px; font-size: 12.5px; line-height: 1.45; background: var(--card2); }
+.sq-modal .cs-dbg-state.st-idle { border-left-color: var(--muted); }
+.sq-modal .cs-dbg-state.st-running { border-left-color: var(--acc); }
+.sq-modal .cs-dbg-state.st-paused { border-left-color: var(--warn); background: rgba(240, 166, 58, .10); }
+.sq-modal .cs-dbg-state.st-done { border-left-color: var(--ok); background: var(--diff-add); }
+.sq-modal .cs-dbg-state.st-error { border-left-color: var(--err); background: var(--diff-del); }
+.sq-modal .cs-dbg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px;
+  background: var(--muted); vertical-align: 1px; }
+.sq-modal .st-running .cs-dbg-dot { background: var(--acc); }
+.sq-modal .st-paused .cs-dbg-dot { background: var(--warn); }
+.sq-modal .st-done .cs-dbg-dot { background: var(--ok); }
+.sq-modal .st-error .cs-dbg-dot { background: var(--err); }
+.sq-modal .cs-dbg-ctrl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+.sq-modal .cs-dbg-ctrl button { margin: 0; padding: 5px 4px; font-size: 12px; white-space: nowrap; }
+.sq-modal .cs-dbg-ctrl button[data-dcmd="stop"] { background: var(--err); border-color: var(--err);
+  color: var(--acc-fg); font-weight: 600; }
+.sq-modal .cs-dbg-ctrl button:disabled { opacity: .45; }
+.sq-modal .cs-dbg-bps { font-size: 11.5px; color: var(--fg2); line-height: 1.5; min-height: 16px; }
+.sq-modal .cs-dbg-bps:empty { display: none; }
+.sq-modal .cs-dbg-var { display: flex; gap: 5px; }
+.sq-modal .cs-dbg-var input { flex: 1; min-width: 0; height: 28px; padding: 2px 7px; margin: 0;
+  font: 12px var(--mono); }
+.sq-modal .cs-dbg-var button { flex: none; margin: 0; padding: 3px 8px; font-size: 12px; }
+.sq-modal .cs-dbg-pre { max-height: 30vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r);
+  padding: 7px 10px; font: 12px/1.5 var(--mono); margin: 0; }
+.sq-modal .cs-dbg-trace-h { font-size: 12.5px; padding-top: 10px; border-top: 1px dashed var(--line); margin-top: 10px; }
+.sq-modal .cs-dbg-trace-h .muted { font-size: 11.5px; margin-left: 4px; }
+@media (max-width: 900px) {
+  .sq-modal .cs-dbg-main { grid-template-columns: minmax(0, 1fr); }
+  .sq-modal .cs-dbg-src { max-height: 32vh; }
+}

@@ -36,6 +36,33 @@
       <groupId>org.yaml</groupId>
       <artifactId>snakeyaml</artifactId>
     </dependency>
+    <!-- SQL 台：只读账号那条 SELECT 判定与表名提取。JSqlParser 5.1 双许可 LGPL-2.1 / Apache-2.0，
+         本工程按 Apache-2.0 选项使用（许可证白名单内） -->
+    <dependency>
+      <groupId>com.github.jsqlparser</groupId>
+      <artifactId>jsqlparser</artifactId>
+      <version>5.1</version>
+    </dependency>
+    <!-- Redis 操作台：Jedis 3.7.1（MIT）+ 连接池 commons-pool2（Apache-2.0）。
+         3.7.x 而不是 5.x：本机离线仓库里只有这一版，许可证也都在白名单内 -->
+    <dependency>
+      <groupId>redis.clients</groupId>
+      <artifactId>jedis</artifactId>
+      <version>3.7.1</version>
+    </dependency>
+    <!-- SSH 终端：Apache MINA SSHD 2.9.2（Apache-2.0）。sshd-core 跑客户端会话，
+         sshd-sftp 提供 SFTP 文件浏览/上传/下载。版本选 2.9.2：本机离线仓库已有 core/common，
+         只补一个 sftp 模块，行为稳定。 -->
+    <dependency>
+      <groupId>org.apache.sshd</groupId>
+      <artifactId>sshd-core</artifactId>
+      <version>2.9.2</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.sshd</groupId>
+      <artifactId>sshd-sftp</artifactId>
+      <version>2.9.2</version>
+    </dependency>
   </dependencies>
 
   <build>

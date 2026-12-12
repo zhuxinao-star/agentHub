@@ -15,6 +15,15 @@
        每次打开页面都换个参数，本地服务回源几乎零成本，换来的保证是：重开页面必是最新三件套。 */
     var t = window.__HUB_ASSET_TS = '?t=' + Date.now();
     document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/style.css' + t + '">');
+    /* SQL 台是独立一份样式：只作用在 #v-sqlconsole 与它自己的弹屏上，不往全站撒 */
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/sqlconsole.css' + t + '">');
+    /* Redis 操作台同样是独立一份样式，只作用在 #v-redis / #rdConnCard 与自己的弹屏上 */
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/redisconsole.css' + t + '">');
+    /* SSH 终端：xterm 自带的样式 + 本页自己的样式，都只作用在 #v-sshconsole 与它的弹屏上 */
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/vendor/xterm/xterm.css' + t + '">');
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/sshconsole.css' + t + '">');
+    /* 连接器页（MCP 网关）：只作用在 #v-connectors 与它自己的弹屏上 */
+    document.write('<link rel="stylesheet" href="' + window.__HUB_ASSET_BASE + '/web/connectors.css' + t + '">');
     /* 标签页图标也按前缀走：页面自己声明了 icon，浏览器就不会再去根上讨一次 /favicon.ico（那个 404 会进控制台报错）。 */
     document.write('<link rel="icon" type="image/svg+xml" href="' + window.__HUB_ASSET_BASE + '/web/favicon.svg">');
   })();
@@ -34,7 +43,7 @@
   <label for="gsQ">搜文件</label>
   <div class="gs" id="gs">
     <input id="gsQ" type="search" placeholder="输文件名或正文里的关键字（支持 * 通配，如 abc*def、*ServiceImpl），停一下就开始列（Ctrl+Shift+F 随时跳到这里）"
-      title="输入文件名或正文里的关键字，300 毫秒不打字了就自动搜；回车立刻搜。支持 * 通配：* 代替任意一段连续字符（含空段，** 视同 *），如 abc*def、*ServiceImpl、Config*；? 不支持。范围＝工作台里选定的工作区；内置排除 . 开头的目录与文件、target/build/docs 这些生成目录，以及 .py .log 之类不算项目文件的扩展名（结果下方逐条列出口径）。">
+      title="输入文件名或正文里的关键字，300 毫秒不打字了就自动搜；回车立刻搜。支持 * 通配：* 代替任意一段连续字符（含空段，** 视同 *），如 abc*def、*ServiceImpl、Config*；? 不支持。范围＝顶栏「工作区」下拉里选的目录（随时可换）；内置排除 . 开头的目录与文件、target/build/docs 这些生成目录，以及 .py .log 之类不算项目文件的扩展名（结果下方逐条列出口径）。">
   </div>
   <label for="gsMode">搜什么</label>
   <select id="gsMode" class="ghost" title="搜什么：文件名＋正文（默认，读正文慢一些）／只比文件名（一趟目录，亚秒）／只读正文">
@@ -42,9 +51,17 @@
     <option value="name">只比文件名</option>
     <option value="text">只读正文</option>
   </select>
+  <label for="gsWsPick">工作区</label>
+  <!-- 工作区下拉恒显（用户第七十六批点单）：默认就是当前落点，随时可以换；
+       选完与工作台那个下拉是同一个落点（都走 wsSet），文件树与会话一起跟过来。 -->
+  <select id="gsWsPick" class="ghost"
+    title="搜索只在选定的工作区里走；随时可以在这里换（与「工作台」的工作区下拉是同一个落点）。">
+  </select>
   <button id="gsScope" class="ghost" aria-haspopup="true" aria-expanded="false"
     title="只搜工作区下面的某几个一级文件夹，少扫一些文件（大工程里这一条最省时间）。点开多选；一个都不勾＝搜整棵工作区。">范围：整棵工作区</button>
-  <span class="gsflag" id="gsFlag" title="搜索跟着工作区走：这里恒显此刻搜的是哪个目录">先选工作区</span>
+  <!-- 只在「额外排除」有内容时出现：此刻少搜了哪几类名字是搜不出东西时第一个要看的事实，不藏进输入框里 -->
+  <span class="gsflag" id="gsFlag" hidden
+    title="在右边搜索结果的「额外排除」里填了名字时，这里恒显此刻少搜了哪几类；清空那一格就没有了。"></span>
 </div>
 
 <!-- 搜索结果小弹屏：贴在搜索框下面，只显示哪几个文件、命中在第几行；点一条就交给大编辑器 -->
@@ -93,18 +110,26 @@
       <span class="ic">✆</span><span>会话</span></button>
     <button class="nav" data-view="workspaces" title="你登记过的工程目录（像 IDE 的项目列表）；下发任务时直接选，不用每次翻文件夹">
       <span class="ic">⌗</span><span>工作区</span></button>
+    <button class="nav" data-view="tools" title="开发工具箱：JSON 格式化/校验、正则测试、SQL 格式化、两文件对比、HTTP 接口自测（限本机/内网）、工作区服务与常用命令（启动/停止/看日志）、MCP 接入、SQL 台数据源维护、Redis 连接维护。想要用的时候就在这一页">
+      <span class="ic">▦</span><span>工具箱</span></button>
+    <button class="nav" data-view="sqlconsole" title="SQL 台：手写 SQL 直连各家数据库（MySQL/TiDB/Oracle/达梦/SQL Server/openGauss 等），查询/过程/函数三种模式、按页签记各自的数据源、结果表排序与单元格全文、表结构与 DDL、源码定位。数据源在「工具箱 → 数据源维护」里登记">
+      <span class="ic">▤</span><span>SQL 台</span></button>
+    <button class="nav" data-view="redis" title="Redis 操作台：像 Redis Desktop Manager 一样按库浏览 key、按模式过滤、看/改 string、hash、list、set、zset、stream，设置 TTL、改名、删除、新建。连接信息在「工具箱 → Redis 连接维护」里登记">
+      <span class="ic">◩</span><span>Redis</span></button>
+    <button class="nav" data-view="sshconsole" title="SSH 终端：像 FinalShell 一样连 Linux（口令或私钥），交互执行命令、上传下载文件。连接在这一页左侧自己登记；主机指纹首次自动接受，连上后常显指纹但不做 known_hosts 校验">
+      <span class="ic">⌨</span><span>SSH 终端</span></button>
+    <button class="nav" data-view="providers" title="模型平台：大模型网关在这里登记，平台才是模型的真相源（部署到别处不依赖本机 8317）。默认平台可切换（providers.yaml 根键 default:），内置本机 llmGateway 只是其中之一；其它 OpenAI 兼容平台一条 = base-url + key + 一组模型 id，登记后可一键生成对话通道，通道也可在 agents.yaml 里用 provider: <id> 绑过来">
+      <span class="ic">⌬</span><span>模型平台</span></button>
+    <button class="nav" data-view="skills" title="技能库：登记 SKILL.md 方法论技能，与用哪家 Agent 无关。每条任务只带「可用技能目录」（名字+描述+路径），agent 判定适用再自己读全文——qoder/opencode/codex/deveco/codebuddy 这些 ACP 通道读文件走平台文件桥，CLI 通道随 --add-dir 放行，谁都能用上同一份技能。下方「技能市场」从 GitHub 技能仓库浏览、勾选安装现成的技能">
+      <span class="ic">✦</span><span>技能库 / 市场</span></button>
+    <button class="nav" data-view="connectors" title="连接器（MCP）：登记一次、平台托管进程与凭据，所有支持 MCP 的 Agent 只配一个「统一入口」就能用，不绑定哪家 CLI。写工具默认不开放，只上架声明只读的工具；进程、工具清单与调用策略都在平台这一侧">
+      <span class="ic">⊕</span><span>连接器</span></button>
     <button class="nav" data-view="agents" title="config/agents.yaml 注册表：每家通道怎么跑、能不能改文件、现在可不可用">
       <span class="ic">◈</span><span>Agents</span></button>
     <button class="nav" data-view="integrations" title="集成中心：市面上支持 ACP 且个人能登录的 Agent 工具名单（打进 jar 的静态数据，不联网）。每家给同样的几步：复制官方安装命令自己装 → 本机重新探测 → 在它自己的 CLI 里登录 → 一键写进 config/agents.yaml 并热加载。本平台不会替你下载或安装任何第三方二进制，也不去试你登录了没有。已登记更新源的几家还会定期问一次更新源「最新版号是多少」（只有一个 GET，不下载、不执行）；有新版时这一格右上角显示家数。">
       <span class="ic">⧉</span><span>集成</span><span class="badge" id="igUpdBadge" hidden>0</span></button>
-    <button class="nav" data-view="providers" title="模型平台：大模型网关在这里登记，平台才是模型的真相源（部署到别处不依赖本机 8317）。默认平台可切换（providers.yaml 根键 default:），内置本机 llmGateway 只是其中之一；其它 OpenAI 兼容平台一条 = base-url + key + 一组模型 id，登记后可一键生成对话通道，通道也可在 agents.yaml 里用 provider: <id> 绑过来">
-      <span class="ic">⌬</span><span>模型平台</span></button>
     <button class="nav" data-view="approvals" title="Agent 申请敏感操作时停在这里等你；超时自动拒绝">
       <span class="ic">✓</span><span>审批</span><span class="badge" id="apCount" hidden>0</span></button>
-    <button class="nav" data-view="tools" title="开发工具箱：JSON 格式化/校验、正则测试、SQL 格式化、两文件对比、HTTP 接口自测（限本机/内网）、工作区服务与常用命令（启动/停止/看日志）、MCP 接入。想要用的时候就在这一页">
-      <span class="ic">▦</span><span>工具箱</span></button>
-    <button class="nav" data-view="skills" title="技能库：登记 SKILL.md 方法论技能，与用哪家 Agent 无关。每条任务只带「可用技能目录」（名字+描述+路径），agent 判定适用再自己读全文——qoder/opencode/codex/deveco/codebuddy 这些 ACP 通道读文件走平台文件桥，CLI 通道随 --add-dir 放行，谁都能用上同一份技能。下方「技能市场」从 GitHub 技能仓库浏览、勾选安装现成的技能">
-      <span class="ic">✦</span><span>技能库 / 市场</span></button>
     <button class="nav" data-view="board" title="任务看板：手上几条活、各自什么状态一眼可见（排队/运行/等审批/完成/失败），数据就是任务列表按状态分列。点卡片跳到会话页对应的轮次。">
       <span class="ic">▥</span><span>看板</span></button>
     <button class="nav" data-view="metrics" title="落盘指标的统计视图：成功率、耗时分位、按 Agent、失败分类">
@@ -316,12 +341,22 @@
             <button id="mfAllOpen" class="ghost mini" title="把这条会话里每一轮的完整问答都展开看（轮次多时会话很长，所以默认只展开最新一轮）">全部展开</button>
             <button id="mfAllClose" class="ghost mini" title="把每一轮都收起来，只看每轮的开头一句和状态">全部折叠</button>
             <button id="mfFull" class="ghost mini" title="这一整条会话的问答摊进弹层看（按 Markdown 渲染，可拽大、可复制源码）。下面每轮那一行上的「弹屏」是只看单独一轮，并带上那一轮的任务档案">弹屏看全貌</button>
-            <span class="muted small" id="mfHint"></span>
+            <label class="roundsearch" title="只搜索你输入的指令（不搜 Agent 回答）；多个关键字用空格分开，要全部命中；忽略英文大小写，匹配完整内容，包括后面的行">
+              <span>搜我的指令</span>
+              <input id="mfSearch" type="search" autocomplete="off" placeholder="关键字，空格分隔多个" aria-label="搜索我输入的指令，多个关键字用空格分隔，需全部命中">
+              <button id="mfSearchClear" class="ghost mini" type="button" title="清空关键字，恢复最近轮次列表" hidden>清空</button>
+            </label>
+            <span class="muted small" id="mfSearchSt" role="status" aria-live="polite"></span>
           </div>
           <div id="sessMsgs" class="msgs"><div class="muted">还没有选中的会话。左边点一条，或点「+ 新会话」开一条。</div></div>
           <!-- 指令模板 chips（第六十五批补④）：与工作台共用同一份模板，「＋存」收这条输入框的内容，
                点模板名填进来——会话页是主要入口，模板不只在工台上才有 -->
           <div class="tplrow" id="sPromptTpls"></div>
+          <!-- 引用历史轮次：点轮次行上的「引用」把整轮（我的指令 + Agent 回答）挂到这里，
+               随下一条提问一起发出去；发送成功即清空。 -->
+          <div id="sQuoteBar" class="quotebar" role="status" aria-live="polite" hidden></div>
+          <!-- 同一会话排队：上一轮没跑完时新指令排在这里，跑完自动发出；每条都能在发出前撤掉 -->
+          <div id="sQueueBar" class="queuebar" role="status" aria-live="polite" hidden></div>
           <div class="askrow">
             <textarea id="sPrompt" rows="3"
               placeholder="接着往下问（回车发送 · Shift+回车换行）"
@@ -528,6 +563,7 @@
         <div class="hint">这一页的名单是<b>打进 jar 的静态数据</b>（不联网、不自动更新），来源与核对日期见标题右边。
           每张卡里都是从同一批字段长出来的同样几步，照着走完就能用：
           <b>装（复制官方安装命令，自己到终端跑）→ 回这一页点「重新探测」→ 在终端里打开它自己的 CLI 登录 → 预览要写进 <code>config/agents.yaml</code> 的那几行 → 点「确认写入并热加载」（不用重启）→ 在会话页的下拉里选它</b>。
+          <b>想装到 D 盘（C 盘紧的看这条）</b>：卡里另起一行的<b>「装到指定目录」</b>就是给你改路径的——npm 系是 <code>--prefix</code> 与 <code>--cache</code>，脚本系是那家安装脚本自己认的环境变量（每行都写明核对的是哪份官方脚本）；把示例里的 <code>D:\ai-cli\名字</code> 换成你要的目录就行。没给这一行的，是官方安装器把位置写死了，那一段会直说。装完把那个目录加进 PATH，回来点「重新探测」才认得出。
           平台<b>不会替你下载、安装或执行任何第三方命令</b>，也<b>不去试你登录了没有</b>（登录态在它自己的账号目录里，起一次 ACP 握手就得动你的额度）：
           所以「登录」那一步的圆圈<b>永远是空的、不会给你打勾</b>，它也不挡后面的路——先接后登、先登后接都使得，做没做由你自己确认。
           最上面那一区收的是<b>讲 ACP、没踩平台红线、而且个人能登录</b>的那几家（个人免费档 / 要付费订阅 / 只能自带 API key 三种都用彩色药丸标出来，不做优劣排序——白嫖政策随时在变，本平台不替谁猜）；
@@ -622,6 +658,17 @@
     <!-- ---------------- 工具箱 ---------------- -->
     <section class="view" id="v-tools" hidden>
       <div class="toolsgrid">
+        <!-- SQL 台的数据源维护（第六批迁移）：登记在工具箱里，SQL 台页面只负责选用；
+             增删改、连接体检、DDL 提交开关都在这张卡上，保存进平台自己的 SQLite -->
+        <div class="box tlcard" id="sqDsCard">
+          <h2>数据源维护 <span class="muted small">（SQL 台连的库）</span></h2>
+          <div id="sqDsBox"></div>
+        </div>
+        <!-- Redis 操作台的连接登记（同样整行）：连接体检、增删改都在这里，保存进平台自己的 SQLite -->
+        <div class="box tlcard" id="rdConnCard">
+          <h2>Redis 连接维护 <span class="muted small">（Redis 操作台连的实例）</span></h2>
+          <div id="rdConnBox"></div>
+        </div>
         <div class="box tlcard">
           <h2>JSON 格式化 / 校验</h2>
           <textarea id="tlJsonIn" rows="7" spellcheck="false"
@@ -771,6 +818,12 @@
         </div>
       </div>
     </section>
+    <!-- ---------------- SQL 台（独立页面：内容由 sqlconsole.js 在进入时渲染，index 里只留空壳） ---------------- -->
+    <section class="view" id="v-sqlconsole" hidden></section>
+    <!-- ---------------- Redis 操作台（独立页面，同理：壳在这里，内容由 redisconsole.js 渲染） ---------------- -->
+    <section class="view" id="v-redis" hidden></section>
+    <!-- ---------------- SSH 终端（独立页面，同理：壳在这里，内容由 sshconsole.js 渲染） ---------------- -->
+    <section class="view" id="v-sshconsole" hidden></section>
     <!-- ---------------- 技能库（第六十二批） ---------------- -->
     <section class="view" id="v-skills" hidden>
       <section class="card">
@@ -813,6 +866,8 @@
         <div id="mkList" class="wsgrid" style="margin-top:10px"></div>
       </section>
     </section>
+    <!-- ---------------- 连接器（独立页面：壳在这里，内容由 connectors.js 渲染） ---------------- -->
+    <section class="view" id="v-connectors" hidden></section>
     <!-- ---------------- 任务看板（第六十批，F） ---------------- -->
     <section class="view" id="v-board" hidden>
       <section class="card">
@@ -845,7 +900,8 @@
           <li><b>想让它自己审一遍</b>：工作台勾「开发完自动审查」——开发段跑完平台自动再起<b>审查段</b>（固定只读，只出「结论 / 具体问题 / 修改建议」），两段结论并成一份挂在同一条任务里。哪一段不满意点那一段的「只重跑这一段」，另一段的产出与时间线不动；审查段用哪家可在下拉里点名（默认按 <code>chain.reviewer</code>，不勾也一直在灰字里显示）。</li>
           <li><b>少粘一遍规矩</b>：工作台的「项目说明注入」那一行<b>恒显</b>这次会不会把所选工作区里的 <code>AGENTS.md</code> / <code>CLAUDE.md</code> / <code>qoder.md</code> 拼在指令前面，以及从哪个文件带了多少字符；超预算会写明「原文多少、带了前多少、后面多少没带」，这句也原样写在发出去的文字里。默认档＝跟随 <code>config/agenthub.yaml</code> 的 <code>project-brief.enabled</code>，只想关掉某一条就点「这一次不注入」，全局关掉就把 <code>enabled</code> 改 false。这条任务的留痕在详情页「项目说明」那一行和时间线的 <code>project_brief</code> 事件里。</li>
           <li><b>想接市面上的 Agent</b>：左侧「集成」这一页是一份<b>打进 jar 的静态名单</b>（不联网、不自动更新，标题右边写着核对日期与来源）。它做四件事：① 在本机探测这个命令装没装、哪个版本、在哪个路径；② 没装的把官方文档和安装命令摊给你，<b>能整行复制的才配复制按钮</b>（一行里混着中文说明的会拆开，不会把半句中文粘进终端），自己复制去装；③ 装好的再给一整套「打开它自己的 CLI → 登录 → 验证登进去了」的原文命令，一条条摆成可复制的按钮（<b>登录态平台不去试</b>：起一次 ACP 握手就要动你的额度，所以这一步只给命令、不给打勾）；④ 点「预览接入草稿」看清要往 <code>config/agents.yaml</code> 写哪几行，再点「确认写入并热加载」——写完当场换注册表，<b>不用重启服务</b>。写入前先备份原文件到 <code>runtime/data/integrations/</code>，新条目解析失败会当场退回原文；有任务在跑时它会拒绝，怕同一批任务用到两套通道名单。踩红线（要 Docker、要分发第三方二进制）的那几行是灰的，原因直接写在行上。</li>
-          <li><b>会话太长看不完</b>：会话页每一轮（一次提问＋它的所有回答）折成一行，头部恒显「第几轮 · 任务号 · 问题第一句 · 状态 · 时间 · 几条」。默认只展开最新一轮，点别的轮次头部就展开那轮；上面有「全部展开 / 全部折叠」，你收展过哪几轮记在浏览器本地（localStorage），刷新回来还是那个样子。</li>
+          <li><b>会话太长看不完</b>：会话页每一轮（一次提问＋它的所有回答）折成一行，头部恒显「第几轮 · 任务号 · 问题第一句 · 状态 · 时间 · 几条」。默认只展开最新一轮，点别的轮次头部就展开那轮；上面有「全部展开 / 全部折叠」，你收展过哪几轮记在浏览器本地（localStorage），刷新回来还是那个样子。三个按钮后面的「搜我的指令」可查全部历史（包括界面没摊开的早期轮次），只匹配你输入的指令、忽略英文大小写，命中后保留原始轮次号；指令很长时可以打几个关键字（空格分开），同一轮里要全部出现才算命中，顺序无所谓，全角空格也认；此时的展开/折叠与弹屏只作用于命中结果，清空搜索即恢复。搜索词不保存，刷新后回到默认列表。
+          每一轮行尾还有「引用」：点一下把这一整轮（你的指令 + Agent 当时的回答）挂到提问框上方，可以同时引用多轮、逐枚移除；下一条提问会把整轮原文一起带给 Agent，发送成功即清空。切到别的会话也会清空，避免把上一条会话的上下文带过去。</li>
         </ol>
         <div class="row">
           <a class="primary btnlink" href="/manual" id="manualLink" target="_blank"
@@ -1034,7 +1090,7 @@
 <!-- 查找与替换（第七十一批）：Ctrl+F 弹出。上半是「当前文件」：计数、上一处/下一处、替换此处、
      全部替换（只改编辑框里的正文，落盘仍走 Ctrl+S 那套四道门）；下半「跨文件批量」展开后按当前
      工作区扫描、确认两次才落盘（后端 /api/fs/replace 两段式，每份都过 fs/save 的四道门）。 -->
-<div id="edRepModal" class="modal" hidden>
+<div id="edRepModal" class="modal float" hidden>
   <div class="modal-box narrow">
     <div class="modal-head"><b>查找与替换</b><span class="pill" id="repFile"></span>
       <button id="edRepClose" class="ghost">关闭</button></div>
@@ -1066,7 +1122,7 @@
     </div>
     <div class="modal-foot">
       <button id="repBatTgl" class="ghost">跨文件批量…</button>
-      <span class="muted small">文内替换改的是编辑框，按 Ctrl+S 才落盘；跨文件那一步扫描完要再点一次确认。</span>
+      <span class="muted small">文内替换改的是编辑框，按 Ctrl+S 才落盘；跨文件那一步扫描完要再点一次确认。按住标题可以把这块拖开，拖开后编辑区照常能点、能改。</span>
     </div>
   </div>
 </div>
@@ -1353,6 +1409,12 @@
            标题上恒显一句「不挡主页面」，是因为这一层已经不是模态遮罩了——看得见才知道能同时操作。 -->
       <b title="按住「文件」这一行的空白处就能把这个窗口拖走；右下角能拽宽拽高。它不再压住主页面：窗口开着也能点下面的菜单、任务和工作台。">文件 · 可拖动</b>
       <span class="muted" id="filePath"></span>
+      <!-- 编辑器自己的工作区下拉（用户点单）：和顶栏那条是同一个落点，换完左栏目录树立刻跟着换。
+           这一行图标多，靠下面 .edhead 的 nowrap＋搜索框可收缩保证始终一排。 -->
+      <label class="edwslab" for="edWsPick">工作区</label>
+      <select id="edWsPick" class="ghost"
+        title="这个编辑器里左栏目录树与搜索用的工作区；与顶栏、工作台是同一个落点，随时可以换。">
+      </select>
       <!-- 三枚树操作图标（第六十六批，用户点单「左边三个图标也移到右边来」）：原在文件名后面，
            现统一挪到右侧功能图标区，头部左端只留文件名与搜索。 -->
       <input id="edQ" class="edq" type="search"
@@ -1363,7 +1425,7 @@
       <!-- 三枚树操作图标（第六十六批，用户点单「左边三个图标也移到右边来」）：从文件名后面挪过来 -->
       <button id="fileLocate" class="ghost mini iconbtn" disabled
         aria-label="在左栏目录树里定位当前文件"
-        title="在左栏目录树里定位当前文件：逐级展开它的所有父目录，并把这一行滚到可见处（只展开真正的那一条父链，别处的同名文件不算）">
+        title="在左栏目录树里定位当前文件：逐级展开它的所有父目录，并把这一行滚到可见处（只展开真正的那一条父链，别处的同名文件不算）；jar 包里打开的类会把包本身与包内目录一起展开到类那一行">
         <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
           <circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.5"></circle>
           <path d="M8 1.2v3.1M8 11.7v3.1M1.2 8h3.1M11.7 8h3.1" fill="none"
@@ -1514,8 +1576,8 @@
       <button id="edFn" class="ghost mini" title="跳到下一处（回车）">↓ 下一处</button>
       <span class="pill" id="edFPos" title="当前停在这个文件的第几处，一共几处">共 0 处</span>
       <span class="muted" id="edFWhy"></span>
-      <!-- 恒显一行（不靠悬停才知道有这功能）：Ctrl+悬停找定义这一版只按名字认，不是 LSP -->
-      <span class="muted" id="edDefHint" title="按住 Ctrl 把鼠标放到代码里的标识符上：会先把这个词框出来（压住 a.b.c 的哪一段就找那一段，压 b 找 a.b），再按名字列定义。Ctrl+单击，只有一条候选就直接打开；多条才钉住让你挑。这一版不读任何 IDE 索引、不做语义分析：类名靠同名源文件，方法名靠声明行形状＋接收者类型＋参数个数。　另外：每个方法/类型声明行尾有一枚「N 用法 · M 实现」徽标（CM6 内核下才有），点开看明细、再点一条跳到那一行；徽标按名字统计，不是 LSP，保存或换页后重算。">Ctrl+悬停＝标出这个词并找定义 · Ctrl+单击一条直接打开（按名字匹配，不是 LSP）· 声明行尾「N 用法 · M 实现」点开看明细并跳转</span>
+      <button id="edResById" class="ghost mini" type="button" disabled title="看当前这条会话的轮次与结果">按会话号看结果</button>
+      <span class="pill" id="edResSess" title="这个按钮定位的会话号">未关联会话</span>
     </div>
     <div class="modal-foot edfoot">
       <span class="pill" id="edMeta" title="这一份文件此刻的编码、行尾与可写性——保存前后都念同一套口径">未打开文件</span>
@@ -1694,6 +1756,7 @@
       <button id="rmCopy" class="ghost" title="复制这份全貌的 Markdown 源码，可粘给编辑器或下一问">复制 Markdown</button>
       <span class="pill" id="rmCopySt" title="上一次复制的结果，恒显不闪退" hidden></span>
       <button id="rmMax" class="ghost" title="占满整屏；也可以直接拽弹层右下角改变宽和高">大屏</button>
+      <button id="rmMin" class="ghost" title="只留一条标题栏，先腾出屏幕；内容不重新取">收起</button>
       <button id="rmClose" class="ghost" title="关闭这层（Esc 同样可以）">关闭</button>
     </div>
     <div class="modal-body">
@@ -1731,6 +1794,12 @@
     var b = window.__HUB_ASSET_BASE || '';
     var m = document.getElementById('manualLink');
     if (m) m.href = b + '/manual';
+    document.write('<script src="' + b + '/web/sqlconsole.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/redisconsole.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/vendor/xterm/xterm.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/vendor/xterm/addon-fit.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/sshconsole.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/connectors.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
     document.write('<script src="' + b + '/web/app.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
   })();
 </script>

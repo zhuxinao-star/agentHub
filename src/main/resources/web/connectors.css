@@ -1,0 +1,405 @@
+/* ==================== 连接器页（MCP 网关）样式 ====================
+   只作用在 #v-connectors 与它自己的弹屏 / toast 上；颜色一律取 style.css 的主题变量，
+   所以深浅主题切换不用改这里。类名统一 cn- 前缀，避免和别页撞。 */
+
+#v-connectors .cn-wrap { max-width: 1240px; }
+#v-connectors a, .cn-modal a { color: var(--acc); }
+
+/* ---------- 页头 ---------- */
+#v-connectors .cn-hero { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+#v-connectors .cn-hero-txt { flex: 1 1 560px; min-width: 0; }
+#v-connectors .cn-hero h1 {
+  margin: 0 0 8px; font-size: 20px; line-height: 1.25;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; word-break: keep-all;
+}
+#v-connectors .cn-mcp {
+  font-size: 12px; font-weight: 600; color: var(--acc); background: var(--chip);
+  border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px;
+}
+#v-connectors .cn-hero p { margin: 0 0 6px; color: var(--fg2); line-height: 1.6; }
+#v-connectors .cn-hero .cn-sub { color: var(--muted); font-size: 12.5px; }
+#v-connectors .cn-hero-act { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* ---------- 统计条 ---------- */
+#v-connectors .cn-stats {
+  display: flex; gap: 8px 18px; flex-wrap: wrap; align-items: center;
+  padding: 8px 12px; margin-bottom: 14px;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r);
+  color: var(--fg2); font-size: 12.5px;
+}
+#v-connectors .cn-stats b { color: var(--fg); }
+#v-connectors .cn-stats b.ok { color: var(--ok); }
+#v-connectors .cn-stats .warn { color: var(--warn); }
+#v-connectors .cn-stats .warn b { color: var(--warn); }
+#v-connectors .cn-muted { color: var(--muted); }
+#v-connectors .cn-stats .cn-muted { margin-left: auto; }
+
+/* ---------- 统一的错误 / 提示条 ---------- */
+#v-connectors .cn-err {
+  padding: 8px 12px; margin-bottom: 12px; border-radius: var(--r);
+  background: rgba(255, 107, 107, .12); border: 1px solid var(--err); color: var(--err);
+  font-size: 12.5px; word-break: break-all;
+}
+#v-connectors .cn-err-box {
+  padding: 8px 12px; border-radius: var(--r);
+  background: rgba(255, 107, 107, .12); border: 1px solid var(--err); color: var(--err);
+  font-size: 12.5px; word-break: break-all;
+}
+#v-connectors .cn-warnbox, .cn-modal .cn-warnbox {
+  margin-top: 8px; padding: 7px 10px; border-radius: var(--r);
+  background: rgba(240, 166, 58, .12); border: 1px solid var(--warn); color: var(--warn);
+  font-size: 12px; line-height: 1.55; word-break: break-all;
+}
+#v-connectors .cn-oktext, .cn-modal .cn-oktext { color: var(--ok); }
+#v-connectors .cn-errtext { color: var(--err); }
+
+/* ---------- 卡片标题行 ---------- */
+#v-connectors .cn-sec-hd {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
+}
+#v-connectors .cn-sec-hd h2 { margin: 0; font-size: 15px; }
+#v-connectors .cn-sec-hd .hgrp { margin-left: auto; display: flex; gap: 6px; }
+#v-connectors .cn-sec-hd > .cn-muted { font-size: 12px; word-break: break-all; min-width: 0; }
+
+/* ---------- 统一入口卡 ---------- */
+#v-connectors .cn-pre, .cn-modal .cn-pre {
+  margin: 10px 0; padding: 10px 12px; max-height: 210px; overflow: auto;
+  background: var(--input); border: 1px solid var(--line); border-radius: var(--r);
+  font-family: var(--mono); font-size: 12px; line-height: 1.55; color: var(--fg);
+  white-space: pre; word-break: normal;
+}
+#v-connectors .cn-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#v-connectors .cn-row .cn-muted { font-size: 12px; word-break: break-all; min-width: 0; }
+#v-connectors .cn-bridge-sub { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+#v-connectors .cn-subhd, .cn-modal .cn-subhd { font-size: 13px; color: var(--fg2); margin-bottom: 8px; }
+#v-connectors .cn-targets {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 6px 14px;
+  margin-bottom: 10px;
+}
+#v-connectors .cn-target {
+  display: grid; grid-template-columns: auto auto 1fr; align-items: center; gap: 7px;
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card2);
+  font-size: 12.5px; cursor: pointer; min-width: 0;
+}
+#v-connectors .cn-target.off { opacity: .6; cursor: default; }
+#v-connectors .cn-target .cn-path {
+  grid-column: 1 / -1; color: var(--muted); font-size: 11px; font-family: var(--mono);
+  word-break: break-all; line-height: 1.35;
+}
+#v-connectors .cn-deploymsg { margin-top: 8px; font-size: 12.5px; line-height: 1.6; }
+#v-connectors .cn-sysline {
+  margin-top: 8px; font-size: 11.5px; font-family: var(--mono); word-break: break-all;
+}
+
+/* ---------- 页头（市场样式） ---------- */
+#v-connectors .cn-head { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+#v-connectors .cn-head-txt { flex: 1 1 420px; min-width: 0; }
+#v-connectors .cn-head h1 {
+  margin: 0 0 6px; font-size: 20px; line-height: 1.25;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; word-break: keep-all;
+}
+#v-connectors .cn-head p { margin: 0; color: var(--fg2); line-height: 1.6; font-size: 12.5px; }
+#v-connectors .cn-head-act { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#v-connectors .cn-search input {
+  width: 260px; max-width: 46vw; box-sizing: border-box;
+  padding: 7px 10px 7px 30px; border-radius: 8px;
+  background: var(--input) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239aa8c6' stroke-width='2'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-3.5-3.5'/%3E%3C/svg%3E") no-repeat 9px center;
+  border: 1px solid var(--line); color: var(--fg); font-size: 12.5px;
+}
+#v-connectors .cn-search input:focus { outline: none; border-color: var(--acc); }
+
+/* ---------- 市场卡片栅格 ---------- */
+#v-connectors .cn-market { padding-bottom: 12px; }
+#v-connectors .cn-cat-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px;
+}
+#v-connectors .cn-preset {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--card2);
+  padding: 16px 16px 12px; min-width: 0; cursor: pointer;
+  display: flex; flex-direction: column; gap: 8px;
+  transition: border-color .15s, box-shadow .15s, transform .15s;
+}
+#v-connectors .cn-preset:hover { border-color: var(--acc); box-shadow: 0 6px 20px rgba(0, 0, 0, .16); }
+#v-connectors .cn-preset.added { cursor: default; opacity: .78; }
+#v-connectors .cn-preset.added:hover { border-color: var(--line); box-shadow: none; }
+#v-connectors .cn-preset.failed { border-color: var(--err); }
+#v-connectors .cn-preset-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+#v-connectors .cn-logo {
+  width: 46px; height: 46px; border-radius: 12px; flex: 0 0 auto;
+  display: grid; place-items: center;
+  background: var(--cn-logo, var(--acc)); color: #fff;
+  font-size: 20px; font-weight: 700; line-height: 1;
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .18);
+}
+#v-connectors .cn-plus {
+  width: 30px; height: 30px; border-radius: 50%; padding: 0;
+  border: 1px solid var(--line); background: transparent; color: var(--fg2);
+  font-size: 16px; line-height: 1; cursor: pointer; flex: 0 0 auto;
+}
+#v-connectors .cn-plus:hover { border-color: var(--acc); color: var(--acc); background: var(--chip); }
+#v-connectors .cn-preset.added .cn-plus { border-color: var(--ok); color: var(--ok); cursor: pointer; }
+#v-connectors .cn-preset-name {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  font-size: 14.5px; font-weight: 600; color: var(--fg); word-break: break-all;
+}
+#v-connectors .cn-src {
+  font-size: 10.5px; font-weight: 500; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; white-space: nowrap;
+}
+#v-connectors .cn-src.needs { color: var(--warn); border-color: rgba(240, 166, 58, .55); }
+#v-connectors .cn-preset-desc {
+  font-size: 12.5px; color: var(--fg2); line-height: 1.55; min-height: 38px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+#v-connectors .cn-preset-meta {
+  font-size: 11px; color: var(--muted); font-family: var(--mono);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#v-connectors .cn-preset-err { font-size: 11.5px; line-height: 1.45; word-break: break-all; }
+#v-connectors .cn-cat-empty {
+  padding: 22px 14px; text-align: center; color: var(--muted); font-size: 12.5px;
+  border: 1px dashed var(--line); border-radius: var(--r);
+}
+#v-connectors .cn-cat-note { margin-top: 10px; font-size: 11.5px; line-height: 1.5; word-break: break-all; }
+
+/* ---------- 应用市场（还没接进来的 SaaS）---------- */
+#v-connectors .cn-app-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px;
+}
+#v-connectors .cn-app {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--card2);
+  padding: 14px 14px 10px; min-width: 0; cursor: pointer;
+  display: flex; flex-direction: column; gap: 8px;
+  transition: border-color .15s, box-shadow .15s;
+}
+#v-connectors .cn-app:hover { border-color: var(--acc); box-shadow: 0 6px 20px rgba(0, 0, 0, .16); }
+#v-connectors .cn-app-hd { display: flex; align-items: flex-start; gap: 10px; }
+#v-connectors .cn-app-hd .cn-logo { width: 40px; height: 40px; font-size: 17px; border-radius: 10px; }
+#v-connectors .cn-app-t { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#v-connectors .cn-app-t b { font-size: 14px; color: var(--fg); word-break: break-all; }
+#v-connectors .cn-app-t .cn-muted { font-size: 11.5px; word-break: break-all; }
+#v-connectors .cn-app-desc {
+  font-size: 12.5px; color: var(--fg2); line-height: 1.55; min-height: 38px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+#v-connectors .cn-app-auth {
+  font-size: 11.5px; color: var(--muted); line-height: 1.45;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#v-connectors .cn-app-foot {
+  display: flex; align-items: center; gap: 8px; margin-top: auto;
+  padding-top: 6px; border-top: 1px dashed var(--line);
+}
+#v-connectors .cn-app-btn { margin-left: auto; display: flex; gap: 6px; }
+#v-connectors .cn-app-btn button { white-space: nowrap; }
+#v-connectors .cn-mtag {
+  display: inline-block; font-size: 10.5px; font-weight: 600; line-height: 1.7;
+  border: 1px solid var(--line); border-radius: 999px; padding: 0 8px;
+  color: var(--muted); background: transparent; white-space: nowrap;
+}
+#v-connectors .cn-mtag.ok { color: var(--ok); border-color: rgba(45, 190, 120, .55); background: rgba(45, 190, 120, .10); }
+#v-connectors .cn-mtag.plan { color: var(--warn); border-color: rgba(240, 166, 58, .55); background: rgba(240, 166, 58, .10); }
+#v-connectors .cn-mtag.dim { color: var(--muted); border-style: dashed; }
+
+/* 应用市场弹层：弹层挂在 body 下，tag / 步骤 / 段落的类在这里单独定义 */
+.cn-app-tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; }
+.cn-modal .cn-mtag {
+  display: inline-block; font-size: 11px; font-weight: 600; line-height: 1.7;
+  border: 1px solid var(--line); border-radius: 999px; padding: 0 8px;
+  color: var(--muted); background: transparent; white-space: nowrap;
+}
+.cn-modal .cn-mtag.ok { color: var(--ok); border-color: rgba(45, 190, 120, .55); background: rgba(45, 190, 120, .10); }
+.cn-modal .cn-mtag.plan { color: var(--warn); border-color: rgba(240, 166, 58, .55); background: rgba(240, 166, 58, .10); }
+.cn-modal .cn-mtag.dim { color: var(--muted); border-style: dashed; }
+.cn-app-p { margin: 0 0 6px; color: var(--fg2); line-height: 1.6; }
+.cn-steps { margin: 4px 0 10px; padding-left: 20px; color: var(--fg2); }
+.cn-steps li { margin: 5px 0; line-height: 1.6; word-break: break-word; }
+
+/* 从市场加进「已添加」后，滚过去闪一下，告诉用户加在哪 */
+@keyframes cn-flash { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 30% { box-shadow: 0 0 0 2px var(--acc); } }
+#v-connectors .cn-card.cn-flash { animation: cn-flash 1.1s ease 2; }
+
+/* ---------- 统一入口折叠 ---------- */
+#v-connectors .cn-bridge-d { padding: 0; overflow: hidden; }
+#v-connectors .cn-bridge-d > summary {
+  list-style: none; cursor: pointer; user-select: none;
+  padding: 11px 14px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap;
+  font-size: 13.5px;
+}
+#v-connectors .cn-bridge-d > summary::-webkit-details-marker { display: none; }
+#v-connectors .cn-bridge-d > summary::before { content: "▸"; color: var(--muted); font-size: 10px; }
+#v-connectors .cn-bridge-d[open] > summary::before { content: "▾"; }
+#v-connectors .cn-bridge-d > summary .cn-muted { font-size: 11.5px; word-break: break-all; min-width: 0; }
+#v-connectors .cn-bridge-d > summary:hover b { color: var(--acc); }
+#v-connectors .cn-bridge { padding: 0 14px 14px; }
+
+/* ---------- 徽标 ---------- */
+#v-connectors .cn-badge {
+  display: inline-block; font-size: 11px; line-height: 1.5; padding: 0 6px;
+  border-radius: 999px; border: 1px solid var(--line); color: var(--fg2); background: var(--chip);
+  white-space: nowrap; font-weight: 500;
+}
+#v-connectors .cn-badge.sys { color: var(--acc); border-color: var(--acc); background: transparent; }
+#v-connectors .cn-badge.ok { color: var(--ok); border-color: var(--ok); background: transparent; }
+#v-connectors .cn-badge.idle { color: var(--muted); border-color: var(--line); }
+#v-connectors .cn-badge.bad { color: var(--err); border-color: var(--err); background: transparent; }
+#v-connectors .cn-badge.ro { color: var(--ok); border-color: rgba(55, 201, 139, .5); background: rgba(55, 201, 139, .1); }
+#v-connectors .cn-badge.wr { color: var(--err); border-color: rgba(255, 107, 107, .55); background: rgba(255, 107, 107, .1); }
+
+/* ---------- 连接器卡片 ---------- */
+#v-connectors .cn-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 12px;
+}
+#v-connectors .cn-card {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card2);
+  padding: 11px 12px; min-width: 0;
+  display: flex; flex-direction: column; gap: 7px;
+}
+#v-connectors .cn-card.disabled { border-style: dashed; }
+#v-connectors .cn-card-hd {
+  display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap;
+}
+#v-connectors .cn-title { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; min-width: 0; }
+#v-connectors .cn-title b { font-size: 14px; word-break: break-all; }
+#v-connectors .cn-card-act { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+/* 全局 button.mini 带 margin-left:auto（给卡片标题右侧那颗用的），这里是按钮组，要归零 */
+#v-connectors .cn-card-act button.mini { margin-left: 0; }
+#v-connectors .cn-card button.danger { color: var(--err); }
+
+#v-connectors .cn-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--muted); box-shadow: 0 0 0 2px rgba(154, 168, 198, .18);
+}
+#v-connectors .cn-dot.run { background: var(--ok); box-shadow: 0 0 0 2px rgba(55, 201, 139, .22); }
+#v-connectors .cn-dot.err { background: var(--err); box-shadow: 0 0 0 2px rgba(255, 107, 107, .22); }
+#v-connectors .cn-dot.off { background: var(--warn); box-shadow: 0 0 0 2px rgba(240, 166, 58, .22); }
+
+#v-connectors .cn-cmd {
+  font-family: var(--mono); font-size: 11.5px; color: var(--fg2);
+  background: var(--input); border: 1px solid var(--line); border-radius: 5px;
+  padding: 4px 7px; word-break: break-all; line-height: 1.5;
+}
+#v-connectors .cn-note { font-size: 12px; color: var(--fg2); line-height: 1.5; word-break: break-word; }
+#v-connectors .cn-state { font-size: 12.5px; color: var(--fg2); word-break: break-word; }
+#v-connectors .cn-state.run { color: var(--ok); }
+#v-connectors .cn-state.err { color: var(--err); }
+#v-connectors .cn-state.off { color: var(--warn); }
+#v-connectors .cn-state .cn-errtext { word-break: break-all; }
+#v-connectors .cn-policy {
+  font-size: 11.5px; line-height: 1.55; color: var(--muted);
+  border-left: 2px solid var(--line); padding-left: 8px;
+}
+#v-connectors .cn-policy.write { color: var(--warn); border-left-color: var(--warn); }
+#v-connectors .small { font-size: 11.5px; }
+
+/* 工具清单 */
+#v-connectors .cn-tools-d { border-top: 1px dashed var(--line); padding-top: 6px; }
+#v-connectors .cn-tools-d > summary {
+  cursor: pointer; font-size: 12px; color: var(--fg2); padding: 2px 0; list-style: none;
+  display: flex; align-items: center; gap: 6px; user-select: none;
+}
+#v-connectors .cn-tools-d > summary::before { content: "▸"; color: var(--muted); font-size: 10px; }
+#v-connectors .cn-tools-d[open] > summary::before { content: "▾"; }
+#v-connectors .cn-tools-d > summary:hover { color: var(--fg); }
+#v-connectors .cn-tlist { max-height: 260px; overflow: auto; margin-top: 4px; }
+#v-connectors .cn-tool {
+  display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+  padding: 3px 0; border-bottom: 1px solid var(--line); font-size: 12px;
+}
+#v-connectors .cn-tool:last-child { border-bottom: 0; }
+#v-connectors .cn-tool code {
+  font-family: var(--mono); font-size: 11.5px; color: var(--fg); word-break: break-all;
+}
+#v-connectors .cn-tdesc {
+  flex: 1 1 140px; min-width: 0; color: var(--muted); font-size: 11.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#v-connectors .cn-meta-line {
+  display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted);
+  border-top: 1px dashed var(--line); padding-top: 6px;
+}
+#v-connectors .cn-meta-line span { word-break: break-all; }
+
+#v-connectors .cn-empty {
+  grid-column: 1 / -1; padding: 26px 16px; text-align: center;
+  border: 1px dashed var(--line); border-radius: var(--r); background: var(--card2);
+  display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 13px;
+}
+#v-connectors .cn-empty .cn-muted { font-size: 12px; max-width: 640px; line-height: 1.6; }
+#v-connectors .cn-pad { padding: 14px; }
+#v-connectors .cn-pad-sm { padding: 4px 0; font-size: 12px; }
+
+/* ---------- 怎么用 ---------- */
+#v-connectors .cn-howto {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  padding: 9px 14px; margin-bottom: 14px; font-size: 12.5px;
+}
+#v-connectors .cn-howto > summary { cursor: pointer; color: var(--fg2); user-select: none; }
+#v-connectors .cn-howto ol { margin: 9px 0 6px; padding-left: 20px; line-height: 1.75; color: var(--fg2); }
+#v-connectors .cn-howto code { font-family: var(--mono); font-size: 11.5px; }
+
+/* ---------- 弹层 / 表单 ---------- */
+.cn-modal-mask {
+  position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, .55);
+  display: flex; align-items: flex-start; justify-content: center; overflow: auto; padding: 6vh 16px 24px;
+}
+.cn-modal {
+  width: min(680px, 100%); background: var(--card); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 18px 60px rgba(0, 0, 0, .45);
+  padding: 16px 18px;
+}
+.cn-modal-hd { margin: 0 0 10px; font-size: 15px; word-break: break-all; }
+.cn-modal-body { font-size: 13px; color: var(--fg2); line-height: 1.65; word-break: break-word; }
+.cn-modal-act {
+  display: flex; gap: 8px; align-items: center; justify-content: flex-end;
+  margin-top: 14px; flex-wrap: wrap;
+}
+.cn-modal-act .cn-errtext { margin-right: auto; font-size: 12px; word-break: break-all; }
+.cn-modal button.danger {
+  background: transparent; border-color: var(--err); color: var(--err); font-weight: 600;
+}
+.cn-modal button.danger:hover { background: rgba(255, 107, 107, .12); }
+
+.cn-form { display: flex; flex-direction: column; gap: 10px; }
+.cn-f { display: flex; flex-direction: column; gap: 4px; }
+.cn-f > span { font-size: 12px; color: var(--fg2); }
+.cn-f > span em { font-style: normal; color: var(--warn); margin-left: 4px; font-size: 11px; }
+.cn-f input, .cn-f textarea { width: 100%; box-sizing: border-box; }
+.cn-f input { font-family: var(--mono); font-size: 12.5px; }
+.cn-f textarea { font-family: var(--mono); font-size: 12px; }
+.cn-fhint { font-size: 11.5px; color: var(--muted); line-height: 1.55; margin-top: -4px; }
+.cn-fhint code { font-family: var(--mono); }
+.cn-fhint-inline { font-style: normal; color: var(--muted); font-size: 11.5px; margin-left: 6px; }
+.cn-chk {
+  display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--fg);
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card2);
+  cursor: pointer;
+}
+.cn-chk input { margin-top: 3px; }
+.cn-ul { margin: 0; padding-left: 18px; }
+.cn-ul li { margin: 3px 0; word-break: break-all; }
+.cn-adv { border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; }
+.cn-adv > summary { cursor: pointer; font-size: 12px; color: var(--fg2); user-select: none; }
+.cn-adv[open] > summary { margin-bottom: 8px; }
+.cn-adv .cn-f { margin-top: 8px; }
+
+/* ---------- toast ---------- */
+#cnToastRoot {
+  position: fixed; right: 18px; bottom: 18px; z-index: 10000;
+  display: flex; flex-direction: column; gap: 8px; max-width: min(460px, 90vw);
+}
+.cn-toast {
+  padding: 9px 13px; border-radius: 8px; font-size: 12.5px; line-height: 1.55;
+  background: var(--card); color: var(--fg); border: 1px solid var(--line);
+  border-left: 3px solid var(--acc); box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  word-break: break-word;
+}
+.cn-toast.ok { border-left-color: var(--ok); }
+.cn-toast.err { border-left-color: var(--err); }
+
+@media (max-width: 720px) {
+  #v-connectors .cn-grid, #v-connectors .cn-cat-grid, #v-connectors .cn-app-grid { grid-template-columns: 1fr; }
+  #v-connectors .cn-head-act { width: 100%; }
+  #v-connectors .cn-search { flex: 1 1 100%; }
+  #v-connectors .cn-search input { width: 100%; max-width: none; }
+}

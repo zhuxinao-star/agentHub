@@ -1,0 +1,220 @@
+/* ==================== AgentHub · SSH 终端（独立样式） ====================
+   只作用在 #v-sshconsole 与它自己的弹屏上。颜色取 AgentHub 主题变量；
+   终端区域故意保持深色（xterm 的配色也写死在 js 里），换浅色主题时不跟着变白——
+   与 FinalShell 一致：命令行就该是深底浅字。
+   骨架：左侧连接清单，右侧上下两块——交互终端 + SFTP 文件区（中间可拖动分隔条）。 */
+
+#v-sshconsole { font-size: 13px; }
+#v-sshconsole .sh-page {
+  display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 10px;
+  height: calc(100vh - 200px); min-height: 520px; margin-top: 8px;
+}
+
+/* ---------- 左：连接清单 ---------- */
+#v-sshconsole .sh-side {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+#v-sshconsole .sh-side-h {
+  padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--card2);
+  display: flex; align-items: center; gap: 6px; font-weight: 600;
+}
+#v-sshconsole .sh-side-h .sh-sp { margin-left: auto; }
+#v-sshconsole .sh-side-h button { margin: 0; padding: 3px 9px; font-size: 12px; }
+#v-sshconsole .sh-conns { flex: 1; overflow: auto; padding: 5px; }
+#v-sshconsole .sh-conn {
+  padding: 7px 9px; border: 1px solid transparent; border-radius: 7px; cursor: pointer;
+  margin: 2px 0; background: transparent;
+}
+#v-sshconsole .sh-conn:hover { background: var(--hover); }
+#v-sshconsole .sh-conn.on { background: var(--sel); border-color: var(--acc); }
+#v-sshconsole .sh-conn-n { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+#v-sshconsole .sh-conn-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v-sshconsole .sh-conn-n .sh-badge { margin-left: auto; flex: none; }
+#v-sshconsole .sh-conn-acts { display: flex; gap: 4px; margin-top: 5px; }
+#v-sshconsole .sh-conn-acts button {
+  margin: 0; padding: 1px 7px; font-size: 11px; line-height: 1.6; border-radius: 5px;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg2); cursor: pointer;
+}
+#v-sshconsole .sh-conn-acts button:hover { background: var(--hover); color: var(--fg); border-color: var(--acc); }
+#v-sshconsole .sh-conn-acts button.sh-del { color: var(--err); }
+#v-sshconsole .sh-conn-acts button.sh-del:hover { border-color: var(--err); background: rgba(255, 90, 90, .1); }
+#v-sshconsole .sh-conn-a { color: var(--muted); font-family: var(--mono); font-size: 11.5px; margin-top: 2px; word-break: break-all; }
+#v-sshconsole .sh-badge {
+  font-size: 10.5px; padding: 0 5px; border-radius: 999px; border: 1px solid var(--line);
+  color: var(--fg2); background: var(--chip); font-weight: 400;
+}
+#v-sshconsole .sh-side-note {
+  border-top: 1px solid var(--line); padding: 7px 10px; color: var(--muted);
+  font-size: 11.5px; line-height: 1.5;
+}
+#v-sshconsole .sh-side-note b { color: var(--warn); }
+
+/* ---------- 右：终端 + 文件 ---------- */
+#v-sshconsole .sh-main {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+
+/* ---------- 标签条：一台机器可开多个终端，也可以同时连多台 ---------- */
+#v-sshconsole .sh-tabbar {
+  flex: none; display: flex; align-items: flex-end; gap: 3px; padding: 6px 8px 0;
+  background: var(--card2); border-bottom: 1px solid var(--line);
+  overflow-x: auto; overflow-y: hidden; min-height: 34px;
+}
+#v-sshconsole .sh-tab {
+  flex: none; display: flex; align-items: center; gap: 6px; max-width: 230px;
+  padding: 4px 8px 4px 10px; cursor: pointer; color: var(--fg2); font-size: 12px;
+  border: 1px solid var(--line); border-bottom: 0; border-radius: 7px 7px 0 0;
+  background: var(--card); white-space: nowrap;
+}
+#v-sshconsole .sh-tab:hover { color: var(--fg); }
+#v-sshconsole .sh-tab.on { color: var(--fg); background: var(--sel); border-color: var(--acc); }
+#v-sshconsole .sh-tab .sh-tab-n { overflow: hidden; text-overflow: ellipsis; }
+#v-sshconsole .sh-tab .sh-tab-x {
+  flex: none; margin: 0; padding: 0 3px; border: 0; background: transparent;
+  color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer;
+}
+#v-sshconsole .sh-tab .sh-tab-x:hover { color: var(--err); }
+#v-sshconsole .sh-tab-add {
+  flex: none; margin: 0 0 3px 4px; padding: 2px 9px; font-size: 11.5px;
+  border: 1px dashed var(--line); border-radius: 6px; background: transparent; color: var(--fg2); cursor: pointer;
+}
+#v-sshconsole .sh-tab-add:hover { color: var(--acc); border-color: var(--acc); }
+#v-sshconsole .sh-tab-empty { color: var(--muted); font-size: 11.5px; padding: 4px 2px 6px; }
+#v-sshconsole .sh-toolbar {
+  padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--card2);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+#v-sshconsole .sh-toolbar button { margin: 0; padding: 3px 10px; font-size: 12px; }
+#v-sshconsole .sh-status { font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+#v-sshconsole .sh-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+#v-sshconsole .sh-dot.ok { background: var(--ok); }
+#v-sshconsole .sh-dot.err { background: var(--err); }
+#v-sshconsole .sh-dot.wait { background: var(--warn); }
+#v-sshconsole .sh-fp { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+#v-sshconsole .sh-fp b { color: var(--warn); font-weight: 600; }
+#v-sshconsole .sh-sp { margin-left: auto; }
+
+#v-sshconsole .sh-termbox { position: relative; flex: 1; min-height: 120px; background: #0b0f17; }
+#v-sshconsole .sh-pane { position: absolute; inset: 0; display: none; }
+#v-sshconsole .sh-pane.on { display: block; }
+#v-sshconsole .sh-term { position: absolute; inset: 5px 3px 3px 7px; }
+#v-sshconsole .sh-term .xterm { height: 100%; }
+#v-sshconsole .sh-tip {
+  position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center;
+  color: #8ea0c0; font-size: 13px; text-align: center; padding: 20px; pointer-events: none;
+  line-height: 1.7; background: #0b0f17;
+}
+#v-sshconsole .sh-tip[hidden] { display: none; }
+
+#v-sshconsole .sh-split {
+  height: 6px; cursor: row-resize; background: var(--line); flex: none;
+  position: relative;
+}
+#v-sshconsole .sh-split::after {
+  content: ""; position: absolute; left: 50%; top: 2px; width: 44px; height: 2px;
+  margin-left: -22px; border-radius: 2px; background: var(--fg2); opacity: .45;
+}
+#v-sshconsole .sh-split:hover { background: var(--acc); }
+
+/* ---------- 文件区 ---------- */
+#v-sshconsole .sh-files { height: 250px; min-height: 110px; display: flex; flex-direction: column; flex: none; }
+#v-sshconsole .sh-pathbar {
+  padding: 6px 8px; border-bottom: 1px solid var(--line); display: flex; align-items: center;
+  gap: 6px; flex-wrap: wrap; background: var(--card2);
+}
+#v-sshconsole .sh-pathbar button { margin: 0; padding: 3px 9px; font-size: 12px; }
+#v-sshconsole .sh-pathbar input {
+  width: auto; min-width: 220px; flex: 1; margin: 0; font-family: var(--mono); font-size: 12px;
+  height: 27px; padding: 2px 8px;
+}
+#v-sshconsole .sh-upload { margin: 0; display: inline-flex; }
+#v-sshconsole .sh-upload span {
+  display: inline-block; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--card); color: var(--fg); cursor: pointer; font-size: 12px; line-height: 1.5;
+}
+#v-sshconsole .sh-upload span:hover { background: var(--hover); }
+#v-sshconsole .sh-follow {
+  flex: none; margin: 0; padding: 3px 9px; font-size: 11.5px; line-height: 1.5;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--card);
+  color: var(--fg2); cursor: pointer; white-space: nowrap;
+}
+#v-sshconsole .sh-follow:hover { border-color: var(--acc); color: var(--fg); }
+#v-sshconsole .sh-follow.on { color: var(--ok); border-color: var(--ok); background: rgba(60, 200, 130, .08); }
+#v-sshconsole .sh-follow.off { color: var(--muted); }
+#v-sshconsole .sh-follow.wait { color: var(--warn); border-color: var(--warn); border-style: dashed; }
+#v-sshconsole .sh-follow.na { color: var(--muted); border-style: dashed; }
+#v-sshconsole .sh-filemsg { color: var(--muted); font-size: 11.5px; }
+#v-sshconsole .sh-filemsg.err { color: var(--err); }
+#v-sshconsole .sh-filehead, #v-sshconsole .sh-frow {
+  display: grid; grid-template-columns: minmax(0, 1fr) 92px 150px 105px 74px;
+  gap: 8px; align-items: center; padding: 3px 10px;
+}
+#v-sshconsole .sh-filehead {
+  color: var(--muted); font-size: 11px; border-bottom: 1px solid var(--line);
+  background: var(--card2);
+}
+#v-sshconsole .sh-filelist { flex: 1; min-height: 0; overflow: auto; }
+#v-sshconsole .sh-frow { border-bottom: 1px solid rgba(255, 255, 255, .035); cursor: default; }
+#v-sshconsole .sh-frow:hover { background: var(--hover); }
+#v-sshconsole .sh-frow .sh-fname {
+  font-family: var(--mono); font-size: 12px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; cursor: pointer;
+}
+#v-sshconsole .sh-frow .sh-fname:hover { color: var(--acc); text-decoration: underline; }
+#v-sshconsole .sh-frow .sh-dirn { color: var(--acc); }
+#v-sshconsole .sh-frow .sh-fsize, #v-sshconsole .sh-frow .sh-fmtime,
+#v-sshconsole .sh-frow .sh-fperms { color: var(--fg2); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+#v-sshconsole .sh-frow button { margin: 0; padding: 1px 8px; font-size: 11.5px; }
+#v-sshconsole .sh-empty { color: var(--muted); text-align: center; padding: 24px 10px; font-size: 12.5px; }
+
+/* ---------- 弹屏（本模块自己一套类名） ---------- */
+.sh-modal-mask {
+  position: fixed; inset: 0; z-index: 4000; background: rgba(5, 9, 16, .62);
+  display: flex; align-items: flex-start; justify-content: center; padding: 7vh 16px 16px;
+  overflow: auto;
+}
+.sh-modal {
+  width: min(620px, 96vw); background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: 0 18px 50px rgba(0, 0, 0, .5); color: var(--fg);
+}
+.sh-modal-h {
+  padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--card2);
+  font-weight: 600; display: flex; align-items: center; gap: 8px; border-radius: 10px 10px 0 0;
+}
+.sh-modal-h .sh-x { margin-left: auto; border: 0; background: transparent; color: var(--fg2); font-size: 18px; cursor: pointer; padding: 0 4px; }
+.sh-modal-b { padding: 12px 14px; }
+.sh-modal-b .sh-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.sh-modal-b label { display: block; color: var(--fg2); font-size: 12px; }
+.sh-modal-b label.sh-wide { grid-column: 1 / -1; }
+.sh-modal-b input, .sh-modal-b select, .sh-modal-b textarea {
+  width: 100%; margin-top: 3px; font-size: 13px;
+}
+.sh-modal-b textarea { min-height: 110px; font-family: var(--mono); font-size: 11.5px; resize: vertical; }
+.sh-modal-b .sh-hint { color: var(--muted); font-size: 11.5px; margin-top: 3px; line-height: 1.5; }
+.sh-modal-b .sh-check {
+  margin-top: 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--input); color: var(--fg2); font-size: 12px; line-height: 1.6; word-break: break-all;
+  display: none;
+}
+.sh-modal-b .sh-check.show { display: block; }
+.sh-modal-b .sh-check.ok { color: var(--ok); }
+.sh-modal-b .sh-check.err { color: var(--err); }
+.sh-modal-f {
+  padding: 10px 14px; border-top: 1px solid var(--line); display: flex; align-items: center;
+  gap: 8px; flex-wrap: wrap;
+}
+.sh-modal-f .sh-sp { margin-left: auto; }
+.sh-modal-f button { margin: 0; }
+.sh-modal-f .sh-danger { color: var(--err); border-color: var(--err); }
+
+/* ---------- 提示 ---------- */
+#shToastRoot { position: fixed; right: 18px; bottom: 18px; z-index: 4100; display: flex; flex-direction: column; gap: 8px; }
+#shToastRoot .sh-toast {
+  background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--acc);
+  color: var(--fg); border-radius: 7px; padding: 8px 12px; font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .4); max-width: 440px; line-height: 1.5;
+}
+#shToastRoot .sh-toast.err { border-left-color: var(--err); }
+#shToastRoot .sh-toast.ok { border-left-color: var(--ok); }

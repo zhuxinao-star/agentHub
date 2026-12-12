@@ -14,6 +14,8 @@ import com.agenthub.router.Router;
 import com.agenthub.store.Db;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -974,6 +976,10 @@ public final class TaskService {
                 }
                 setStatus(taskId, TaskState.queued, null, null);
                 setStatus(taskId, TaskState.running, null, null);
+                // 平台拆解只给「用户直接问的那一轮」（没有父任务）：赛马/串联的分段由父行按真实分段报状态，
+                // 再拆一遍就成了两层计划对不上。拆的是用户原话（t.prompt），不是注入了全局规范/技能目录的
+                // context——那份 context 会把「记忆里的规矩」拆成步骤，实测跑出来八步全是记忆条目，跟这一问无关。
+                if (t != null && t.parentId == null) startStepsPlanner(taskId, t.prompt, sink);
                 if (isolate) {
                     iso = worktrees.create(taskId, workdir);
                     runDir = iso.runDir();
@@ -1037,6 +1043,10 @@ public final class TaskService {
                     "kind", c.kind(), "title", c.title(), "advice", c.advice())));
             }
         } finally {
+            // 终态已落库：先把平台拆解的最后一份步态写进去（档案还开着，SSE 也还能把它送到界面），
+            // 再收 sink 与档案——否则「任务已结束」和「步骤还停在第二步行进中」会同时挂在界面上。
+            StepsPlanner planner = planners.remove(taskId);
+            if (planner != null) planner.finishNow();
             liveSinks.remove(taskId);
             archives.remove(taskId);
             writeMetrics(taskId, p, sink, queueWaitMs, runMs, errorKind, ar);
@@ -1825,6 +1835,240 @@ public final class TaskService {
         }
     }
 
+    /* ================= 平台拆解：这一问分几步、现在到第几步 =================
+       用户要的是「第一步干什么、第二步干什么」，Bash/Grep 那些是执行细节，不该当结论摆。
+       通道自己回传计划（ACP plan）时那份最准：拆解器一看到就让位，绝不拿猜的步态盖掉它。
+       没有计划时由平台按「最近的真实动作」判断走到哪一步，界面标明这是近似判断；
+       拆解与判断都走免费网关后台通道，失败只如实写一条，任务照跑、绝不阻塞下发。 */
+
+    /** 拆解器线程表：任务收尾时从这里拿一份，终态一落就补最后一份步态（别等下一次 15 秒轮询）。 */
+    private final Map<String, StepsPlanner> planners = new ConcurrentHashMap<>();
+
+    private void startStepsPlanner(String taskId, String prompt, Sink sink) {
+        if (!cfg.planSteps) return;
+        try {
+            StepsPlanner p = new StepsPlanner(taskId, prompt, sink);
+            planners.put(taskId, p);
+            Thread.ofVirtual().name("plan-" + taskId).start(p::run);
+        } catch (Exception e) {
+            log.warn("[{}] 平台拆解线程没起来（任务照跑，进度按真实动作显示）：{}", taskId, e.toString());
+        }
+    }
+
+    /**
+     * 拆解器：完整状态都在这一份里，跟着任务收走。
+     * 帧格式与 ACP plan 同形（entries[].content/status），只多 source=platform / approximate / outcome，
+     * 界面据此区分「平台拆的」与「通道自己给的」，不会把两边混成一份。
+     */
+    private final class StepsPlanner {
+        static final int MAX_STEPS = 8, JUDGE_MAX = 24, JUDGE_EVERY_MS = 15_000;
+        final String taskId, prompt;
+        final Sink sink;
+        final List<String> steps = new ArrayList<>();
+        final Set<Integer> done = new HashSet<>();
+        int cur;                       // 1 起；0＝没有在做的（未开始 / 判断不了 / 全部完成）
+        boolean tookOver;              // 通道自己回传了计划：让位
+        boolean paintedFinal;
+        long seqFloor;                 // 已读事件的上界；每次回看尾巴一小段（增量行会被原地改写）
+        String lastPaint = "";
+
+        StepsPlanner(String taskId, String prompt, Sink sink) {
+            this.taskId = taskId; this.prompt = prompt; this.sink = sink;
+        }
+
+        void run() {
+            emitFrame("{\"source\":\"platform\",\"state\":\"working\"}");
+            List<String> parsed = parseSteps(askFree(taskId + ".plan", planPrompt()));
+            if (parsed == null) {
+                emitFrame("{\"source\":\"platform\",\"error\":\"拆解没做成（免费网关没回可用步骤），下面的动作照旧是真实的\"}");
+                return;
+            }
+            if (parsed.size() < 2) {
+                emitFrame("{\"source\":\"platform\",\"skip\":\"这条指令拆不出多步（一句话能说清），不硬拆\"}");
+                return;
+            }
+            steps.addAll(parsed);
+            cur = 1;
+            Task at = db.getTask(taskId);
+            // 拆得比这一轮跑完还慢（短问答常见）：不发一份「事后计划」——用户已经拿到结果了，
+            // 再补一列步骤只会让人以为这是下一步要干的。
+            if (at == null || at.state.terminal()) return;
+            paint(false, null);
+            long deadline = System.currentTimeMillis() + 30 * 60_000L;
+            try {
+                for (int n = 0; n < JUDGE_MAX; n++) {
+                    Thread.sleep(n == 0 ? 6000 : JUDGE_EVERY_MS);
+                    if (tookOver || paintedFinal) return;
+                    if (sink.agentPlanSeen) { tookOver = true; return; }
+                    if (sink.cancelled.get()) return;
+                    Task now = db.getTask(taskId);
+                    if (now == null || now.state.terminal()) break;
+                    judgeOnce();
+                    if (System.currentTimeMillis() > deadline) break;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            finishNow();
+        }
+
+        /** 任务收尾线程也会调这里：终态已落库时补最后一份步态；仍在跑就什么都不发。 */
+        synchronized void finishNow() {
+            if (tookOver || paintedFinal || steps.isEmpty()) return;
+            Task now = db.getTask(taskId);
+            if (now == null || !now.state.terminal()) return;
+            paintedFinal = true;
+            String outcome = String.valueOf(now.state);
+            if (now.state == TaskState.succeeded) {
+                // 成功收尾：整条计划按序走完。平台没法逐步确认的，就按「任务已交付」算全部完成——
+                // 这一点在界面上标的是近似（approximate=true），不假装每一步都有独立证据。
+                done.clear();
+                for (int i = 0; i < steps.size(); i++) done.add(i);
+                cur = 0;
+            }
+            paint(true, outcome);
+        }
+
+        private void emitFrame(String json) { sink.emit("plan_update", null, json); }
+
+        private synchronized void paint(boolean last, String outcome) {
+            ObjectNode root = om.createObjectNode();
+            root.put("source", "platform");
+            root.put("approximate", true);
+            ArrayNode arr = root.putArray("entries");
+            boolean failed = last && "failed".equalsIgnoreCase(outcome);
+            for (int i = 0; i < steps.size(); i++) {
+                ObjectNode e = arr.addObject();
+                e.put("content", steps.get(i));
+                e.put("status", done.contains(i) ? "completed"
+                    : (i + 1 == cur ? (failed ? "failed" : "in_progress") : "pending"));
+                e.put("priority", "medium");
+            }
+            if (last) { root.put("final", true); root.put("outcome", outcome); }
+            String s = root.toString();
+            if (s.equals(lastPaint)) return;
+            lastPaint = s;
+            sink.emit("plan_update", null, s);
+        }
+
+        /** 一次判断：把「步骤 + 最近真实动作」交给免费网关，只收 done/current 两个字段。 */
+        private void judgeOnce() {
+            String evidence = evidence();
+            if (evidence == null) return;
+            StringBuilder sb = new StringBuilder();
+            sb.append("你在为一个执行中的任务判断进度。下面是任务步骤与它最近的真实动作（工具调用／写文件／回复片段）。\n")
+              .append("判断哪些步骤已经做完、当前正在做第几步。只输出 JSON：{\"done\":[已完成的步骤编号],\"current\":当前步骤编号}。\n")
+              .append("编号从 1 开始；没做完的不许写进 done；全部做完 current 填 0；拿不准就输出 {\"done\":[],\"current\":0}。\n\n步骤：\n");
+            for (int i = 0; i < steps.size(); i++) sb.append(i + 1).append(". ").append(steps.get(i)).append('\n');
+            sb.append("\n最近动作：\n").append(evidence);
+            JsonNode j = jsonOf(askFree(taskId + ".planjudge", sb.toString()));
+            if (j == null) return;
+            boolean changed = false;
+            JsonNode dn = j.path("done");
+            if (dn.isArray()) {
+                for (JsonNode x : dn) {
+                    int k = x.asInt(0);
+                    if (k >= 1 && k <= steps.size() && done.add(k - 1)) changed = true;
+                }
+            }
+            int c = j.path("current").asInt(0);
+            if (c < 0 || c > steps.size()) c = 0;
+            if (c >= 1 && done.contains(c - 1)) c = nextPending();   // 「当前」又说已完成＝自相矛盾，按完成算
+            if (c != cur) { cur = c; changed = true; }
+            if (changed) paint(false, null);
+        }
+
+        private int nextPending() {
+            for (int i = 0; i < steps.size(); i++) if (!done.contains(i)) return i + 1;
+            return 0;
+        }
+
+        /**
+         * 最近真实动作（不是原始帧）：工具名＋标题、写文件、回复/思考片段、状态行。
+         * 从「上次上界往前回看 80 条」而不是只取增量：增量消息行会被原地改写，
+         * 只看新行会漏掉刚被补全的那一段。
+         */
+        private String evidence() {
+            List<AgentEvent> evs;
+            try { evs = db.eventsAfter(taskId, Math.max(0, seqFloor - 80), 300); }
+            catch (Exception e) { return null; }
+            if (evs.isEmpty()) return null;
+            List<String> lines = new ArrayList<>();
+            for (AgentEvent e : evs) {
+                seqFloor = Math.max(seqFloor, e.seq());
+                String type = e.type() == null ? "" : e.type();
+                String line = switch (type) {
+                    case "tool_call", "tool_result" -> {
+                        String name = e.text() == null ? "" : e.text().strip();
+                        String brief = toolTitleOf(e.data());
+                        yield "工具 " + name + (brief.isBlank() || brief.equals(name) ? "" : "：" + brief);
+                    }
+                    case "fs_write" -> "写文件：" + clip(e.text(), 120);
+                    case "message" -> "回复：" + clip(e.text(), 120);
+                    case "thought" -> "思考：" + clip(e.text(), 120);
+                    case "status", "error", "result", "partial_result", "chain", "approval" ->
+                        "状态：" + clip(e.text() == null ? type : e.text(), 120);
+                    default -> null;
+                };
+                if (line != null && !line.isBlank()) lines.add(line);
+            }
+            if (lines.isEmpty()) return null;
+            int n = Math.min(lines.size(), 16);
+            return String.join("\n", lines.subList(lines.size() - n, lines.size()));
+        }
+
+        private String toolTitleOf(String dataJson) {
+            if (dataJson == null || dataJson.isBlank()) return "";
+            try {
+                JsonNode j = om.readTree(dataJson);
+                String t = j.path("title").asText("");
+                if (t.isBlank()) t = j.path("description").asText("");
+                return clip(t.strip(), 90);
+            } catch (Exception e) { return ""; }
+        }
+
+        private String planPrompt() {
+            String q = prompt == null ? "" : prompt.strip();
+            if (q.length() > 4000) q = q.substring(0, 4000) + "\n…（这条指令太长，只带了前 4000 字）";
+            return "你是任务拆解器。把下面这条指令拆成按真实执行顺序排列的 3 到 8 个步骤。\n"
+                + "每步一句中文短句（不超过 24 个字），说「做什么」，不要写工具名、不要换行。\n"
+                + "只输出 JSON，形如 {\"steps\":[\"读现有代码\",\"改配置\",\"验证结果\"]}，不要编号、不要解释。\n\n"
+                + "指令：\n" + q;
+        }
+
+        private List<String> parseSteps(String text) {
+            JsonNode j = jsonOf(text);
+            if (j == null) return null;
+            JsonNode arr = j.path("steps");
+            if (!arr.isArray()) arr = j.path("plan");
+            if (!arr.isArray()) return null;
+            List<String> out = new ArrayList<>();
+            for (JsonNode x : arr) {
+                String s = tidyStep(x.isTextual() ? x.asText() : x.path("content").asText(""));
+                if (!s.isBlank() && !out.contains(s)) out.add(s);
+                if (out.size() >= MAX_STEPS) break;
+            }
+            return out.isEmpty() ? null : out;
+        }
+
+        private String tidyStep(String s) {
+            if (s == null) return "";
+            s = s.strip().replaceFirst("^(第)?\\s*\\d+\\s*[.、)）:：]?\\s*(步)?\\s*", "");
+            s = s.replaceAll("^[\"'“”‘’]+|[\"'“”‘’]+$", "");
+            return clip(s.strip(), 60);
+        }
+
+        private JsonNode jsonOf(String text) {
+            if (text == null) return null;
+            String s = text.strip();
+            int a = s.indexOf('{'), b = s.lastIndexOf('}');
+            if (a < 0 || b <= a) return null;
+            try { return om.readTree(s.substring(a, b + 1)); }
+            catch (Exception e) { return null; }
+        }
+    }
+
     /**
      * 删除任务记录（界面「删除」按钮）。执行中的任务先取消再删，避免留下无人认领的子进程。
      * 连带删：events / metrics / approvals / 赛马子任务 / 运行档案目录 / patch 文件。
@@ -1870,8 +2114,14 @@ public final class TaskService {
         List<String> out = new ArrayList<>();
         out.add(taskId);
         out.add(taskId + ".summary");
+        // 平台拆解与步态判断也各有档案（askFree 的 tag 命名规则，见 StepsPlanner）
+        out.add(taskId + ".plan");
+        out.add(taskId + ".planjudge");
         for (Task c : db.children(taskId)) {
-            if (!out.contains(c.id)) { out.add(c.id); out.add(c.id + ".summary"); }
+            if (!out.contains(c.id)) {
+                out.add(c.id); out.add(c.id + ".summary");
+                out.add(c.id + ".plan"); out.add(c.id + ".planjudge");
+            }
         }
         return out;
     }
@@ -2401,6 +2651,11 @@ public final class TaskService {
          */
         volatile String abortReason;
         /**
+         * 这一轮的通道自己回传过计划（ACP 的 plan_update，不带 source=platform）。
+         * 平台拆解器据此让位：它按真实动作猜出来的步态不该盖掉通道自己给的那份计划。
+         */
+        volatile boolean agentPlanSeen;
+        /**
          * 这一轮替 Agent 代收了几道问卷题（0＝没收）。收尾文案靠它把「在等你作答」
          * 与「它自己无声无息收了口」分开——两者回包长得一模一样（stopReason=cancelled）。
          */
@@ -2518,6 +2773,9 @@ public final class TaskService {
             // 外部 Agent 的问卷只可能从这一条路进来（帧里 rawInput.questions[]）。
             // 收到就另起一条虚拟线程去逐题代收——绝不能在本线程等用户：那是 ACP 的读帧线程，
             // 一卡住整条流都不再被读，后面正文与收尾帧全丢，界面会停在「执行中」不动。
+            // 通道自己回传的计划（ACP plan）比平台猜的准：平台拆解器看到这一条就让位，不再覆盖它。
+            if ("plan_update".equals(type) && dataJson != null
+                && !dataJson.contains("\"source\":\"platform\"")) agentPlanSeen = true;
             if (type.startsWith("tool_") && dataJson != null) relayToolQuestion(dataJson);
             if ("result".equals(type)) {
                 resultText = evText;

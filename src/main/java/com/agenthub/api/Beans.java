@@ -64,6 +64,13 @@ public class Beans {
 
     @Bean Router router(Config cfg) { return new Router(cfg); }
 
+    /**
+     * 连接器宿主（第七批）：平台托管 MCP 连接器进程，统一桥从这里取工具清单。
+     * initMethod 预热所有启用连接器（后台虚拟线程，不拖启动）；destroy 收整棵进程树。
+     */
+    @Bean(initMethod = "warmAsync", destroyMethod = "stopAll")
+    com.agenthub.cfg.ConnectorHub connectorHub(Config cfg) { return new com.agenthub.cfg.ConnectorHub(cfg); }
+
     @Bean TaskService taskService(Config cfg, Db db, Router r, ApprovalService a, Secrets s, Notifier n) {
         return new TaskService(cfg, db, r, a, s, n);
     }
@@ -247,5 +254,77 @@ public class Beans {
                     cfg.publicBaseUrl + "/").start();
             } catch (Exception ignore) { }
         };
+    }
+
+    // ---------------------------------------------------------------- SQL 台（独立菜单，表名 sq_*）
+
+    /**
+     * SQL 台自己的平台库通道：与 {@link Db} 同库不同连接（短事务，不和任务落盘抢锁）。
+     * 建表与外部 JDBC 驱动装载都在这里做一次：驱动放在 runtime/data/drivers/*.jar，重启即生效。
+     */
+    @Bean com.agenthub.sq.SqJdbc sqJdbc(Config cfg) throws Exception {
+        com.agenthub.sq.DriverLoader.load(cfg.dataDir);
+        com.agenthub.sq.SqJdbc j = new com.agenthub.sq.SqJdbc(cfg.dataDir.resolve("agenthub.db"));
+        j.ensureSchema();
+        return j;
+    }
+
+    @Bean com.agenthub.sq.CryptoService sqCrypto(Config cfg) {
+        return new com.agenthub.sq.CryptoService(cfg.dataDir);
+    }
+
+    @Bean com.agenthub.sq.SqlConsoleService sqlConsole(Config cfg) {
+        return new com.agenthub.sq.SqlConsoleService(cfg.dataDir);
+    }
+
+    @Bean com.agenthub.sq.DbExecutorService dbExecutor(com.agenthub.sq.CryptoService crypto,
+                                                       com.agenthub.sq.SqJdbc jdbc,
+                                                       com.agenthub.sq.SqlConsoleService console) {
+        return new com.agenthub.sq.DbExecutorService(crypto, jdbc, console);
+    }
+
+    @Bean com.agenthub.sq.SourceLocatorService sourceLocator(com.agenthub.sq.CryptoService crypto,
+                                                             com.agenthub.sq.SqJdbc jdbc) {
+        return new com.agenthub.sq.SourceLocatorService(crypto, jdbc);
+    }
+
+    /** 调试服务：单步（Oracle／达梦 DBMS_DEBUG）＋六库跟踪执行，与执行器共用同一张出参类型表。 */
+    @Bean com.agenthub.sq.DbDebugService dbDebug(com.agenthub.sq.CryptoService crypto,
+                                                 com.agenthub.sq.SqJdbc jdbc) {
+        return new com.agenthub.sq.DbDebugService(jdbc, crypto);
+    }
+
+    // ---------------------------------------------------------------- Redis 操作台（独立菜单，表名 redis_*）
+
+    /**
+     * Redis 连接登记：和 SQL 台共用同一条平台库通道（{@link com.agenthub.sq.SqJdbc}），
+     * 口令沿用同一个 AES-GCM 保险库（{@code sqCrypto}）——不为新模块再造一套密钥。
+     */
+    @Bean com.agenthub.redis.RedisDao redisDao(com.agenthub.sq.SqJdbc jdbc) throws Exception {
+        com.agenthub.redis.RedisDao dao = new com.agenthub.redis.RedisDao(jdbc);
+        dao.ensureSchema();
+        return dao;
+    }
+
+    @Bean com.agenthub.redis.RedisService redisService(com.agenthub.redis.RedisDao dao,
+                                                       com.agenthub.sq.CryptoService crypto) {
+        return new com.agenthub.redis.RedisService(dao, crypto);
+    }
+
+    // ---------------------------------------------------------------- SSH 终端（独立菜单，表名 ssh_*）
+
+    /**
+     * SSH 连接登记：同样复用平台库短事务通道与 SQL 台的 AES-GCM 保险库——
+     * 口令、私钥、私钥口令都走 {@code sqCrypto}，不另起密钥。
+     */
+    @Bean com.agenthub.ssh.SshDao sshDao(com.agenthub.sq.SqJdbc jdbc) throws Exception {
+        com.agenthub.ssh.SshDao dao = new com.agenthub.ssh.SshDao(jdbc);
+        dao.ensureSchema();
+        return dao;
+    }
+
+    @Bean com.agenthub.ssh.SshService sshService(com.agenthub.ssh.SshDao dao,
+                                                 com.agenthub.sq.CryptoService crypto) {
+        return new com.agenthub.ssh.SshService(dao, crypto);
     }
 }

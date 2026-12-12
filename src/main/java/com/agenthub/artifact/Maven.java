@@ -516,6 +516,376 @@ public final class Maven {
         return "（前面 " + cut + " 个字符没带：只留最后 " + OUT_KEEP_CHARS + " 个字符）\n" + s.substring(cut);
     }
 
+    // ---------------------------------------------------------------- Maven 依赖清单（第八十三批）
+
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Maven.class);
+
+    /**
+     * 一次解析出来的依赖清单：jars 是本地仓库里依赖 jar 的绝对路径（按 classpath 顺序去重）。
+     * ok=false 时 note 说清为什么（没有 mvn / 没解析出 classpath / mvn 自己报错），jars 为空。
+     */
+    public record Deps(boolean ok, String note, List<String> jars, long ms) { }
+
+    /** 依赖解析最多跑多久（秒）：build-classpath 不编译，冷启动加下载插件一般几十秒内；超时收树如实说。 */
+    public static final int DEPS_TIMEOUT_SEC = 120;
+
+    /**
+     * 缓存按 pom 的「路径 + 修改时间 + 大小」记：pom 没动就复用上一次问 mvn 的答案（跑一次 mvn 是秒级，
+     * 树每次展开都要现等会很难受）。TTL 兜住「pom 没变但依赖世界变了」（install 了新版本、换了私服配置）
+     * 这种缓存键看不见的变化；容量上限防多模块工程把缓存刷成仓库清单。
+     *
+     * <p><b>过了 TTL 不再让界面等 mvn</b>：mtime+size 都对得上的旧清单先原样交出去并注明「后台核对中」，
+     * 同时后台重跑一次 build-classpath 换新——用户点开就是清单，核对完再展开一次才是最新的一份。
+     * 只有 pom 真变了（或从没解析过）才同步跑 mvn：那时旧清单不再可信，等它是应该的。
+     */
+    private static final long DEPS_TTL_MS = 600_000;
+    private static final int DEPS_CACHE_MAX = 8;
+    private record DepsCache(Deps deps, long mtime, long size, long at) { }
+    private static final Map<String, DepsCache> DEPS_CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * 清单一并落盘（cfg.dataDir/maven-deps-cache.json）：进程一重启，内存缓存就没了，
+     * 以前每次重启后的第一次展开都要再等一次 mvn（实测 2.6～15 秒）。落盘后重启也是热的；
+     * 盘上那份只是加速手段——读不出来、写不下去都只 WARN，绝不拦着解析。
+     * 只留 7 天内、最多 16 条（多模块工程不至于把文件刷成仓库级清单）。
+     */
+    private static final String DEPS_CACHE_FILE = "maven-deps-cache.json";
+    private static final int DEPS_DISK_VERSION = 1;
+    private static final long DEPS_DISK_MAX_AGE_MS = 7L * 24 * 3600 * 1000;
+    private static final int DEPS_DISK_MAX = 16;
+    private static final com.fasterxml.jackson.databind.ObjectMapper DEPS_OM =
+        new com.fasterxml.jackson.databind.ObjectMapper();
+    private static final Object DEPS_DISK_LOCK = new Object();
+    private static Path depsDisk;                 // 这个进程把缓存落在哪份文件上（null＝不落盘）
+    private static boolean depsDiskLoaded;
+    /** 过了 TTL 的后台核对：单线程串行（mvn 本身吃 CPU/网络），同一个 key 只排一次。 */
+    private static final java.util.concurrent.ExecutorService DEPS_REFRESH =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "maven-deps-refresh");
+            t.setDaemon(true);
+            return t;
+        });
+    private static final java.util.Set<String> DEPS_REFRESHING = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 问 mvn 要这个工程运行要用的依赖 jar 清单——像 IDEA 的 External Libraries。
+     *
+     * <p><b>为什么不自己解析 pom.xml</b>：Maven 的依赖计算要把 parent 继承、dependencyManagement、
+     * BOM 导入、属性插值、profile、依赖调解整套规则跑一遍才准——自己写解析器只会对简单工程碰巧正确，
+     * 对多模块 / Spring Boot 这类工程必然给错清单。所以只信 Maven 本人：跑
+     * {@code mvn dependency:build-classpath}，它吐出来的 classpath 就是 IDEA 用的同一份答案。
+     *
+     * <p>解析口径：build-classpath 不带 outputFile 时会把 classpath 打进标准输出
+     * （{@code [INFO] Dependencies classpath:} 的下一行）。不用 {@code -Dmdep.outputFile} 写文件：
+     * 那要把一个带空格的绝对路径塞进 cmd.exe 的命令行，正好撞上 {@link #invoke} 注释里那颗
+     * 「引号多于两个就剥」的雷。classpath 按系统分隔符拆开，只留真实存在的 .jar——
+     * target/classes 这类工程自己的输出目录不在清单里（那不是「引用的 jar」）。
+     *
+     * <p>工具链与 {@link #run} 完全同一套（系统 PATH 的 mvn + 系统 JAVA_HOME，注册表口径），不碰平台自带的那份。
+     *
+     * @param dataDir 落盘缓存目录（平台是 runtime/data）；null/空＝只走内存缓存
+     */
+    public static Deps deps(String pomPath, int timeoutSec, Path dataDir) {
+        long t0 = System.currentTimeMillis();
+        Path pom = checkPom(pomPath);
+        if (pom == null) return new Deps(false,
+            "这个路径不是 pom.xml（或者它已经不在了），没有解析依赖。", List.of(), System.currentTimeMillis() - t0);
+        ensureDepsDisk(dataDir);
+
+        // 缓存命中：pom 没动就用上一次的答案（这一层是树展开的高频路径）
+        String key = pom.toString();
+        long mtime = 0, size = 0;
+        try {
+            mtime = Files.getLastModifiedTime(pom).toMillis();
+            size = Files.size(pom);
+            DepsCache hit = DEPS_CACHE.get(key);
+            long now = System.currentTimeMillis();
+            if (hit != null && hit.mtime() == mtime && hit.size() == size) {
+                long age = now - hit.at();
+                if (age < DEPS_TTL_MS) return hit.deps();
+                // 过保鲜期：先把旧清单交出去，不让界面再等一次 mvn；后台核对完换新
+                refreshDepsAsync(pom, key, mtime, size, timeoutSec);
+                return staleDeps(hit.deps(), age);
+            }
+        } catch (Exception e) { /* stat 不到就不走缓存，照常问 mvn */ }
+
+        Deps r = depsResolve(pom, Math.max(30, timeoutSec));
+        putDepsCache(key, r, mtime, size);
+        saveDepsDisk();
+        return r;
+    }
+
+    /** 过了 TTL 的那一份：原样交出，note 头一行如实说它是几分钟前的缓存、后台正在核对。 */
+    private static Deps staleDeps(Deps d, long ageMs) {
+        long min = Math.max(1, ageMs / 60_000);
+        String age = min >= 60 ? (min / 60) + " 小时" : min + " 分钟";
+        String head = "这份清单是 " + age + "前解析的缓存（pom 没动、已过 " + (DEPS_TTL_MS / 60_000)
+            + " 分钟保鲜期）：后台正在问 mvn 核对最新依赖，核对完再展开一次就是新的一份。";
+        return new Deps(d.ok(), head + (d.note() == null || d.note().isBlank() ? "" : "\n" + d.note()),
+            d.jars(), 0);
+    }
+
+    /** 记一条缓存（带上 eviction）：超上限把最旧的那条挤出去（mvn 一次几秒，重新问的代价可接受）。 */
+    private static void putDepsCache(String key, Deps r, long mtime, long size) {
+        DEPS_CACHE.put(key, new DepsCache(r, mtime, size, System.currentTimeMillis()));
+        if (DEPS_CACHE.size() > DEPS_CACHE_MAX) {
+            DEPS_CACHE.entrySet().stream()
+                .min(java.util.Comparator.comparingLong(e -> e.getValue().at()))
+                .ifPresent(e -> DEPS_CACHE.remove(e.getKey()));
+        }
+    }
+
+    /** 后台把过期的清单重新跑一遍；同一个 pom+mtime+size 只排队一次（连点展开不会叠出几路 mvn）。 */
+    private static void refreshDepsAsync(Path pom, String key, long mtime, long size, int timeoutSec) {
+        String token = key + '|' + mtime + '|' + size;
+        if (!DEPS_REFRESHING.add(token)) return;
+        DEPS_REFRESH.submit(() -> {
+            long t0 = System.currentTimeMillis();
+            try {
+                Deps r = depsResolve(pom, Math.max(30, timeoutSec));
+                putDepsCache(key, r, mtime, size);
+                saveDepsDisk();
+                log.info("Maven 依赖后台核对完成 {}：{} 个 jar · {} 毫秒（{}）", pom, r.jars().size(),
+                    System.currentTimeMillis() - t0, r.ok() ? "ok" : "仍失败");
+            } catch (Exception e) {
+                log.warn("Maven 依赖后台核对失败 {}: {}", pom, e.toString());
+            } finally {
+                DEPS_REFRESHING.remove(token);
+            }
+        });
+    }
+
+    /** 第一次用到依赖清单时把盘上那份读进来（同一条路径只读一次；换目录不再重读）。 */
+    private static void ensureDepsDisk(Path dataDir) {
+        if (dataDir == null) return;
+        Path f = dataDir.resolve(DEPS_CACHE_FILE);
+        synchronized (DEPS_DISK_LOCK) {
+            if (depsDiskLoaded && f.equals(depsDisk)) return;
+            depsDisk = f;
+            depsDiskLoaded = true;
+            loadDepsDisk(f);
+        }
+    }
+
+    private static void loadDepsDisk(Path f) {
+        if (!Files.isRegularFile(f)) return;
+        try {
+            var root = DEPS_OM.readTree(Files.readString(f, java.nio.charset.StandardCharsets.UTF_8));
+            if (root.path("version").asInt(0) != DEPS_DISK_VERSION) {
+                log.info("Maven 依赖清单缓存版本不符（文件里={}，本程序认 {}），忽略并重新解析",
+                    root.path("version").asInt(0), DEPS_DISK_VERSION);
+                return;
+            }
+            long now = System.currentTimeMillis();
+            int n = 0;
+            for (var it = root.path("entries").fields(); it.hasNext();) {
+                var en = it.next();
+                var v = en.getValue();
+                long at = v.path("at").asLong(0);
+                if (at <= 0 || now - at > DEPS_DISK_MAX_AGE_MS) continue;
+                List<String> jars = new ArrayList<>();
+                int stored = 0;
+                for (var j : v.path("jars")) {
+                    stored++;
+                    String s = j.asText("");
+                    try { if (!s.isEmpty() && Files.isRegularFile(Path.of(s))) jars.add(s); }
+                    catch (Exception ignore) { /* 写坏的路径当它不在，整条下面会被丢掉 */ }
+                }
+                // 本地仓库里少了 jar（换版本/清仓库）：这份清单已经不准，丢掉重新解析，别拿缺口清单糊弄
+                if (jars.size() != stored) continue;
+                var noteNode = v.path("note");
+                Deps d = new Deps(v.path("ok").asBoolean(false),
+                    noteNode.isNull() || noteNode.isMissingNode() ? null : noteNode.asText(null),
+                    jars, v.path("ms").asLong(0));
+                DEPS_CACHE.put(en.getKey(), new DepsCache(d, v.path("mtime").asLong(0),
+                    v.path("size").asLong(0), at));
+                if (++n >= DEPS_DISK_MAX) break;
+            }
+            log.info("Maven 依赖清单缓存：读到 {} 条 ← {}", n, f);
+        } catch (Exception e) {
+            log.warn("Maven 依赖清单缓存读盘失败（不影响功能，只是重启后第一层展开要现场跑一次 mvn）{}: {}",
+                f, e.toString());
+        }
+    }
+
+    /** 整份缓存落盘（先写临时文件再原子挪过去：读到半截 JSON 只会让下次变冷启动，不会坏功能）。 */
+    private static void saveDepsDisk() {
+        Path f = depsDisk;
+        if (f == null) return;
+        synchronized (DEPS_DISK_LOCK) {
+            try {
+                var root = DEPS_OM.createObjectNode();
+                root.put("version", DEPS_DISK_VERSION);
+                var es = root.putObject("entries");
+                long now = System.currentTimeMillis();
+                for (var e : new java.util.LinkedHashMap<>(DEPS_CACHE).entrySet()) {
+                    var c = e.getValue();
+                    if (now - c.at() > DEPS_DISK_MAX_AGE_MS) continue;
+                    var v = es.putObject(e.getKey());
+                    v.put("ok", c.deps().ok());
+                    if (c.deps().note() == null) v.putNull("note");
+                    else v.put("note", c.deps().note());
+                    var arr = v.putArray("jars");
+                    for (String j : c.deps().jars()) arr.add(j);
+                    v.put("ms", c.deps().ms());
+                    v.put("mtime", c.mtime());
+                    v.put("size", c.size());
+                    v.put("at", c.at());
+                }
+                Files.createDirectories(f.getParent());
+                Path tmp = f.resolveSibling(DEPS_CACHE_FILE + ".tmp");
+                Files.writeString(tmp, DEPS_OM.writerWithDefaultPrettyPrinter().writeValueAsString(root),
+                    java.nio.charset.StandardCharsets.UTF_8);
+                Files.move(tmp, f, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (Exception e) {
+                log.warn("Maven 依赖清单缓存没写下去（本次进程内还能用，重启后要现场重跑）: {}", e.toString());
+            }
+        }
+    }
+
+    /**
+     * 解析顺序：先离线（{@code -o}）再在线。离线模式全部命中本地仓库时秒级返回，而且跳过
+     * {@code _remote.repositories} 的来源检查——本地仓库里明明有的包，在线模式会因为「它是从别的镜像
+     * 下载的、当前 settings 不认识这个来源」而重新联网核对，私服不通时 mvn 就在重试上耗到超时。
+     * 离线没成（缺插件、缺依赖、依赖来源对不上）自动在线重跑一遍：正常网络下在线才是权威路径，
+     * 缺的东西当场补齐。两边的结果都在 note 里说清走了哪条路。
+     */
+    private static Deps depsResolve(Path pom, int timeoutSec) {
+        Deps offline = depsRun(pom, Math.min(60, timeoutSec), true);
+        if (offline.ok()) return offline;
+        // 工具链问题离线在线都一样，不重试
+        if (offline.note() != null && offline.note().contains("系统 PATH 上找不到 mvn")) return offline;
+        if (offline.note() != null && offline.note().contains("找不到可用的 JAVA_HOME")) return offline;
+        Deps online = depsRun(pom, timeoutSec, false);
+        if (online.ok()) return new Deps(true,
+            (online.note() == null ? "" : online.note() + " ")
+                + "（离线模式没解析全，已自动联网重算了一遍。）", online.jars(), online.ms() + offline.ms());
+        return new Deps(false, "离线没解析成（" + firstLine(offline.note()) + "）；联网重试也没成：\n" + online.note(),
+            List.of(), offline.ms() + online.ms());
+    }
+
+    /** note 的第一行（给合并说明用，别把整段错误贴两遍）。 */
+    private static String firstLine(String s) {
+        if (s == null) return "";
+        int i = s.indexOf('\n');
+        return i < 0 ? s : s.substring(0, i);
+    }
+
+    /** 真正起 mvn 的那一段（缓存之外）。任何异常都收成 ok=false，不往外抛。 */
+    private static Deps depsRun(Path pom, int timeoutSec, boolean offline) {
+        long t0 = System.currentTimeMillis();
+        SysEnv sys = sysEnv();
+        Tool mvn = resolveMvn(sys);
+        if (mvn.path() == null) return depsFail(pom, t0,
+            "系统 PATH 上找不到 mvn，没法解析依赖（这个入口不碰平台自带的工具链）。"
+                + "把 apache-maven 的 bin 目录加进系统 PATH，重启平台后再点一次。");
+        Tool jdk = resolveJdk(sys);
+        if (jdk.path() == null) return depsFail(pom, t0,
+            "系统环境里找不到可用的 JAVA_HOME，mvn 起不来，没法解析依赖。设好系统 JAVA_HOME 再试。");
+
+        List<String> cmd = invoke(mvn, pom);
+        // 离线模式：只用本地仓库，跳过 _remote.repositories 的来源核对（私服不通的机器在线核对必卡超时）。
+        // -o 是裸标志不产生引号，不碰 invoke() 精心维持的「cmd.exe 引号不超两个」约束。
+        if (offline) cmd.add("-o");
+        cmd.add("dependency:build-classpath");
+        String shown = display(cmd);
+        ProcTree tree = null;
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(pom.getParent().toFile());
+            Map<String, String> env = pb.environment();
+            env.put("JAVA_HOME", jdk.path());
+            String jb = Path.of(jdk.path()).resolve("bin").toString();
+            String pathEnv = env.getOrDefault("PATH", env.getOrDefault("Path", ""));
+            env.put("PATH", jb + File.pathSeparator + pathEnv);
+            env.put("Path", jb + File.pathSeparator + pathEnv);
+            p = pb.start();
+            tree = ProcTree.watch(p);
+            final Process proc = p;
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r); t.setDaemon(true); return t;
+            });
+            var so = pool.submit(() -> drain(proc.getInputStream()));
+            var se = pool.submit(() -> drain(proc.getErrorStream()));
+            pool.shutdown();
+            boolean finished = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+            long ms = System.currentTimeMillis() - t0;
+            if (!finished) {
+                tree.reap();
+                p.destroyForcibly();
+                // 进程树收掉后管道未必立刻关干净（cmd.exe 包装层、还在写日志的 java），
+                // so.get 带时限硬等会把「超时」这个结论整个吃成 TimeoutException——
+                // 用户看到的就成了「起进程就失败了：null」。拿不到就不拿，note 里如实说超时。
+                String o = quietGet(so), e2 = quietGet(se);
+                return depsFail(pom, t0,
+                    "解析依赖超过 " + timeoutSec + " 秒还没结束，已把进程树收掉。第一次跑要下载 maven-dependency-plugin"
+                        + " 和缺的依赖，私服不通时 mvn 会在重试上耗很久（把代理/网络弄通再试）。"
+                        + "停止前输出末尾：\n" + tail(o + "\n" + e2, 1200));
+            }
+            String out = so.get(5, TimeUnit.SECONDS);
+            String err = se.get(5, TimeUnit.SECONDS);
+            int exit = p.exitValue();
+            if (exit != 0) return depsFail(pom, t0,
+                "mvn 以退出码 " + exit + " 结束，没拿到依赖清单（多半是 pom 有问题或依赖下载失败）。"
+                    + "原话末尾：\n" + tail(out + "\n" + err, 1500));
+            // 从输出里找 "Dependencies classpath:" 的下一行：各版本 maven-dependency-plugin 的文案一致
+            String cp = null;
+            String[] lines = out.split("\\R");
+            for (int i = 0; i < lines.length; i++) {
+                if (lines[i].contains("Dependencies classpath:")) {
+                    for (int j = i + 1; j < lines.length; j++) {
+                        String s = lines[j].trim();
+                        if (s.isEmpty()) continue;
+                        if (s.startsWith("[INFO]")) s = s.substring(6).trim();
+                        if (s.isEmpty() || s.startsWith("[") || s.startsWith("---")) continue;
+                        cp = s;
+                        break;
+                    }
+                    break;
+                }
+            }
+            if (cp == null) return depsFail(pom, t0,
+                "mvn 跑完了，但输出里没认出 build-classpath 的 classpath 行（版本差异或插件换了文案）。"
+                    + "原话末尾：\n" + tail(out, 1500));
+            // 拆 classpath：只留真实存在的 .jar，按顺序去重
+            java.util.LinkedHashSet<String> jars = new java.util.LinkedHashSet<>();
+            for (String part : cp.split(Pattern.quote(File.pathSeparator))) {
+                String s = part.trim();
+                if (s.isEmpty() || !s.toLowerCase(Locale.ROOT).endsWith(".jar")) continue;
+                Path j;
+                try { j = Path.of(s).toAbsolutePath().normalize(); } catch (Exception bad) { continue; }
+                if (Files.isRegularFile(j)) jars.add(j.toString());
+            }
+            if (jars.isEmpty()) return new Deps(true,
+                "classpath 里没有找到 jar：多模块工程要在具体模块的 pom.xml 上展开（顶层聚合 pom 没有自己的依赖），"
+                    + "或者这个工程确实没有依赖。", List.of(), ms);
+            return new Deps(true, null, new ArrayList<>(jars), ms);
+        } catch (Exception e) {
+            return depsFail(pom, t0, "起进程就失败了（" + e.getClass().getSimpleName() + "）：" + e.getMessage());
+        } finally {
+            if (tree != null) tree.reap();
+        }
+    }
+
+    private static Deps depsFail(Path pom, long t0, String note) {
+        return new Deps(false, note, List.of(), System.currentTimeMillis() - t0);
+    }
+
+    /** 收完进程树后安全取输出：拿不到（管道没关、读卡住）就回空串，不把超时结论吃成异常。 */
+    private static String quietGet(java.util.concurrent.Future<String> f) {
+        try { return f.get(2, TimeUnit.SECONDS); } catch (Exception e) { return ""; }
+    }
+
+    /** 给 note 用的输出尾部（mvn 的错误都在最后几行）。 */
+    private static String tail(String s, int max) {
+        if (s == null) return "";
+        s = s.strip();
+        if (s.length() <= max) return s;
+        return s.substring(s.length() - max);
+    }
+
     /** 取消：整棵树收掉。回一句话给界面（收到 / 已经跑完了）。 */
     public static String cancel(String runId) {
         if (runId == null || runId.isBlank()) return "没有指定是哪一次运行，什么都没做。";

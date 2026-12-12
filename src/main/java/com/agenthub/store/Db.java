@@ -566,6 +566,19 @@ public final class Db {
             return l; });
     }
 
+    /**
+     * 这条会话里还有没有没跑到终态的根任务。
+     * 排队只认这一行：赛马的参赛席、串联的审查段都挂在父任务下面，父任务终态时它们一定也已经收尾，
+     * 所以这里只看 {@code parent_id IS NULL}，不会因为某个分段刚结束就误判会话空了。
+     */
+    public boolean hasLiveRootTask(String sessionId) {
+        return txn(c -> { try (PreparedStatement ps = c.prepareStatement(
+            "SELECT 1 FROM tasks WHERE session_id=? AND parent_id IS NULL "
+                + "AND state NOT IN ('succeeded','failed','cancelled') LIMIT 1")) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) { return rs.next(); } } });
+    }
+
     /** 在某个工作目录跑出来的任务 id（同上：只列父任务）。 */
     public List<String> rootTaskIdsByWorkdir(String workdir) {
         return txn(c -> { List<String> l = new ArrayList<>();
@@ -798,6 +811,56 @@ public final class Db {
                 for (int i = 1; i <= md.getColumnCount(); i++) m.put(md.getColumnName(i), rs.getObject(i));
                 return m;
             } } });
+    }
+
+    /**
+     * 同一家通道最近成功任务「真正执行」用了多久（run_ms），给会话里那条进度概览估还要等多久。
+     * <p>只统计 state='succeeded' 且有 run_ms 的行：失败/取消的时长是被掐断那一刻，
+     * 拿它估正常一轮会系统性偏短；run_ms 不含排队（排队另有一列 queue_wait_ms）。
+     * model 给了就优先按「同一家 + 同一模型」切；这类样本不足 {@code minModelN} 条就退回只看通道，
+     * 并在 {@code basis} 里说清楚估的到底是谁——不许把两种口径混成一句"这家通道通常 xx"。
+     * <p>样本不足照实回 {@code n}，绝不拿 0 冒充"通常 0 毫秒"；界面自己决定不做估计。
+     */
+    public Map<String, Object> runStats(String agentId, String model, int window, int minModelN) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("agentId", agentId);
+        out.put("model", model);
+        if (agentId == null || agentId.isBlank()) {
+            out.put("basis", "none"); out.put("n", 0);
+            return out;
+        }
+        return txn(c -> {
+            List<Long> agentRuns = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(
+                "SELECT run_ms FROM metrics WHERE agent_id=? AND state='succeeded' AND run_ms>0 " +
+                "ORDER BY updated_at DESC LIMIT ?")) {
+                ps.setString(1, agentId); ps.setInt(2, window);
+                try (ResultSet rs = ps.executeQuery()) { while (rs.next()) agentRuns.add(rs.getLong(1)); }
+            } catch (Exception e) {
+                LOG.warn("读取通道历史耗时失败 {}: {}", agentId, e.toString());
+            }
+            List<Long> modelRuns = new ArrayList<>();
+            if (model != null && !model.isBlank()) {
+                try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT run_ms FROM metrics WHERE agent_id=? AND model=? AND state='succeeded' AND run_ms>0 " +
+                    "ORDER BY updated_at DESC LIMIT ?")) {
+                    ps.setString(1, agentId); ps.setString(2, model); ps.setInt(3, window);
+                    try (ResultSet rs = ps.executeQuery()) { while (rs.next()) modelRuns.add(rs.getLong(1)); }
+                } catch (Exception e) {
+                    LOG.warn("读取通道+模型历史耗时失败 {} {}: {}", agentId, model, e.toString());
+                }
+            }
+            boolean byModel = modelRuns.size() >= minModelN;
+            List<Long> pick = byModel ? modelRuns : agentRuns;
+            Collections.sort(pick);
+            out.put("basis", pick.isEmpty() ? "none" : (byModel ? "agent+model" : "agent"));
+            out.put("n", pick.size());
+            out.put("p25Ms", pct(pick, 0.25));
+            out.put("p50Ms", pct(pick, 0.50));
+            out.put("p75Ms", pct(pick, 0.75));
+            out.put("maxMs", pick.isEmpty() ? null : pick.get(pick.size() - 1));
+            return out;
+        });
     }
 
     /** 分位数：sorted 必须是**已升序**的表（调用点自己排）。空表回 **null**＝这一档没有样本，
@@ -1331,7 +1394,9 @@ public final class Db {
         return txn(c -> { try (PreparedStatement ps = c.prepareStatement(
             "SELECT * FROM (SELECT * FROM messages WHERE session_id=? AND id>?"
                 + (onlyContext ? " AND ctx=1" : "") + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC")) {
-            ps.setString(1, sessionId); ps.setLong(2, after); ps.setInt(3, Math.max(1, Math.min(limit, 500)));
+            ps.setString(1, sessionId); ps.setLong(2, after);
+            // Integer.MAX_VALUE 是会话搜索的一次性全量读取；普通界面查询仍保留 500 条保护。
+            ps.setInt(3, limit == Integer.MAX_VALUE ? limit : Math.max(1, Math.min(limit, 500)));
             try (ResultSet rs = ps.executeQuery()) {
                 List<Models.Message> l = new ArrayList<>();
                 while (rs.next()) l.add(new Models.Message(rs.getLong("id"), rs.getString("session_id"),

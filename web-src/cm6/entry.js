@@ -68,8 +68,15 @@ const theme = EditorView.theme({
   },
   '.cm-activeLine': { backgroundColor: 'rgba(255,255,255,.035)' },
   '.cm-activeLineGutter': { backgroundColor: 'var(--hover)', color: 'var(--fg2)' },
-  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: '#214283' },
-  '.cm-content ::selection': { backgroundColor: '#214283', color: '#ffffff' },
+  // 正文选中（也就是文内查找停在的那一处）用亮天蓝铺底、字压深：
+  // 原来 IDEA 深蓝 #214283 压在 #2b2b2b 上只亮 1.55:1，跟「同名处」的记号笔黄一比
+  // 反倒是选中那处最看不出来（用户截图点名）。查下来说是这条底色压根没赢过：
+  // CodeMirror 自带 baseTheme 的 `.ͼ3.cm-focused > .cm-scroller > .cm-selectionLayer ...`
+  // 比原来只写两个类的选择器更具体，实际画的一直是它那档 #223333。
+  // 所以这里把选择器也写到 focused → scroller → selectionLayer 这一整条，跟它同权重、排在后面赢；
+  // 亮天蓝对正文底 5.9:1，与暖黄在色相上分得开；深字压这层底 8.6:1。
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: '#38bdf8' },
+  '.cm-content ::selection': { backgroundColor: '#38bdf8', color: '#08131f' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#e6edf3' },
   '.cm-matchingBracket, .cm-nonmatchingBracket': {
     backgroundColor: 'rgba(134,192,255,.20)', outline: '1px solid rgba(134,192,255,.55)',

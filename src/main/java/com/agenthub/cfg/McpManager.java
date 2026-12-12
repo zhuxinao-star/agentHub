@@ -153,6 +153,46 @@ public final class McpManager {
         return Map.of("ok", true, "servers", list);
     }
 
+    /**
+     * 原样登记一条（连接器页用，第七批）：{@code fields} 就是这条的最终内容——同名旧键整体替换，
+     * 不保留旧字段（否则页面上把 env 清空、把「允许写」取消，旧值会悄悄活下来）。
+     * name/command 照旧校验；args 缺省补空数组；null 值的键不写。
+     */
+    public static synchronized Map<String, Object> saveRaw(Config cfg, String oldName, Map<String, Object> fields) {
+        String name = fields.get("name") == null ? "" : String.valueOf(fields.get("name")).strip();
+        String bad = nameProblem(name);
+        if (bad != null) return Map.of("error", bad);
+        Object c = fields.get("command");
+        String command = c == null ? "" : String.valueOf(c).strip();
+        if (command.isEmpty()) return Map.of("error", "command 不能为空");
+        List<Map<String, Object>> list = load(cfg);
+        String key = oldName == null || oldName.isBlank() ? name : oldName.strip();
+        Map<String, Object> fresh = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> en : fields.entrySet()) {
+            if (en.getValue() != null) fresh.put(en.getKey(), en.getValue());
+        }
+        fresh.put("name", name);
+        fresh.put("command", command);
+        if (!(fresh.get("args") instanceof List<?>)) fresh.put("args", List.of());
+        int found = -1;
+        for (int i = 0; i < list.size(); i++) {
+            if (nameOf(list.get(i)).equals(key)) { found = i; break; }
+        }
+        if (found < 0) {
+            for (Map<String, Object> s : list) {
+                if (nameOf(s).equals(name)) return Map.of("error", "已有同名登记：" + name);
+            }
+            list.add(fresh);
+        } else {
+            list.set(found, fresh);
+        }
+        try { saveRegistry(cfg, list); }
+        catch (IOException e) { return Map.of("error", "登记写不进去：" + e.getMessage()); }
+        log.info("连接器登记 {}（command={}，{} 个参数）", name, command,
+            fresh.get("args") instanceof List<?> l ? l.size() : 0);
+        return Map.of("ok", true, "servers", list);
+    }
+
     public static synchronized Map<String, Object> remove(Config cfg, String name) {
         List<Map<String, Object>> list = load(cfg);
         boolean gone = list.removeIf(s -> nameOf(s).equals(name));

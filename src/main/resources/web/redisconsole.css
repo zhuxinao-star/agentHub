@@ -1,0 +1,155 @@
+/* ==================== AgentHub · Redis 操作台（独立样式） ====================
+   只作用在 #v-redis、#rdConnCard 与本模块自己的弹屏/提示上。
+   颜色全部取 AgentHub 主题变量（深浅两套都跟着换）；页面骨架仿 Redis Desktop Manager：
+   左库、中 key、右值，三栏各自滚动，外层不横向出血。 */
+
+/* ---------- 工具箱里的连接维护卡：表格 + 表单，按三列卡片摆会挤到横向滚，独占整行 ---------- */
+#rdConnCard { grid-column: 1 / -1; }
+#rdConnCard .rd-c-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+#rdConnCard .rd-c-btns { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+#rdConnCard .rd-c-list { margin-top: 6px; max-height: 46vh; overflow: auto; }
+#rdConnCard .rd-c-scroll { overflow: auto; max-width: 100%; }
+#rdConnCard .rd-c-tb td { vertical-align: middle; }
+#rdConnCard .rd-c-form { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+#rdConnCard .rd-c-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 2px 14px; }
+#rdConnCard .rd-c-grid label { font-size: 12.5px; color: var(--fg2); }
+#rdConnCard .rd-c-grid input { width: 100%; margin-top: 3px; }
+#rdConnCard .rd-c-actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#rdConnCard .empty { text-align: center; color: var(--muted); padding: 22px 0; font-size: 13px; }
+#rdConnCard .rd-c-check { white-space: nowrap; }
+#rdConnCard .rd-ok, #v-redis .rd-ok { color: var(--ok); }
+#rdConnCard .rd-err, #v-redis .rd-err { color: var(--err); }
+
+/* ---------- 页面骨架 ---------- */
+#v-redis { font-size: 13px; }
+#v-redis .rd-page > .rd-top {
+  position: sticky; top: 8px; z-index: 60; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--r); padding: 7px 10px; box-shadow: var(--shadow);
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px;
+}
+#v-redis .rd-top .rd-lb { display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
+#v-redis .rd-top select { width: auto; min-width: 240px; max-width: 420px; margin: 0; }
+#v-redis .rd-top button { margin: 0; }
+#v-redis .rd-sp { margin-left: auto; }
+#v-redis .rd-body {
+  display: grid; grid-template-columns: 190px minmax(260px, 360px) minmax(0, 1fr);
+  gap: 10px; margin-top: 10px; height: calc(100vh - 210px); min-height: 460px;
+}
+#v-redis .rd-pane {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+}
+#v-redis .rd-pane-h {
+  padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--card2);
+  font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+#v-redis .rd-pane-h .rd-k { color: var(--acc); font-family: var(--mono); }
+#v-redis .empty { text-align: center; color: var(--muted); padding: 24px 10px; font-size: 13px; }
+
+/* ---------- 左：数据库树 ---------- */
+#v-redis .rd-dbtree { overflow: auto; padding: 4px; }
+#v-redis .rd-db {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  padding: 6px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent;
+  color: var(--fg); cursor: pointer; font-size: 13px; margin: 1px 0;
+}
+#v-redis .rd-db:hover { background: var(--hover); }
+#v-redis .rd-db.on { background: var(--sel); border-color: var(--acc); color: var(--fg); font-weight: 600; }
+#v-redis .rd-db-n { font-family: var(--mono); }
+#v-redis .rd-db-c { margin-left: auto; color: var(--muted); font-size: 11px; }
+
+/* ---------- 中：key 列表 ---------- */
+#v-redis .rd-filter {
+  display: flex; gap: 6px; align-items: center; padding: 8px 8px 4px; flex-wrap: wrap;
+}
+#v-redis .rd-filter input { flex: 1; min-width: 120px; width: auto; margin: 0; }
+#v-redis .rd-filter button { margin: 0; }
+#v-redis .rd-keys { overflow: auto; flex: 1; min-height: 0; padding: 2px 6px 6px; }
+#v-redis .rd-krow {
+  display: flex; flex-direction: column; gap: 3px; width: 100%; text-align: left;
+  padding: 5px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent;
+  color: var(--fg); cursor: pointer; margin: 1px 0;
+}
+#v-redis .rd-krow:hover { background: var(--hover); }
+#v-redis .rd-krow.on { background: var(--sel); border-color: var(--acc); }
+#v-redis .rd-kname { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#v-redis .rd-kmeta { display: flex; align-items: center; gap: 6px; }
+#v-redis .rd-ttl { color: var(--muted); font-size: 11px; }
+#v-redis .rd-more { padding: 6px 8px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* 类型徽标 */
+#v-redis .rd-type {
+  display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px;
+  font-weight: 700; letter-spacing: .2px; white-space: nowrap; background: var(--chip); color: var(--fg2);
+}
+#v-redis .rd-t-string { background: var(--diff-add); color: var(--ok); }
+#v-redis .rd-t-hash { background: rgba(240, 166, 58, .18); color: var(--warn); }
+#v-redis .rd-t-list { background: var(--sel); color: var(--acc); }
+#v-redis .rd-t-set { background: var(--diff-del); color: var(--err); }
+#v-redis .rd-t-zset { background: var(--mark-del); color: var(--fg); }
+#v-redis .rd-t-stream { background: var(--chip); color: var(--acc); }
+
+/* ---------- 右：值 ---------- */
+#v-redis .rd-detail { overflow: auto; flex: 1; min-height: 0; padding: 10px 12px 16px; }
+#v-redis .rd-keyhead {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line);
+}
+#v-redis .rd-keyname { font-family: var(--mono); font-size: 14px; font-weight: 700; word-break: break-all; }
+#v-redis .rd-keyhead button { margin: 0; }
+#v-redis .rd-ttlbar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 7px 0; border-bottom: 1px dashed var(--line); margin-bottom: 10px;
+}
+#v-redis .rd-ttlbar input { width: 110px; margin: 0; }
+#v-redis .rd-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; }
+#v-redis .rd-chk { display: inline-flex; align-items: center; gap: 5px; margin: 0; font-size: 12.5px; }
+#v-redis .rd-chk input { width: auto; margin: 0; }
+#v-redis .rd-strval {
+  width: 100%; min-height: 300px; max-height: 62vh; resize: vertical;
+  font: 13px/1.6 var(--mono); white-space: pre; overflow: auto; tab-size: 2;
+}
+#v-redis .rd-note {
+  font-size: 12px; line-height: 1.5; padding: 6px 9px; margin: 4px 0 8px;
+  border-left: 3px solid var(--warn); background: var(--bg2); border-radius: 3px;
+}
+#v-redis .rd-collbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 8px; }
+#v-redis .rd-collbar .rd-in { width: auto; flex: 1; min-width: 120px; margin: 0; }
+#v-redis .rd-tablewrap { overflow: auto; max-width: 100%; max-height: 56vh; border: 1px solid var(--line); border-radius: 6px; }
+#v-redis .rd-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+#v-redis .rd-table th, #v-redis .rd-table td { padding: 5px 7px; border-bottom: 1px solid var(--line); vertical-align: middle; text-align: left; }
+#v-redis .rd-table th { position: sticky; top: 0; z-index: 2; background: var(--card2); color: var(--fg2); font-weight: 600; }
+#v-redis .rd-table tr:hover td { background: var(--hover); }
+#v-redis .rd-idx { color: var(--muted); text-align: right; font-family: var(--mono); }
+#v-redis .rd-actcell { white-space: nowrap; text-align: right; }
+#v-redis .rd-actcell button { margin-left: 4px; }
+#v-redis .rd-in { width: 100%; margin: 0; min-height: 30px; padding: 3px 6px; font-size: 12.5px; }
+#v-redis .rd-mono { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+#v-redis .rd-sfield { display: flex; gap: 8px; line-height: 1.5; }
+#v-redis .rd-sfield b { color: var(--acc); font-weight: 600; }
+
+/* ---------- 弹屏 / toast ---------- */
+.rd-modal-mask { position: fixed; inset: 0; background: rgba(5, 8, 15, .58); display: flex;
+  align-items: flex-start; justify-content: center; z-index: 900; padding: 8vh 16px; }
+.rd-modal { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px;
+  width: 640px; max-width: 96vw; max-height: 84vh; overflow: auto; padding: 16px 18px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .5); font-size: 13px; }
+.rd-modal.rd-modal-sm { width: 560px; }
+.rd-modal h3 { margin: 0 0 10px; font-size: 15px; }
+.rd-modal .rd-mgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px 12px; }
+.rd-modal .rd-mlab { display: block; margin: 8px 0 2px; font-size: 12.5px; color: var(--fg2); }
+.rd-modal .rd-mlab .rd-in, .rd-modal .rd-mlab input, .rd-modal .rd-mlab select { margin-top: 3px; }
+.rd-modal .rd-mfoot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+#rdToastRoot { position: fixed; top: 18px; right: 18px; z-index: 950; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.rd-toast { background: var(--card2); color: var(--fg); border: 1px solid var(--line); padding: 9px 14px;
+  border-radius: 8px; font-size: 13px; max-width: 560px; box-shadow: 0 10px 28px rgba(0, 0, 0, .45); }
+.rd-toast.err { background: var(--err); border-color: var(--err); color: var(--acc-fg); }
+
+/* 窄屏：三栏改成上下叠（值在最上，key 其次，库最后），每栏固定高度、各自滚 */
+@media (max-width: 980px) {
+  #v-redis .rd-body { grid-template-columns: 1fr; height: auto; min-height: 0; }
+  #v-redis .rd-dbspane { order: 3; max-height: 220px; }
+  #v-redis .rd-listpane { order: 2; height: 300px; }
+  #v-redis .rd-mainpane { order: 1; height: 62vh; }
+}

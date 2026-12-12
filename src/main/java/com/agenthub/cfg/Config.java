@@ -85,6 +85,11 @@ public final class Config {
     /** fanout.summary：赛马结束后用免费网关做一次汇总结论。 */
     public boolean fanoutSummary = true;
     /**
+     * plan.enabled：下发后由平台把指令拆成「第一步/第二步…」，边跑边按真实事件更新步态（第九十批）。
+     * 拆解与步态判断都走免费网关后台通道；关了它就退回「只列真实动作」，任务链路不受影响。
+     */
+    public boolean planSteps = true;
+    /**
      * fanout.allow-write：赛马时是否允许各 Agent 并发写同一个工作区。默认 false＝拦住：
      * 多家同时改同一批文件会互相覆盖，且 diff 分不清是谁写的（要并发写请自己配 worktree 隔离）。
      */
@@ -332,6 +337,7 @@ public final class Config {
         approvalTimeoutSec = Integer.parseInt(str(main, "approvals.timeout-seconds", "30"));
         verbose = Boolean.parseBoolean(str(main, "logging.verbose", "true"));
         fanoutSummary = Boolean.parseBoolean(str(main, "fanout.summary", "true"));
+        planSteps = Boolean.parseBoolean(str(main, "plan.enabled", "true"));
         fanoutAllowWrite = Boolean.parseBoolean(str(main, "fanout.allow-write", "false"));
         worktreeMode = str(main, "worktree.mode", "fanout").trim().toLowerCase(Locale.ROOT);
         if (!List.of("fanout", "always", "never").contains(worktreeMode)) {

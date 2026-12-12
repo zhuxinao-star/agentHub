@@ -12,6 +12,8 @@
 #              （如 vibe-acp）；整个字段不写＝没核对过，接入草稿会拦住要你手填。这两种不能混，
 #              否则「不需要参数」会被当成「没核对」而判成接不了
 #   install    安装文档。**只写现场核对过的命令**（写法里带核对方式与日期）；没核对的就只给官方链接
+#              想「装到指定目录」的另起一行，前缀固定写「装到指定目录：」，示例路径统一用 D:\ai-cli\<名字> 让用户自己改；
+#              只用各家自己认的开关（npm 的 --prefix/--cache、安装脚本的环境变量、pip/uv 的目录变量），官方写死位置的照实说
 #   login      「打开它自己的 CLI → 登录 → 验证登录成功」这三步到底敲什么，写成 open/auth/verify/notes 四个键：
 #              前三条每行一条**能整行复制到终端**的原文命令（只写现场核对过的，查不到就留空字符串 ""，
 #              界面上显示「官方没给这条命令」而不是给你编一条看着像的）；notes 是必须在终端外做的事
@@ -34,8 +36,8 @@
 # 想在不动 jar 的前提下改这份名单：在运行根建 config/integrations.yaml，同 id 的条目按字段覆盖。
 # 名单核对日期：ACP 名单本体是 2026-10-20 核对的；deveco-code 是 2026-11-12 按 npm 更新源与包内
 # README 增补并现场握手的（它不在 agentclientprotocol.com 那份名单里），所以来源写成两处。
-version: "2026-11-12"
-source: "https://agentclientprotocol.com/get-started/agents（2026-10-20 核对）＋ npm 更新源与包内 README（deveco-code，2026-11-12 核对）"
+version: "2026-12-09"
+source: "https://agentclientprotocol.com/get-started/agents（2026-10-20 核对）＋ npm 更新源与包内 README（deveco-code，2026-11-12 核对）＋ 各官方安装脚本与 MSI 的安装目录开关（2026-12-09 逐家核对）"
 entries:
   # ---------- 本机已实测过的 ----------
   - id: opencode
@@ -77,6 +79,7 @@ entries:
     command: claude
     install:
       - "本机已装：D:/nodejs/claude.cmd（已在注册表里，走 CLI_HEADLESS 通道，不是 ACP）"
+      - "装到指定目录（2026-12-09 核对 npm 通用开关 --prefix/--cache）：npm install -g --prefix D:\\ai-cli\\claude-code --cache D:\\ai-cli\\.npm-cache @anthropic-ai/claude-code"
     update:
       pkg: "@anthropic-ai/claude-code"
       cmd: 'npm install -g @anthropic-ai/claude-code'
@@ -106,6 +109,7 @@ entries:
       - "平台不下载、不执行任何第三方安装：这个路径是你自己装的，这里只登记它"
       - "官方 Windows 一行式（2026-10-19 核对 docs.trae.cn 快速开始）：irm https://trae.cn/trae-cli/install_v2.ps1 | iex"
       - "macOS/Linux 官方写法：sh -c \"$(curl -fsSL https://trae.cn/trae-cli/install_v2.sh)\""
+      - "装到指定目录（2026-12-09 重读 install_v2.ps1 原文：脚本认 TRAECLI_INSTALL_DIR 即 bin 目录，版本文件另认 TRAECLI_STATE_DIR，两者都不设时都落 %LOCALAPPDATA%）：$env:TRAECLI_STATE_DIR='D:\\ai-cli\\trae-cli\\state'; $env:TRAECLI_INSTALL_DIR='D:\\ai-cli\\trae-cli\\bin'; irm https://trae.cn/trae-cli/install_v2.ps1 | iex"
     login:
       open: traecli
       auth: traecli login
@@ -326,6 +330,7 @@ entries:
     acpArgs: ["--acp"]
     install:
       - "跨平台一条：npm i -g cline（包名就是单名 cline；官方 CLI 文档 2026-10-19 核对，没有 Windows 专用脚本）"
+      - "装到指定目录（2026-12-09 核对 npm 通用开关 --prefix/--cache）：npm i -g --prefix D:\\ai-cli\\cline --cache D:\\ai-cli\\.npm-cache cline"
       - "ACP 启动参数：cline --acp（官方 CLI 文档原话 Cline CLI speaks the Agent Client Protocol (ACP)）"
     login:
       open: cline
@@ -350,6 +355,7 @@ entries:
       - "D:/ai-cli/OpenAI 是另一份 --prefix 前缀（0.170.0）——2026-10 旧的升级命令带 --prefix 指到这里，"
       - "升级装进了它而 PATH 上的还是老的，两份漂移（用户实报『按指令升级了但版本还是老的』即此）。"
       - "所以升级命令一律不带 --prefix，装默认前缀的那份（PATH 上真正跑的）；探测与本条都按 command: codex 走。"
+      - "C 盘不用担心它：本机 npm 默认前缀就是 D:\\nodejs，照上面那条装或升都落在 D 盘（加 --prefix 反而会造出第二份，见上一条）"
     login:
       open: codex
       auth: codex login
@@ -407,6 +413,8 @@ entries:
       - "官方 Windows PowerShell 一行式（2026-10-19 核对 cursor.com/docs/cli/installation）：irm 'https://cursor.com/install?win32=true' | iex"
       - "macOS/Linux 官方写法：curl https://cursor.com/install -fsS | bash"
       - "装完拿 agent --version 验一下"
+      - "官方脚本写死装到 %LOCALAPPDATA%\\cursor-agent（2026-12-09 重读完整脚本：没有 -InstallDir 之类的参数；它会先整个删掉这个目录再装）"
+      - "要装到 D 盘（脚本读的就是 $env:LOCALAPPDATA，改它只影响这一次会话）：$env:LOCALAPPDATA='D:\\ai-cli\\cursor-localappdata'; irm 'https://cursor.com/install?win32=true' | iex"
     login:
       open: agent
       auth: agent login
@@ -443,6 +451,7 @@ entries:
       - "官方安装（macOS/Linux）：curl -fsSL https://app.factory.ai/cli | sh；npm 路线：npm install -g droid"
       - "Windows 流传的 irm https://app.factory.ai/cli/windows | iex 只在第三方转述里出现，factory.com 官方页 2026-10-19 没直接抓到——别当官方命令用"
       - "ACP 入口官方配置块原文：droid exec --output-format acp（Zed 页写作 npx droid exec --output-format acp）"
+      - "装到指定目录（Windows 走 npm 路线，2026-12-09 核对 npm 通用开关 --prefix/--cache）：npm install -g --prefix D:\\ai-cli\\droid --cache D:\\ai-cli\\.npm-cache droid"
     login:
       open: droid
       auth: ""
@@ -470,6 +479,7 @@ entries:
       - "安装命令：npm install -g @google/gemini-cli"
       - "ACP 模式的启动参数照官方页：geminicli.com/docs/cli/acp-mode（本机核对到的写法是 gemini --acp）"
       - "Windows 官方没给 PowerShell 一行式，只有 npx / npm 两条（brew 与 port 那条是 mac/linux 的）"
+      - "装到指定目录（2026-12-09 核对 npm 通用开关 --prefix/--cache）：npm install -g --prefix D:\\ai-cli\\gemini-cli --cache D:\\ai-cli\\.npm-cache @google/gemini-cli"
     login:
       open: gemini
       auth: /auth
@@ -499,6 +509,7 @@ entries:
       - "Windows 官方安装（2026-10-19 核对 docs.github.com）：winget install GitHub.Copilot（预发布版 winget install GitHub.Copilot.Prerelease）"
       - "跨平台 npm：npm install -g @github/copilot（现场核对 latest 1.0.98；官方注明要带 npm_config_ignore_scripts=false，否则它的安装脚本被跳过）"
       - "官方没有 PowerShell 一行式；curl -fsSL https://gh.io/copilot-install | bash 那条只给 macOS/Linux"
+      - "装到指定目录（npm 路线，2026-12-09 核对 npm 接受 --ignore-scripts=false，与官方要求的 npm_config_ignore_scripts=false 等价）：npm install -g --prefix D:\\ai-cli\\copilot --cache D:\\ai-cli\\.npm-cache --ignore-scripts=false @github/copilot"
     login:
       open: copilot
       auth: ""
@@ -526,6 +537,7 @@ entries:
       - ".\\download_cli.ps1"
       - "Git Bash 一条：curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash"
       - "ACP 启动参数：goose acp（官方原话 'goose acp' runs goose as an ACP agent server；另有 --enable-scheduler 与 --with-builtin developer,memory）"
+      - "装到指定目录（2026-12-09 重读 download_cli.ps1 原文：脚本认 GOOSE_BIN_DIR，不设时是 %USERPROFILE%\\.local\\bin）：$env:GOOSE_BIN_DIR='D:\\ai-cli\\goose'; irm https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1 -OutFile .\\download_cli.ps1; .\\download_cli.ps1"
     login:
       open: goose
       auth: goose configure
@@ -568,6 +580,7 @@ entries:
       - "npm 路线：npm install -g @moonshot-ai/kimi-code（现场核对 latest 2.2.0，license MIT，要求 Node 22.19+）"
       - "Windows 官方还要求先装 Git for Windows（它内部要用自带的 Git Bash）"
       - "别照包名装：npm 上的 kimi 是动画库、kimi-code 是第三方的 anthropic 代理，两个都不是官方（2026-10-19 现场核对）"
+      - "装到指定目录（2026-12-09 重读 install.ps1 原文：脚本认 KIMI_INSTALL_DIR，不设时是 %USERPROFILE%\\.kimi-code）：$env:KIMI_INSTALL_DIR='D:\\ai-cli\\kimi-code'; irm https://code.kimi.com/kimi-code/install.ps1 | iex"
     login:
       open: kimi
       auth: /login
@@ -594,6 +607,9 @@ entries:
       - "官方 Windows PowerShell 一行式（2026-10-19 核对 kiro.dev/cli）：irm 'https://cli.kiro.dev/install.ps1' | iex"
       - "macOS/Linux 官方写法：curl -fsSL https://cli.kiro.dev/install | bash"
       - "ACP 入口原文见官方文档：kiro-cli acp（Run Kiro as an ACP agent）；官方配置块还特意提醒编辑器里要写 kiro-cli 的绝对路径"
+      - "官方脚本本身不能选目录（2026-12-09 重读 install.ps1：下载 msi 后只跑 msiexec /i … /quiet /norestart；它末尾那句 C:\\Program Files\\Kiro-Cli\\ 是写死的文案，实际默认落在 %LOCALAPPDATA%\\Kiro-Cli）"
+      - "装到指定目录（先下 msi，2026-12-09 核对 latest 直链可用）：irm https://prod.download.cli.kiro.dev/stable/latest/kiro-cli-x86_64-pc-windows-msvc.msi -OutFile D:\\ai-cli\\kiro-cli.msi"
+      - "再按指定目录装（2026-12-09 解包读 MSI 并实装到临时目录验证：WIXUI_INSTALLDIR=INSTALLFOLDER，INSTALLFOLDER 覆盖生效，按用户装不用管理员；换路径即可）：msiexec /i D:\\ai-cli\\kiro-cli.msi INSTALLFOLDER=\"D:\\ai-cli\\Kiro-Cli\" /quiet /norestart"
     login:
       open: kiro-cli
       auth: kiro-cli login
@@ -632,6 +648,7 @@ entries:
       - "官方脚本只有 bash 这一条：curl -LsSf https://mistral.ai/vibe/install.sh | bash；没给 PowerShell 一行式，别自己拼"
       - "ACP 启动参数：vibe-acp（它是包自带的可执行文件，零参数起 ACP 服务；官方 acp-setup 文档就用 command -v vibe-acp 检查它在不在）"
       - "配置向导：vibe acp setup（README 原文另给这一步）"
+      - "装到指定目录（uv 路线，2026-12-09 本机 uv 0.11.11 实测 UV_TOOL_DIR 与 UV_TOOL_BIN_DIR 都生效）：$env:UV_TOOL_DIR='D:\\ai-cli\\uv-tools'; $env:UV_TOOL_BIN_DIR='D:\\ai-cli\\uv-tools\\bin'; uv tool install mistral-vibe"
     login:
       open: vibe
       auth: vibe login
@@ -682,6 +699,7 @@ entries:
       - "安装命令：npm install -g @qwen-code/qwen-code"
       - "官方 Windows PowerShell 一行式（2026-10-19 核对仓库 README 原文）：irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex"
       - "ACP 入口原文见官方 Zed 集成页与 ACP Bridge 文档：跑的是 qwen --acp（stdio 管道）"
+      - "装到指定目录（2026-12-09 核对 npm 通用开关 --prefix/--cache）：npm install -g --prefix D:\\ai-cli\\qwen-code --cache D:\\ai-cli\\.npm-cache @qwen-code/qwen-code"
     login:
       open: qwen
       auth: /auth
@@ -723,6 +741,8 @@ entries:
     install:
       - "官方安装（2026-10-19 核对 README）：curl -sSL https://stakpak.dev/install.sh | sh；macOS 也可 brew tap stakpak/stakpak && brew install stakpak；Rust 路线 cargo install stakpak-agent"
       - "Windows 官方给了两条：scoop install stakpak，或到 releases 下 stakpak-windows-x86_64.zip 手工解压"
+      - "装到指定目录（走手工解压那条；2026-12-09 核对 latest/download 直链可用，zip 24.9MB）：irm https://github.com/stakpak/agent/releases/latest/download/stakpak-windows-x86_64.zip -OutFile $env:TEMP\\stakpak.zip"
+      - "解压到指定目录（换 D:\\ai-cli\\stakpak 即可）：Expand-Archive $env:TEMP\\stakpak.zip -DestinationPath D:\\ai-cli\\stakpak -Force"
       - "ACP 入口官方原文：stakpak acp"
     login:
       open: stakpak

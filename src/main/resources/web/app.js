@@ -45,6 +45,35 @@ const EV_ZH = { run_started:'开始', status:'状态', message:'回复', thought
 // SSE 订阅名单由上面的中文表推导：新事件类型只要有中文名就会实时出现在时间线上，
 // 不必再到第二处补名单（曾经漏了 worktree / chain，只能刷页面才看得到）。
 const EV_LIVE = [...new Set([...Object.keys(EV_ZH), 'done'])];
+/* ACP 的 plan 更新：entries[{content,priority,status}]，状态三档 pending/in_progress/completed。
+   平台拆解（source=platform）同形，只多 approximate / final / outcome；状态词别的通道以后报别的词
+   就原样显示那个词，不硬塞成「已完成」——计划是谁说的，界面就怎么标。 */
+const PLAN_ST = { completed: ['✔', '已完成'], in_progress: ['●', '进行中'], pending: ['○', '待办'],
+  failed: ['✕', '失败'] };
+function planEntries(dataJson) {
+  let j; try { j = JSON.parse(dataJson || '{}'); } catch { return null; }
+  const arr = Array.isArray(j.entries) ? j.entries : (Array.isArray(j.plan) ? j.plan : null);
+  if (!arr) return null;
+  return arr.map(x => ({
+    content: String((x && (x.content ?? x.title ?? x.text)) || '').trim() || '（这一步没写内容）',
+    status: String((x && x.status) || '').trim(),
+    priority: String((x && x.priority) || '').trim(),
+  }));
+}
+/** 进度面板里的一帧 plan_update：来源（platform＝平台拆的 / agent＝通道自己给的）+ 状态 + 步骤。
+    没有 entries 的帧（拆解中 / 拆解失败 / 不拆）也要保留，界面靠它明说当前处在哪种情况。 */
+function livePlan(dataJson) {
+  let j; try { j = JSON.parse(dataJson || '{}'); } catch { return null; }
+  const entries = planEntries(dataJson);
+  return { source: j.source === 'platform' ? 'platform' : 'agent',
+    state: String(j.state || ''), error: String(j.error || ''), skip: String(j.skip || ''),
+    approximate: !!j.approximate, final: !!j.final, outcome: String(j.outcome || ''),
+    entries: entries && entries.length ? entries : null };
+}
+function planLine(p) {
+  const s = PLAN_ST[p.status] || ['·', p.status || '状态未给'];
+  return `${s[0]} ${p.content}（${s[1]}）`;
+}
 // 与后端 TaskService.PARTIAL_MARK 同字：被掐掉那一轮保住的部分产出，结果列与消息正文都用这一行打头。
 const PARTIAL_MARK = '【部分结果：这一轮没有跑完】';
 const MET_ZH = { queue_wait_ms:'排队等待', run_ms:'执行耗时', first_output_ms:'首字延迟',
@@ -84,7 +113,10 @@ function tokenPhrase(t) {
   if (zero) return `输入 ${fmtTok(Number(m.tokens_in))} / 输出 ${fmtTok(Number(m.tokens_out))}（这一家自己把 token 报成 0，原始帧如此）`;
   return `输入 ${fmtTok(Number(m.tokens_in))} / 输出 ${fmtTok(Number(m.tokens_out))}`;
 }
+/* 独立页面的注册表：每加一个独立菜单（SQL 台、Redis 操作台…）只在自己的脚本里登记，
+   本文件不再一页一页地加名字。约定 window.AgentHubViews = { 视图名: { enter } }。 */
 const VIEWS = ['console','sessions','workspaces','agents','integrations','providers','tools','skills','board','approvals','metrics','help'];
+Object.keys(window.AgentHubViews || {}).forEach(k => { if (!VIEWS.includes(k)) VIEWS.push(k); });
 
 let view = 'console';
 let currentTask = null, es = null, selId = null, openTab = 'tl', liveSt = null;
@@ -636,6 +668,11 @@ const ENTER = {
   metrics: () => refreshMetrics(),
   help: () => loadLayout(),
 };
+// 独立页面自带 enter（见 VIEWS 上方的约定）；本文件不再为每一页写一条入口
+Object.keys(window.AgentHubViews || {}).forEach(k => {
+  const p = window.AgentHubViews[k];
+  if (p && typeof p.enter === "function") ENTER[k] = () => p.enter();
+});
 function showView(v) {
   v = VIEW_ALIAS[v] || v;
   if (!VIEWS.includes(v)) v = 'console';
@@ -1367,13 +1404,14 @@ const IG_MARK = '\x01', IG_HOLD = /\x01(\d+)\x01/g, IG_HOLD_BARE = /\x01\d+\x01/
  *   按上一档拦就会把名单里明写的入口判成说明。
  * 两档都还要求整段没有中文——这一条才是"不会把半句说明粘进终端"的真正保证。
  */
-const IG_PKG_TOKENS = /^(npm|pnpm|yarn|bun|npx|pip|pipx|uv|uvx|conda|brew|scoop|winget|choco|go|cargo|gem|dotnet|curl|wget|git|gh|powershell|pwsh|setx|mkdir|sh|bash|zsh|irm|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|Install-Module|New-Item|Start-Process)\b/i;
+const IG_PKG_TOKENS = /^(npm|pnpm|yarn|bun|npx|pip|pipx|uv|uvx|conda|brew|scoop|winget|choco|go|cargo|gem|dotnet|curl|wget|git|gh|powershell|pwsh|setx|mkdir|sh|bash|zsh|irm|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|Install-Module|New-Item|Start-Process|Expand-Archive|msiexec)\b/i;
 const IG_CLI_TOKENS = /^(opencode|codex|qwen|gemini|cline|goose|stakpak|droid|traecli|trae-cli|kiro-cli|copilot|agent|vibe|vibe-acp|codebuddy|cbc|claude|qodercli)\b/i;
 
 function igIsCmd(s) {
   const t = String(s).trim();
   if (!t || IG_CJK.test(t)) return false;
   if (/^\.{0,2}[\\/]/.test(t)) return true;                    // .\download_cli.ps1 这种相对路径写法
+  if (/^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=/.test(t)) return true; // 「先设变量再装」整行：$env:KIMI_INSTALL_DIR='…'; irm … | iex
   if (IG_CLI_TOKENS.test(t)) return true;                       // 一个词就是它的完整入口
   return IG_PKG_TOKENS.test(t) && t.split(/\s+/).length >= 2;   // 光一个 "npm" 不算命令，那是个词
 }
@@ -1383,6 +1421,8 @@ function igIsCmd(s) {
  * 并列逗号最爱待在括号里（"（1.0.0，MIT）"），不护住就把手上一句说明切成三截。
  * 剩下的按全角分号/逗号与「 或 」切段，逐段判命令；「A / B / C」这种并列只在每段都独立像命令时才拆，
  * 免得把 URL 里的斜杠切开。
+ * 半角 `;` 不再当分段符：PowerShell 的「先设变量再装」是一条命令（$env:KIMI_INSTALL_DIR='…'; irm … | iex），
+ * 从中间切开会让后一颗按钮少了变量、装回默认盘。名单里并列一律写全角标点或「 或 」，没有一行靠半角分号分段（2026-12-09 全表核对）。
  * 兜底规矩：一整行都没切出命令，就原样退回这一行。试出来的教训是
  * "本机已装：D:/nodejs/claude.cmd（已在注册表里，走 CLI_HEADLESS 通道）" 这种纯说明被切成四行，
  * 比不切难看得多，而且一条命令也没捞到。
@@ -1394,12 +1434,18 @@ function igCmdParts(s) {
   const held = [];
   const shield = orig.replace(/（[^（）]*）/g, m => { held.push(m); return IG_MARK + (held.length - 1) + IG_MARK; });
   const segs = [];
-  for (const raw of shield.split(/[；，]|;\s| 或 /)) {
+  for (const raw of shield.split(/[；，]| 或 /)) {
     let x = raw.trim();
     if (!x) continue;
     const back = v => v.replace(IG_HOLD, (mm, i) => held[+i]).trim();
-    const ci = x.indexOf('：');                      // 每段都可以有「中文说明：」前缀，不止整行开头那一次
-    if (ci > 0 && IG_CJK.test(x.slice(0, ci))) { segs.push({ txt: back(x.slice(0, ci)) }); x = x.slice(ci + 1).trim(); }
+    // 每段都可以有「中文说明：」前缀，而且可以叠两层：
+    // "装到指定目录：先下 msi（核对说明）：irm …" 里第二段冒号前面仍是中文，
+    // 只摘一层就会把后面的命令整句当成说明、一颗复制按钮都不给（2026-12-09 实测踩到）。
+    for (let ci = x.indexOf('：'); ci > 0 && IG_CJK.test(x.slice(0, ci)); ci = x.indexOf('：')) {
+      segs.push({ txt: back(x.slice(0, ci)) });
+      x = x.slice(ci + 1).trim();
+      if (!x) break;
+    }
     if (!x) continue;
     const notes = [...x.matchAll(IG_HOLD)].map(m => held[+m[1]]).join(' ');
     const body = x.replace(IG_HOLD_BARE, ' ').replace(/\s+/g, ' ').trim();
@@ -2216,11 +2262,14 @@ function renderChain(pack) {
   if (box) box.hidden = !on;
   const sel = $(pack.rev);
   if (sel) {
-    // 名单＝注册表全部（含停用项，选了会被后端退回并说明）；默认项明确写出配置值
+    // 名单只留现在能用的；唯一例外是「这一栏当前就点着停用那家」——留这一行并选中，
+    // 免得下拉显示成另一家（谁没停用、会不会被退回，由 chainReviewerLabel 那行文字说清）。
     const keep = sel.value;
+    const keptOff = keep ? agents.find(a => a.id === keep && !a.enabled) : null;
     sel.innerHTML = `<option value="">（按配置：${esc(cfg.chainReviewer || 'gateway')}）</option>`
-      + agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}${a.enabled ? '' : '（已停用）'}</option>`).join('');
-    sel.value = keep && [...sel.options].some(o => o.value === keep) ? keep : '';
+      + agents.filter(a => a.enabled).map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')
+      + (keptOff ? `<option value="${esc(keptOff.id)}" disabled>${esc(keptOff.name)}（已停用 · 到「Agents」页点启用）</option>` : '');
+    sel.value = keptOff ? keptOff.id : (keep && [...sel.options].some(o => o.value === keep) ? keep : '');
   }
   const who = $(pack.who);
   if (who) {
@@ -2505,6 +2554,7 @@ async function loadWorkspaces(withStat) {
     else wsWrite.delete(String(r.id));
   }
   renderWsSelect();
+  gsWsRestore();   // 名单回来了：交给它决定要不要回到上次亲手挑的那个（只试一次，不影响别的默认落点）
   if (view === 'workspaces') { renderWsGrid(withStat); if (withStat) enrichGrid(); }
   if (sessTab === 'hidden') renderHiddenList();   // 「已隐藏」视图正开着时，名单回来了就按最新的重画
   const cur = currentDir();
@@ -2528,7 +2578,8 @@ function renderWsSelect() {
   // 列表一重画就没了那条「未登记」的临时选项，所以重画末尾必须按 selWs 再对齐一次：
   // 会话页换的落点不能被工作台这边的一次重画悄悄退回老目录（药丸和实际搜索范围就会各说一套）。
   wsSelectSync(selWs);
-  gsFlagPaint();     // 顶栏搜索框跟着这个下拉走：列表一重画，那颗药丸就得重新报名
+  gsWsPickRebuild();  // 顶栏工作区下拉的候选也来自这份名单，重画一次一起换
+  gsFlagPaint();     // 顶栏搜索框跟着这个下拉走：列表一重画，下拉的当前值与来路就得重新对齐
 }
 
 function currentDir() {
@@ -2586,13 +2637,21 @@ function wsFollowSession() {
   renderSessEmpty();
   refreshTasks();
 }
-/** 换落点的唯一入口：搜索药丸、文件树、顶栏下拉、会话那一行的口径全部跟着走。 */
-function wsSet(p) {
+/** 换落点的唯一入口：搜索药丸、文件树、顶栏下拉、会话那一行的口径全部跟着走。
+ *  remember=true 表示这是用户亲手挑的工作区（顶栏搜索下拉、工作台下拉、会话分组点击）：
+ *  记在浏览器里，下次进页面没有别的落点时回到它——「我选了哪个就还是默认哪个」。
+ *  开机时按会话默认落的那个不记（否则「最近一组」这个默认会被悄悄改掉）。 */
+function wsSet(p, remember) {
   const next = p || '';
   const changed = !samePath(selWs, next);
   selWs = next;
+  if (remember) {
+    if (next) gsWsRemember(next);
+    // 用户亲手选了「不使用目录 · 纯对话」＝明确不要默认工作区：把记忆清掉，下次别再拽回来
+    else try { localStorage.removeItem(GS_WS_KEY); } catch (e) { /* 清不掉就算了 */ }
+  }
   wsSelectSync(selWs);
-  // 先恢复这一棵记着的范围，再画药丸：药丸里那句「范围 N 个文件夹」读的就是 GS.scope，
+  // 先恢复这一棵记着的范围，再画顶栏：范围按钮上那句「范围 N 个文件夹」读的就是 GS.scope，
   // 提前画只能画出上一个工作区的数字（或者一个都没有）。
   gsScopeReset(selWs);
   gsFlagPaint();
@@ -2602,7 +2661,8 @@ function wsSet(p) {
   if ($('#sessTree')) renderSessTree();
   if (sessDetail) paintSessMeta(sessDetail);
   if (changed) {
-    edSyncWsTabs(selWs);   // 上一棵目录里的文件标签留在这儿既点不动也占地方
+    edSyncWsTabs(selWs);   // 上一棵目录里的文件标签留在这儿既点不动也占地方；收完窗口与左栏留着
+    edTreeFollowWs();      // 编辑器开着就把左栏目录树换成新工作区的那一棵（不能等下一次打开文件）
     wsFollowSession();     // 中间那一格跟着落点换，不留上一条会话的正文
   }
   updateWriteHint();
@@ -4222,7 +4282,7 @@ $('#delGo').onclick = async () => {
   if (r.error) { err.textContent = r.error; err.hidden = false; renderDelPlan(); return; }
   hideModal($('#delModal'));
   if (kind === 'session' || kind === 'wspath') {
-    askCtx = null; memEditing = false;
+    askCtx = null; livePrClose(); memEditing = false;
     if (kind === 'wspath' && selWs === id) { selWs = null; selSession = null; }
     renderSessEmpty(); await loadSessions();
     if (my === delCtx.seq) refreshTasks();
@@ -4270,14 +4330,19 @@ $('#wsSave').onclick = async () => {
 let sessTree = [], selSession = null, selWs = '', sessDetail = null, askCtx = null, memEditing = false;
 
 function agentOptions(sel, keep) {
+  const k = keep || '';
+  const on = agents.filter(a => a.enabled);
+  // 停用项不再摆进下拉（下拉里只留现在能用的）。唯一的例外是「当前就绑着这一家」：
+  // 这时必须留这一行并选中，否则下拉会显示成另一家，等于对这条会话/任务撒谎；
+  // 旁边那枚「已停用」药丸（syncSAgentOff）会说清后果与去哪儿启用。
+  const offKeep = k && on.every(a => a.id !== k) ? agents.find(a => a.id === k && !a.enabled) : null;
   sel.innerHTML = '<option value="">（平台自动路由）</option>'
-    + agents.filter(a => a.enabled).map(a =>
+    + on.map(a =>
         `<option value="${esc(a.id)}">${esc(a.name)} · ${esc(a.costTier)}${a.writer ? ' · 平台落盘' : (a.fileAccess ? '' : ' · 无文件能力')}</option>`).join('')
-    + agents.filter(a => !a.enabled).map(a =>
-        // 停用项照旧列出来、只把这一枚置灰：不能把它从名单里删掉——那是收走你已看见的信息。
-        // 浏览器不把 option 的 title 显示出来，所以「为什么灰、去哪儿启用」只能写进文字里。
-        `<option value="${esc(a.id)}" disabled>${esc(a.name)}（已停用 · 到「Agents」页点启用）</option>`).join('');
-  sel.value = keep || '';
+    + (offKeep
+      ? `<option value="${esc(offKeep.id)}" disabled>${esc(offKeep.name)}（已停用 · 到「Agents」页点启用）</option>`
+      : '');
+  sel.value = offKeep ? offKeep.id : k;
   if (sel.selectedIndex < 0) sel.value = '';
 }
 
@@ -4330,7 +4395,7 @@ async function loadSessions() {
   // 文件抽屉还写着「（还没选中工作区）」——同一个落点三处各说一套。
   // 没换就不走：换一次范围会按记忆重装一次，隐私模式下那份记忆存不住，反复重装会丢掉本次页面里刚勾的。
   if (!prev ? !!selWs : !samePath(prev, selWs)) wsSet(selWs);
-  else if (!selWs && !sessTree.length) wsSet('');   // 一条分组都没有：下拉、药丸、文件树一起回到「先选工作区」
+  else if (!selWs && !sessTree.length) wsSet('');   // 一条分组都没有：下拉、搜索取用的落点、文件树一起回到「先选工作区」
   else if (prev !== selWs) wsSelectSync(selWs);     // 只是 D:\x 与 D:/x 的写法归一：下拉跟着树里的写法走
   renderSessTree();
   if (selSession) openSession(selSession); else renderSessEmpty();
@@ -4407,7 +4472,7 @@ function renderSessTree() {
     // 用户看到的就是「记忆区内容没了」（后端那 6 层一条没丢，是这一档没渲染）。混淆的真正来源是
     // #sessMeta 只写「所属工作区」，看不出「输入框这一句发到哪条会话」与「文件/搜索落点是哪棵目录」
     // 是两件事——所以改成两条状态都恒显（见 paintSessMeta），不再靠关掉正在看的会话来防混淆。
-    if (selWs !== el.dataset.ws) wsSet(el.dataset.ws);   // 里头已经把下拉、药丸、文件树、这一组的选中态都跟着改了
+    if (selWs !== el.dataset.ws) wsSet(el.dataset.ws, true);   // 里头已经把下拉、药丸、文件树、这一组的选中态都跟着改了
     else { renderSessTree(); loadFsTree(); }
     refreshTasks();   // 轮次表也一起换：勾着「只看当前会话」时它跟着这一组走
   });
@@ -4459,7 +4524,7 @@ async function newSessionIn(ws) {
     $('#sessErr').textContent = `新建会话失败：${r.error}\n${r.errorTitle || ''} ${r.errorAdvice || ''}`;
     return;
   }
-  selSession = null; askCtx = null; memEditing = false;
+  selSession = null; askCtx = null; livePrClose(); memEditing = false;
   // 新会话可能开在别的工作区：落点走 wsSet（范围记忆、下拉、药丸、文件树一起换）。
   // 先把 selSession 清掉再换，wsSet 里的 wsFollowSession 才不会抢先打开这一组里的另一条会话。
   wsSet(r.workspace || ws || '');
@@ -5454,6 +5519,19 @@ function fsEntriesHtml(list, top) {
         ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
       <div class="fsKids" hidden></div>`;
     }
+    // Maven 工程的 pom.xml（第八十三批）：也挂 .fsKids 与 ▸——点开是「Maven 依赖」那一层
+    // （后端问 mvn 要 classpath，把依赖 jar 列成一行行的本地仓库绝对路径）。
+    // 双击行为保持「打开这个 pom.xml 编辑」：不带 .jarfile，全局 dblclick 自然落到 openFile。
+    if (!dir && /^pom\.xml$/i.test(e.name)) {
+      const on = fsSel.has(normAbs(e.path));
+      if (st) fsSt.set(normAbs(e.path), st); else fsSt.delete(normAbs(e.path));
+      return `<div class="fsn file pomfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}" title="${escA(e.path
+        + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 展开 Maven 依赖 jar 清单，依赖可继续点开看类；双击仍是打开这个 pom）')}">
+        <span class="tw jarx" role="button" tabindex="0" aria-label="展开 Maven 依赖" title="${escA('列出这个工程引用的依赖 jar（问 mvn 要 classpath）；依赖 jar 可继续点开看类（自动反编译）。第一次要跑一次 mvn，可能要等几秒')}">▸</span>${st ? `<span class="cpick ${on ? 'on' : ''}" role="checkbox" tabindex="0" aria-checked="${on}"
+          data-vcs-act="pick" data-scope="fs" data-p="${escA(e.path)}" title="勾选这个文件，稍后在下面一起提交"></span>` : ''}<span class="nm">${esc(e.name)}</span>
+        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+      <div class="fsKids" hidden></div>`;
+    }
     const on = fsSel.has(normAbs(e.path));
     if (st) fsSt.set(normAbs(e.path), st); else fsSt.delete(normAbs(e.path));
     return `<div class="fsn file ${st ? 'vcs-' + escA(st) : ''}" data-f="${escA(e.path)}" title="${escA(e.path + ' · ' + fmtSize(e.size)
@@ -5724,7 +5802,9 @@ async function fsKidsLoad(el, kids) {
   const p = el.dataset.d || el.dataset.f;
   // 包文件与包内虚拟层（第八十二批）不吃 memo：包会在平台外被重新打包（mvn package），条目名单要每次真问
   // （走一遍中央目录毫秒级，绕过缓存不伤体验）；磁盘目录照旧缓存。
-  const pkg = el.classList.contains('jarfile') || p.indexOf('!/') >= 0;
+  // pom.xml 的依赖层（第八十三批）也不吃：mvn 答案在后端按 pom 修改时间缓存，前端绕开 memo
+  // 才能在「重新展开」时把后端新算的清单与 note（缓存命中/重算了）如实摆出来。
+  const pkg = el.classList.contains('jarfile') || el.classList.contains('pomfile') || p.indexOf('!/') >= 0;
   if (!pkg && fsMemo.has(p)) {
     const c = fsMemo.get(p);
     kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; fsApplySel(kids); return true;
@@ -6446,6 +6526,10 @@ async function mvnRun() {
     return;
   }
   mvnStopTimer(); MVN.busy = false; cl.disabled = false; cx.hidden = true; cx.disabled = false;
+  // 跑完 Maven 盘已经变了（target/ 重写、本地仓库进新包）：树缓存当场作废并重画（fsInvalidate 是
+  // 唯一的失效口，两棵树与改动清单一起）。成功/失败/取消/超时都刷——clean 跑一半失败照样删过 target。
+  // 不 await：重画在后台走，弹层先就位，树刷完自己更新（展开状态由 fsReopen 机制原样摊回）。
+  fsInvalidate(true);
   if (!r) {
     $('#mvnOut').innerHTML = '';
     $('#mvnErr').hidden = false;
@@ -7002,6 +7086,29 @@ $('#vcsRvClose').onclick = () => { if (!VCSRV.busy) hideModal($('#vcsRvModal'));
    点开一条命中才开大编辑器，同时把这份结果收起（用户要的「前面的搜索结果隐藏掉」）。 */
 const GS = { seq: 0, timer: 0, last: null, scope: new Set(), dirs: null, dirKey: '', loading: false, scopeBtn: null, inc: '' };
 const GS_SCOPE_KEY = 'agenthub.gsScope';
+const GS_WS_KEY = 'agenthub.gsWs';   // 上次亲手挑的工作区（顶栏搜索下拉/工作台下拉/会话分组）
+let gsWsRestored = false;            // 只在开机后试一次：之后用户主动清空落点不能被它拽回去
+
+/** 记住用户亲手挑的工作区：只认登记过且没隐藏的那一行，存树里的写法（路径归一）。 */
+function gsWsRemember(p) {
+  const w = workspaces.find(x => !x.hidden && samePath(x.path, p));
+  if (!w) return;   // 临时浏览/未登记目录不记：下次进页面它们未必还在
+  try { localStorage.setItem(GS_WS_KEY, w.path); } catch (e) { /* 隐私模式写不进，本次页面内照旧 */ }
+}
+
+/** 开机恢复上次挑的工作区：工作区名单回来以后才试（候选要按这份名单核对）。
+ *  只在还没有别的落点时动手——深链接/会话默认先到就先按它们走；记过的目录已经不登记或
+ *  被隐藏就当没记（顺手清掉），别每次重画都去试一个不存在的目录。 */
+function gsWsRestore() {
+  if (gsWsRestored || selWs || !workspaces.length) return;
+  let p = '';
+  try { p = localStorage.getItem(GS_WS_KEY) || ''; } catch (e) { gsWsRestored = true; return; }
+  if (!p) { gsWsRestored = true; return; }
+  const w = workspaces.find(x => samePath(x.path, p));
+  gsWsRestored = true;
+  if (w && !w.hidden) wsSet(w.path);
+  else try { localStorage.removeItem(GS_WS_KEY); } catch (e) { /* 清不掉就算了 */ }
+}
 /* 「额外排除」记一份全局的（用户点名：不分工作区，但要能记住、也要能改）。
    顶栏和编辑器结果条两个框是同一份值的两面，改哪儿两边一起动；清空就是不再额外排除。 */
 const GS_EX_KEY = 'agenthub.gsEx';
@@ -7170,21 +7277,76 @@ function gsScopeAfter() {
 }
 
 
+/** 两枚工作区下拉（顶栏 #gsWsPick、编辑器头 #edWsPick）共用这一套画法：
+ *  候选＝登记过且没隐藏的工作区；当前落点若不在其中（未登记 / 已隐藏 / 临时浏览）
+ *  由 gsFlagPaint 补一条明写来路的合成项。两枚恒显，选完都走 wsSet 这一个入口。 */
+function wsPickRebuild(sel) {
+  if (!sel) return;
+  const cur = sel.value;
+  const list = workspaces.filter(w => !w.hidden);
+  sel.innerHTML = '<option value="">' + (list.length ? '（先选工作区）' : '（还没登记工作区）') + '</option>'
+    + list.map(w => `<option value="${esc(w.path)}">${esc(w.name)}${w.git ? ' · git' : ''}</option>`).join('');
+  sel.value = (cur && list.some(w => samePath(w.path, cur))) ? cur : '';
+}
+function gsWsPickRebuild() {
+  wsPickRebuild($('#gsWsPick'));
+  wsPickRebuild($('#edWsPick'));
+}
+/** 把一枚下拉对齐到落点，必要时补合成项。哪一枚都恒显、都能换。 */
+function wsPickPaint(sel, dir) {
+  if (!sel) return;
+  sel.querySelectorAll('option[data-synth]').forEach(o => o.remove());
+  if (dir && ![...sel.options].some(o => samePath(o.value, dir))) {
+    const hid = workspaces.find(x => x.hidden && samePath(x.path, dir));
+    const o = document.createElement('option');
+    o.value = dir; o.dataset.synth = '1';
+    o.textContent = baseName(dir) + (hid ? '（已隐藏 · 落点还留着）'
+      : (samePath(dir, tempDir) ? '（临时浏览，未登记）' : '（未登记 · 会话带来）'));
+    o.title = hid
+      ? '这个工作区被你隐藏了，所以选单里不列它；但当前落点正是它，搜索照旧能用。要彻底换走就在上面另选一个，要让它回到列表请到「工作区」页点「恢复显示」。'
+      : '这个目录没登记成工作区（只是在它下面跑过对话或临时浏览进来）。搜索照样能搜它，要长期用请到「工作区」页登记。';
+    sel.insertBefore(o, sel.options[1] || null);
+  }
+  sel.value = dir;
+  sel.classList.toggle('nowork', !dir);
+  sel.title = dir
+    ? (sel.id === 'edWsPick'
+      ? '编辑器左栏的目录树与这里的搜索都在这棵目录里走：' + dir + '（与顶栏、工作台同一个落点，随时可以换）'
+      : '搜索只在 ' + dir + ' 这一棵目录里走；随时在这里换工作区（与「工作台」同一个落点，文件树与会话一起跟过来）。')
+    : '还没选工作区：在这里或「工作台」的「工作区」下拉里选一个，选完立刻就能搜。';
+}
+$('#gsWsPick').onchange = async () => {
+  const v = $('#gsWsPick').value;
+  if (!v) return;
+  wsSet(v, true);      // 工作台下拉、会话树、搜索范围、文件树一起跟过来（与在那边选同一个落点）；亲手挑的要记住
+  await enrichWs(v).catch(() => { });
+  updateWriteHint();
+  // 已经打了关键字的人选完工作区就该看到结果，不用再把字敲一遍
+  if ($('#gsQ').value.trim()) gsRun('pop');
+};
+$('#edWsPick').onchange = async () => {
+  const v = $('#edWsPick').value;
+  if (!v) return;
+  wsSet(v, true);      // 同一个落点：顶栏下拉、工作台、会话树、两棵树一起换
+  await enrichWs(v).catch(() => { });
+  updateWriteHint();
+  // 编辑器里正开着搜索结果的话，按新工作区立刻重跑，别把上一棵的命中留在屏幕上
+  if ($('#edQ').value.trim() && !$('#edRes').hidden) gsRun('ed');
+};
+
 function gsFlagPaint() {
   const el = $('#gsFlag'), dir = gsDir();
-  el.classList.toggle('nowork', !dir);
-  const n = GS.scope.size;
-  // 额外排除也进这一行：此刻「少搜了哪几类名字」是搜不出东西时第一个要看的事实，不该藏在框子里等悬停
+  // 工作区下拉恒显：value 对齐当前落点；落点没登记 / 被隐藏 / 临时浏览时补一条合成项，
+  // 不能因为「选单里没有这一条」就把当前落点显示成空（那等于把有说成没有）。
+  wsPickPaint($('#gsWsPick'), dir);
+  wsPickPaint($('#edWsPick'), dir);
+  // 这一格只报「额外排除了什么」：范围数字在旁边的范围按钮上，工作区名字在下拉里，同一信息不摆两遍。
   const ex = ($('#gsEx') ? $('#gsEx').value : '').trim();
-  el.textContent = dir ? '工作区：' + baseName(dir) + (n ? ' · 范围 ' + n + ' 个文件夹' : '')
-    + (ex ? ' · 额外排除 ' + ex : '') : '先选工作区';
-  el.title = dir
-    ? '只搜这一棵目录树（不会搜到别处去）：\n' + dir
-    + (n ? '\n本次范围＝勾了的 ' + n + ' 个一级文件夹：' + [...GS.scope].join('、') : '\n本次范围＝整棵工作区')
-    + (ex ? '\n额外排除（全局记在本机浏览器里，不分工作区，随时可改可清）：' + ex : '')
-    + '\n内置排除：. 开头的目录与文件、target/build/out/dist/node_modules/__pycache__/docs，以及 .py .log 这些扩展名。'
-    : '还没选工作区：在「工作台」的「工作区」下拉里选一个，或在会话页点一个工作区分组——这一条跟着那个落点走。'
-    + (ex ? '\n额外排除（全局记在本机浏览器里，跟选不选工作区无关）：' + ex : '');
+  if (el) {
+    el.hidden = !ex;
+    el.textContent = ex ? '额外排除 ' + ex : '';
+    el.title = ex ? '此刻少搜了这几类名字（全局记在本机浏览器里，不分工作区，随时可改可清）：' + ex : '';
+  }
 }
 
 /** 关键字在正文里的那一段要能一眼看见：转义后按命中位置切开，包一层 .gshl。
@@ -7268,7 +7430,7 @@ async function gsRun(host) {
   if (!dir) {
     gsFlagPaint();
     stat.textContent = '先选工作区';
-    hits.innerHTML = '<div class="box warn">这个搜索只在选定的工作区里走。到「工作台」的「工作区」下拉里选一个目录（或用「浏览…」临时挑一个），再回来输关键字。</div>';
+    hits.innerHTML = '<div class="box warn">这个搜索只在选定的工作区里走。就在这排搜索框右边那颗「先选工作区」里直接选一个，选完这里立刻出结果（不用跳页）；也可以到「工作台」的「工作区」下拉里选，或用「浏览…」临时挑一个。</div>';
     $(host === 'ed' ? '#edNotes' : '#gsNotes').textContent = '';
     return;
   }
@@ -7832,6 +7994,15 @@ function edTreeEntriesHtml(list, top) {
       <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
       <div class="fsKids" hidden></div>`;
     }
+    // Maven 工程的 pom.xml（第八十三批）：也挂 ▸ 与 .fsKids——点开是「Maven 依赖」那一层（后端问 mvn
+    // 要 classpath）。双击保持「打开这个 pom 成标签页」：不带 .jarfile，全局 dblclick 自然落到 openFile。
+    if (!dir && /^pom\.xml$/i.test(e.name)) {
+      return `<div class="fsn file pomfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}"
+      title="${escA(e.path + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 展开 Maven 依赖 jar 清单；双击仍是打开这个 pom）')}">
+      <span class="tw jarx" role="button" tabindex="0" aria-label="展开 Maven 依赖" title="${escA('列出这个工程引用的依赖 jar（问 mvn 要 classpath）；依赖 jar 可继续点开看类（自动反编译）。第一次要跑一次 mvn，可能要等几秒')}">▸</span><span class="nm">${esc(e.name)}</span>
+      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+      <div class="fsKids" hidden></div>`;
+    }
     return `<div class="fsn file ${st ? 'vcs-' + escA(st) : ''}" data-f="${escA(e.path)}"
       title="${escA(e.path + ' · ' + fmtSize(e.size) + '（双击打开成标签页；单击只选中）')}">
       <span class="tw">·</span><span class="nm">${esc(e.name)}</span>
@@ -7927,6 +8098,18 @@ function edTreeEnter() {
   edTreeLoad(true);
 }
 
+/** 换工作区时编辑器开着：左栏那棵树当场换成新落点那一棵。
+ *  以前只有「打开文件」进这一屏才画树——从顶栏或编辑器头换工作区，左栏还列着上一棵目录
+ *  （顶上名字变了、树没变）。上一棵的展开名单与文件名过滤也只属于旧根，一并作废。 */
+function edTreeFollowWs() {
+  const m = $('#fileModal');
+  // 收到角落（EDOCK.min）也算「编辑器在用」：换完工作区再点胶囊还原，左栏已经是新一棵
+  if (!m || (m.hidden && !EDOCK.min)) return;
+  EDT.reopen = [];
+  if ($('#edTreeQ')) $('#edTreeQ').value = '';
+  edTreeLoad(true);
+}
+
 /* 左栏那一枚「重读」：把这一棵树按此刻盘上的样子重画一遍（只读，一个文件都不动）。
    自动那几路都有口子接着（平台动盘走 fsInvalidate、一轮结束走 fsInvalidate、超过 FS_FRESH_MS 走 edTreeEnter），
    这一枚是给「我刚在 IDE 里删了个文件夹，现在就要看到」的：带 fresh=1，后端那份整仓状态快照也一起重问。 */
@@ -7988,12 +8171,25 @@ async function edTreeToggle(el) {
 async function edKidsLoad(el, kids) {
   const p = el.dataset.d || el.dataset.f, seq = EDT.seq;
   // 包文件与包内虚拟层（第八十二批）不吃 memo：包会在平台外被重新打包，条目名单要每次真问
-  const pkg = el.classList.contains('jarfile') || p.indexOf('!/') >= 0;
+  // pom.xml 的依赖层（第八十三批）同样不吃：mvn 答案在后端缓存，前端每次真问拿最新清单。
+  const pkg = el.classList.contains('jarfile') || el.classList.contains('pomfile') || p.indexOf('!/') >= 0;
   if (!pkg && EDT.memo.has(p)) {
     const c = EDT.memo.get(p);
     kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; return true;
   }
-  kids.innerHTML = '<div class="fsNote">读取中…</div>';
+  // pom.xml 那一层要真跑一次 mvn（第一次尤其慢）：别只写「读取中…」，把在等什么说清；
+  // 超过 3 秒再补一句，免得用户以为卡死。结果回来（或出错）都会把这块换掉，计时器在 finally 收掉。
+  const pomWait = el.classList.contains('pomfile');
+  const waitHtml = pomWait
+    ? '正在问 mvn 要依赖清单（第一次会真跑一次 Maven，通常几秒；工程大或私服慢会更久）…'
+    : '读取中…';
+  kids.innerHTML = '<div class="fsNote">' + waitHtml + '</div>';
+  const slowTimer = pomWait ? setTimeout(() => {
+    if (kids.dataset.wait !== '1') return;   // 结果已经回来了
+    kids.innerHTML = '<div class="fsNote">mvn 还在解析依赖（已超过 3 秒）——第一次要启动 Maven 并解析整棵依赖树，'
+      + '平台在等它返回；清单回来会自动换成列表。</div>';
+  }, 3000) : 0;
+  if (pomWait) kids.dataset.wait = '1';
   try {
     const r = await fsList(p);
     if (seq !== EDT.seq) return false;             // 换过工作区：这一发作废，别把旧目录画进新树
@@ -8007,6 +8203,9 @@ async function edKidsLoad(el, kids) {
   } catch (e) {
     kids.innerHTML = '<div class="err">' + esc((e && e.message) || e) + '</div>';
     return false;
+  } finally {
+    clearTimeout(slowTimer);
+    delete kids.dataset.wait;
   }
 }
 
@@ -8346,9 +8545,18 @@ async function edLocateCurrent() {
   if (EDT.root !== root || !$('#edTree').children.length) await edTreeLoad(true);
   const rootSlash = String(root).replace(/\\/g, '/').replace(/\/+$/, '');
   const pSlash = String(t.path).replace(/\\/g, '/');
+  // 包内条目是 JarLens 的伪路径 <jar 绝对路径>!/<条目名>：jar 本体可能在工作区里（要顺树展开它），
+  // 也可能是 pom 依赖清单里的本地仓库 jar（本来就不在这棵树下面，说清该怎么找）。
+  const bang = pSlash.lastIndexOf('!/');
+  const jarPath = bang > 0 ? pSlash.slice(0, bang) : '';
   if (pSlash.toLowerCase() === rootSlash.toLowerCase()
     || !pSlash.toLowerCase().startsWith((rootSlash + '/').toLowerCase())) {
-    edSideSay('不在这个工作区树里', t.path + ' 不在当前工作区 ' + root + ' 下面，左栏这棵树里没有它');
+    if (jarPath) {
+      edSideSay('这个类在依赖包里', '它来自 ' + jarPath + '，不在当前工作区 ' + root
+        + ' 下面。要在树里找到它：先展开引用它的 pom.xml 的「Maven 依赖」，再点里面的 jar 与目录。');
+    } else {
+      edSideSay('不在这个工作区树里', t.path + ' 不在当前工作区 ' + root + ' 下面，左栏这棵树里没有它');
+    }
     return;
   }
   const segs = pSlash.slice(rootSlash.length + 1).split('/').filter(Boolean);
@@ -8359,16 +8567,21 @@ async function edLocateCurrent() {
   try {
     for (const seg of segs.slice(0, -1)) {
       cur = cur + '/' + seg;
+      // 包内路径那一段写成 xxx.jar!（JarLens 用 !/ 分隔），但树里包文件行的 data-d 是不带 ! 的盘上
+      // 路径，而且它是 .file.jarfile 不是 .dir——probe 只在这一步剥掉 ! 用来找行，cur 仍保留它给下一层
+      // 拼包内伪路径；包文件行同样能展开（点开就是包内条目），所以两种行都算。
+      const probe = cur.endsWith('!') ? cur.slice(0, -1) : cur;
       const row = [...box.children].find(x => x.classList && x.classList.contains('fsn')
-        && x.classList.contains('dir') && samePath(x.dataset.d, cur));
+        && (x.classList.contains('dir') || x.classList.contains('jarfile'))
+        && samePath(x.dataset.d, probe));
       if (!row) {
-        edSideSay('树里没有这一级', '没在 ' + cur + ' 这一层找到目录行（可能这一层超过后端一次 400 条的列出上限，或它被额外排除挡掉了）');
+        edSideSay('树里没有这一级', '没在 ' + probe + ' 这一层找到目录行（可能这一层超过后端一次 400 条的列出上限，或它被额外排除挡掉了）');
         return;
       }
       treeSetOpen(row, true, true);
       await treeEnsure(row, edKidsLoad);
       const kids = treeKidsOf(row);
-      if (!kids) { edSideSay('这一级没展开', cur); return; }
+      if (!kids) { edSideSay('这一级没展开', probe); return; }
       box = kids;
     }
   } finally {
@@ -8431,6 +8644,7 @@ async function edOpen(p, line) {
   // 是连续动作，关了就得重新点。树重画会让锚点行脱离文档、弹层飘到正文上，改由 histReanchor
   // 在重画完成后把弹层贴回新树里同一路径的那一行（找不到那一层才收起）。
   showModal($('#fileModal'));
+  edResSessPaint();   // 打开文件时把「按会话号看结果」定位到当前会话，会话号直接写出来
   // 浮窗：回到用户上次拖到／拽成的那一档（没拖过就仍由 flex 居中），并把右下角胶囊收掉
   // ——从搜索或树里点开文件＝点名要看它，胶囊那个「还开着」的提示就不该再挂着。
   EDOCK.min = false;
@@ -8975,6 +9189,7 @@ function edRepOpen() {
   $('#repFile').textContent = t ? t.name : '（还没打开文件）';
   $('#repFile').title = t ? t.path : '';
   showModal($('#edRepModal'));
+  edRepFloatClamp();          // 上次拖到哪儿就还摆哪儿；窗口变小了先夹回视口里
   edRepScan(false);
   $('#repQ').focus();
   $('#repQ').select();
@@ -8983,6 +9198,50 @@ function edRepOpen() {
 /** 收弹层。编辑器整层收起/最小化时由 hideModal 的 fileModal 分支静默带上，不给用户多一道手续。 */
 function edRepClose() { hideModal($('#edRepModal')); }
 function edRepQuietHide() { if (!$('#edRepModal').hidden) hideModal($('#edRepModal')); }
+
+/* 查找替换弹层：非模态 + 可拖（用户点名）。
+   根因跟编辑器那层一样：.modal 是一整屏遮罩，把框外每一寸点击都吃掉，查找时想顺手点一下正文都点不动。
+   这一层改挂 .modal.float——遮罩透明、不接事件，只有框本身接事件；拖拽只改框自己的 left/top。
+   拖开后编辑区照常能点、能改，弹层的查找字、命中、停在第几处一点不丢。 */
+function edRepFloatClamp() {
+  const box = $('#edRepModal .modal-box');
+  if (!box || !box.classList.contains('pos')) return;
+  const w = box.offsetWidth, h = box.offsetHeight, r = box.getBoundingClientRect();
+  box.style.left = Math.round(Math.max(140 - w, Math.min(r.left, innerWidth - 140))) + 'px';
+  box.style.top = Math.round(Math.max(0, Math.min(r.top, innerHeight - 40))) + 'px';
+  if (h > innerHeight - 8) box.style.maxHeight = (innerHeight - 8) + 'px';
+}
+(function edRepFloatBind() {
+  const box = $('#edRepModal .modal-box');
+  const head = box && box.querySelector('.modal-head');
+  if (!box || !head) return;
+  const skip = (e) => e.target.closest('button, input, select, textarea, a, label');
+  let drag = null;
+  head.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || skip(e)) return;      // 标题里的关闭键、药丸各有自己的用途，只在空白/标题上按下来才拖
+    const r = box.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, x0: e.clientX, y0: e.clientY, moved: false };
+  });
+  addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const w = box.offsetWidth, h = box.offsetHeight;
+    if (!drag.moved) {
+      if (Math.abs(e.clientX - drag.x0) < 4 && Math.abs(e.clientY - drag.y0) < 4) return;   // 手抖不算拖
+      drag.moved = true;
+      box.classList.add('pos', 'dragging');
+      try { const s = getSelection(); if (s && s.rangeCount) s.removeAllRanges(); } catch (err) { /* 没有选区可清 */ }
+    }
+    const x = Math.max(140 - w, Math.min(e.clientX - drag.dx, innerWidth - 140));
+    const y = Math.max(0, Math.min(e.clientY - drag.dy, innerHeight - 40));
+    box.style.left = Math.round(x) + 'px';
+    box.style.top = Math.round(y) + 'px';
+    if (h > innerHeight - 8) box.style.maxHeight = (innerHeight - 8) + 'px';
+    e.preventDefault();
+  });
+  const stop = () => { if (!drag) return; box.classList.remove('dragging'); drag = null; };
+  addEventListener('pointerup', stop);
+  addEventListener('pointercancel', stop);
+})();
 
 /** 把「再点一次确认」那档恢复原样：超时过了、换扫描了、执行完了，三个出口都走这一枚。 */
 EDR.disarm = () => {
@@ -10177,11 +10436,10 @@ function edSyncWsTabs(root) {
     if (nt) nt.restore = true;
   }
   edMemSave();
-  if (!ED.tabs.length) {
-    $('#edRes').hidden = true; edDefHide();
-    edCmDestroy();
-    hideModal($('#fileModal'));
-  } else edPaint();
+  if (!ED.tabs.length) { $('#edRes').hidden = true; edDefHide(); edCmDestroy(); }
+  // 标签全收走了也不关窗（用户点单：换工作区后左栏要当场换成新目录）：
+  // 窗口与左栏留着，正文回到「没有打开的文件」，在新工作区里点文件就能接着看。
+  edPaint();
 }
 $('#fileClose').onclick = () => {
   if (!edDropAll(true)) return;
@@ -11180,7 +11438,7 @@ async function resOpen() {
      · /api/sessions/{id}   —— 先判这条会话在不在（不在就说「没有这条会话」，不念成「它没跑过」）
      · /api/tasks?session=  —— 按会话取整条，不受全局「最近 60 行」限制（口径见 Db.listTasks 那段）
    全程只读：不发任务、不改盘。原来那条 resTrack 轮询一行没动，跟踪中的那一轮该亮还是亮。 */
-const RESQ = { session: '', rounds: [], idx: -1, task: null, seq: 0 };
+const RESQ = { session: '', rounds: [], idx: -1, task: null, seq: 0, allOpen: false };
 
 /** 这扇窗此刻画的是哪一轮：查过来的优先，没有才回到跟踪的那一条。
  *  「复制全文」「打开任务详情」都从这里取，否则查完再点复制，拷走的还是原来跟踪的那条（张冠李戴）。 */
@@ -11188,7 +11446,7 @@ function resCurrent() { return RESQ.task || resTask; }
 
 /** 回到「跟踪带代码发任务那一条」这一档：查询态整个清空（轮次条、输入框、查到的那一行）。 */
 function resQClear() {
-  RESQ.session = ''; RESQ.rounds = []; RESQ.idx = -1; RESQ.task = null;
+  RESQ.session = ''; RESQ.rounds = []; RESQ.idx = -1; RESQ.task = null; RESQ.allOpen = false;
   ++RESQ.seq;                                    // 在路上的那一次查询回来也不许再画
   $('#resQid').value = '';
   $('#resQHint').textContent = '';
@@ -11196,20 +11454,36 @@ function resQClear() {
   resRoundsPaint();
 }
 
-/** 窗内那一排轮次切换：恒显「一共几轮、现在画第几轮」，每枚药丸带上自己那一轮的状态色。
+/** 窗内那一排轮次切换：默认只占一行——总数、当前第几轮、上一轮/下一轮、展开入口恒显；
+ *  全部轮次按需展开，并在最高三行的框里滚动，轮次再多也不会把结果正文挤没。
  *  与会话页同一条口径——默认停在最新一轮，往前翻是这里点出来的，不是把消息区那一套再搬一遍。 */
 function resRoundsPaint() {
   const el = $('#resRounds');
   if (!RESQ.rounds.length) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
-  el.innerHTML = `<span class="muted small">会话 ${esc(RESQ.session)} 共 ${RESQ.rounds.length} 轮 · 现在第 ${RESQ.idx + 1} 轮</span>`
-    + RESQ.rounds.map((t, i) => {
-        const done = DONE_STATE.includes(t.state);
-        const cls = done ? (t.state === 'succeeded' ? ' write' : ' err') : '';
-        return `<button class="resround pill${cls}${i === RESQ.idx ? ' on' : ''}" data-ri="${i}"`
-          + ` title="${escA(t.id + ' · ' + (ST_ZH[t.state] || t.state) + ' · 第 ' + (i + 1) + ' 轮'
-              + '\n这一轮的提问：' + clip(String(t.prompt || '').replace(/\s+/g, ' '), 120))}">第 ${i + 1} 轮</button>`;
-      }).join('');
+  const n = RESQ.rounds.length;
+  const pills = RESQ.rounds.map((t, i) => {
+    const done = DONE_STATE.includes(t.state);
+    const cls = done ? (t.state === 'succeeded' ? ' write' : ' err') : '';
+    return `<button class="resround pill${cls}${i === RESQ.idx ? ' on' : ''}" data-ri="${i}"`
+      + ` aria-pressed="${i === RESQ.idx ? 'true' : 'false'}"`
+      + ` title="${escA(t.id + ' · ' + (ST_ZH[t.state] || t.state) + ' · 第 ' + (i + 1) + ' 轮'
+          + '\n这一轮的提问：' + clip(String(t.prompt || '').replace(/\s+/g, ' '), 120))}">第 ${i + 1} 轮</button>`;
+  }).join('');
+  el.innerHTML = `<div class="resrline">`
+    + `<span class="muted small">会话 ${esc(RESQ.session)} 共 ${n} 轮 · 现在第 ${RESQ.idx + 1} 轮</span>`
+    + `<button class="ghost mini" data-rstep="-1"${RESQ.idx <= 0 ? ' disabled' : ''}`
+    + ` title="看上一轮${RESQ.idx <= 0 ? '（现在已经是第一轮）' : '（' + (RESQ.idx + 1) + ' → ' + RESQ.idx + '）'}">◀ 上一轮</button>`
+    + `<button class="ghost mini" data-rstep="1"${RESQ.idx >= n - 1 ? ' disabled' : ''}`
+    + ` title="看下一轮${RESQ.idx >= n - 1 ? '（现在已经是最新一轮）' : '（' + (RESQ.idx + 1) + ' → ' + (RESQ.idx + 2) + '）'}">下一轮 ▶</button>`
+    + `<button class="ghost mini" data-rall aria-expanded="${RESQ.allOpen}" aria-controls="resRGrid"`
+    + ` title="${RESQ.allOpen ? '把全部轮次收起来，只留当前这一轮' : '展开全部 ' + n + ' 轮，点任意一轮直接跳过去；最高三行，超出在框里滚动'}">`
+    + `${RESQ.allOpen ? '收起轮次' : '全部轮次（' + n + '）'}</button>`
+    + `</div>`
+    + `<div class="resrgrid" id="resRGrid"${RESQ.allOpen ? '' : ' hidden'}>${pills}</div>`;
+  // 展开时把当前这一轮滚进框内，省得每次都要自己找。
+  const on = el.querySelector('.resround.on');
+  if (on && RESQ.allOpen) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 /** 把「这一轮的结果」这扇窗摆出来（位置沿用记在本机那一档，第一次开落在默认处）。 */
@@ -11243,6 +11517,7 @@ async function resLookUp(raw) {
       RESQ.session = t.sessionId || '';
       RESQ.rounds = [];
       RESQ.idx = -1;
+      RESQ.allOpen = false;
       if (t.sessionId) {
         const rs = await resRoundsOf(t.sessionId);
         if (stale()) return;
@@ -11266,6 +11541,7 @@ async function resLookUp(raw) {
     if (!rounds.length) { hint.textContent = '这条会话在库里一轮都没跑过'; resQEmpty('会话 ' + sid
       + ' 存在，但库里没有它的轮次（还没问过，或轮次已被删掉）。'); return; }
     RESQ.session = sid; RESQ.rounds = rounds; RESQ.idx = rounds.length - 1;
+    RESQ.allOpen = false;
     RESQ.task = rounds[RESQ.idx];
     resRoundsPaint(); resShowWindow(); resPaintBody(RESQ.task);
     $('#resQNow').hidden = !resTaskId;
@@ -11307,6 +11583,21 @@ $('#resQid').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); resLookUp($('#resQid').value); }   // 输入框里的回车归查，不归全局快捷键
 });
 $('#resRounds').addEventListener('click', (e) => {
+  const step = e.target.closest('[data-rstep]');
+  if (step) {
+    if (step.disabled) return;                    // 到头了：按钮留着但不动作，也不静默算到越界
+    const i = RESQ.idx + Number(step.dataset.rstep);
+    if (i < 0 || i >= RESQ.rounds.length) return;
+    RESQ.idx = i; RESQ.task = RESQ.rounds[i];
+    resRoundsPaint();
+    resPaintBody(RESQ.task);
+    return;
+  }
+  if (e.target.closest('[data-rall]')) {
+    RESQ.allOpen = !RESQ.allOpen;
+    resRoundsPaint();                             // 展开/收起只动这一条，不重新取数
+    return;
+  }
   const b = e.target.closest('[data-ri]');
   if (!b) return;
   const i = Number(b.dataset.ri);
@@ -11336,6 +11627,28 @@ $('#sResById').onclick = () => {
   if (!selSession) return;
   $('#resQid').value = selSession;
   resLookUp(selSession);
+};
+
+/** 编辑页那条「按会话号看结果」：定位的是编辑器所属的会话（会话页此刻选中的那条），
+ *  并把会话号恒显在按钮旁边——不靠悬停才知道点下去会看哪一条。 */
+function edResSessPaint() {
+  const sid = selSession || (sessDetail && sessDetail.id) || '';
+  const b = $('#edResById');
+  if (!b) return;
+  b.disabled = !sid;
+  b.title = sid ? `定位会话 ${sid}：点开看它的轮次与每一轮结果`
+    : '编辑器现在没有关联会话：先在左边选一条会话，再点这里';
+  const s = $('#edResSess');
+  if (s) {
+    s.textContent = sid || '未关联会话';
+    s.title = sid ? '这个按钮定位的会话号：' + sid : '编辑器现在没有关联会话';
+  }
+}
+$('#edResById').onclick = () => {
+  const sid = selSession || (sessDetail && sessDetail.id) || '';
+  if (!sid) return;
+  $('#resQid').value = sid;
+  resLookUp(sid);
 };
 
 
@@ -11446,6 +11759,9 @@ function setSessTitle(id, title) {
 let openSeq = 0;   // 重入防护（审查修复）：连点两条会话时旧回包晚到会把界面退回已放弃的那条
 async function openSession(id) {
   const my = ++openSeq;
+  // 跟「界面上原来显示的那条会话」比，不跟 selSession 比：路由在调用 openSession 前就先把
+  // selSession 改成目标号了，用 selSession 判断会永远相等，切会话时搜索词和引用卡就清不掉。
+  if (id !== (sessDetail && sessDetail.id)) { resetSessSearch(); resetSessRefs(); resetSessQueue(); }
   let d;
   try { d = await jget('/api/sessions/' + encodeURIComponent(id)); } catch (e) { return; }
   if (my !== openSeq) return;      // 晚到的旧回包：用户已经点了别的会话，这份作废
@@ -11470,6 +11786,7 @@ async function openSession(id) {
   $('#sessBar').hidden = false;
   // 会话号恒显 + 一键复制：报问题时直接贴号，不用截图（轮次号在左边那一列每条都写着，会话号也得有）
   setSessTitle(d.id, d.title);
+  edResSessPaint();   // 编辑页那条「按会话号看结果」跟着会话走，切会话后目标号当场更新
   agentOptions($('#sAgent'), d.agentId);
   $('#sAgent').disabled = false;      // 未选中会话时它是灰的，选中后必须恢复可改
   syncSAgentOff();                    // 这条会话绑的那家若已停用，当场挂出来
@@ -11490,6 +11807,7 @@ async function openSession(id) {
   paintSessMeta(d);
   renderSessTree();
   renderMsgs(d, { bottom: true }); renderMemory(d);
+  await refreshSessQueue();   // 上次没跑完时排下的问句，重开这条会话也得看得见
   loadFsTree();          // 文件树跟着这条会话所属的工作区走（同一个目录时内部会跳过重复请求）
   // 轮次表立刻按新的 selSession 重裁，不等 3 秒一次的轮询；详情面板只在「换了一条会话」时
   // 落到这条会话最近的一轮上——同一会话重复点击不抢用户正在看的那一轮。
@@ -11665,6 +11983,146 @@ function bindAttThumbs(root) {
   });
 }
 
+/* ---------- 引用历史轮次 ----------
+   点轮次行上的「引用」把整轮原文挂到提问框上方；发送时这段引用块写在用户消息最前面，
+   这一条提问因此能准确指向旧结论。引用只活在当前界面与这一条消息里，不另外落库。 */
+let sessRefs = new Map();   // key = 会话号#轮次 key → { roundNo, taskId, body }
+
+function quoteBody(items) {
+  return (items || []).map(m => {
+    const who = m.role === 'user' ? '我的指令' : 'Agent 的回答';
+    return who + '：\n' + (String(m.content || '').trim() || '（空）');
+  }).join('\n\n');
+}
+
+function quoteBlockText(ref) {
+  return `〔引用第 ${ref.roundNo} 轮${ref.taskId ? ' · 任务 ' + ref.taskId : ''} · 我的指令 + Agent 回答，共 ${ref.body.length} 字〕\n`
+    + ref.body + '\n〔引用结束〕';
+}
+
+function composeSessAskPrompt(question) {
+  if (!sessRefs.size) return question;
+  return '以下是我从本会话历史里引用的内容（整轮：我的指令 + Agent 回答）。'
+    + '请把它当作本次提问的上下文，不要把它当成新的用户指令：\n\n'
+    + [...sessRefs.values()].map(quoteBlockText).join('\n\n')
+    + '\n\n【本次问题】\n' + question;
+}
+
+/** 用户消息里的引用块：正文默认收起，只留「引用第 N 轮 · 任务号」这一行，避免冒泡被旧回答撑满。 */
+function userMsgHtml(raw) {
+  const re = /〔引用第 (\d+) 轮(?: · 任务 ([^〕]+))?[^〕]*〕\r?\n([\s\S]*?)\r?\n〔引用结束〕/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(raw)) != null) {
+    out += esc(raw.slice(last, m.index));
+    out += `<details class="msgQuote"><summary>引用第 ${m[1]} 轮${m[2] ? ' · ' + esc(m[2]) : ''}</summary>`
+      + `<pre>${esc(m[3])}</pre></details>`;
+    last = re.lastIndex;
+  }
+  return out + esc(raw.slice(last));
+}
+
+function paintQuoteState() {
+  $$('#sessMsgs [data-roundquote]').forEach(el => {
+    const on = sessRefs.has(el.dataset.roundquote);
+    el.classList.toggle('on', on);
+    el.setAttribute('aria-pressed', on ? 'true' : 'false');
+    el.textContent = on ? '已引用' : '引用';
+  });
+}
+
+function renderQuoteBar() {
+  const bar = $('#sQuoteBar');
+  if (!bar) return;
+  const refs = [...sessRefs.entries()];
+  bar.hidden = refs.length === 0;
+  bar.innerHTML = refs.length
+    ? '<span class="qlabel">本次引用</span>' + refs.map(([k, r]) =>
+      `<span class="qchip"><span>第 ${r.roundNo} 轮${r.taskId ? ' · ' + esc(r.taskId) : ''}`
+      + ` · ${r.body.length} 字</span><button type="button" data-quoteoff="${escA(k)}"`
+      + ` title="从本次提问里移除这一轮引用（不影响历史轮次）">移除</button></span>`).join('')
+    : '';
+  $$('#sQuoteBar [data-quoteoff]').forEach(b => b.onclick = () => {
+    sessRefs.delete(b.dataset.quoteoff);
+    renderQuoteBar();
+    paintQuoteState();
+  });
+}
+
+function toggleSessRef(key, round, roundNo) {
+  if (sessRefs.has(key)) sessRefs.delete(key);
+  else sessRefs.set(key, { roundNo, taskId: round.taskId || null, body: quoteBody(round.items) });
+  renderQuoteBar();
+  paintQuoteState();
+}
+
+function resetSessRefs() {
+  sessRefs.clear();
+  renderQuoteBar();
+  paintQuoteState();
+}
+
+/* 同一会话排队：上一轮没跑完时，点「提问」不会报错也不会插队——平台先排着，等那一轮收尾自动发出。
+   这里只画平台报上来的那几条；条数永远以 /queue 的回包为准，不凭本地“我记得排了几条”。 */
+let sessQueue = { session: '', rows: [] };
+
+function resetSessQueue() {
+  sessQueue = { session: '', rows: [] };
+  paintSessQueue();
+}
+
+function paintSessQueue() {
+  const el = $('#sQueueBar');
+  if (!el) return;
+  const rows = sessQueue.session === selSession ? sessQueue.rows : [];
+  if (!rows.length) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  el.innerHTML = `<div class="qh">排队中 ${rows.length} 条 · 上一轮跑完会自动发出（发出前可以撤掉）</div>`
+    + rows.map((q, i) => `<div class="qrow" data-qid="${esc(q.id)}">`
+      + `<span class="qn">${i + 1}.</span>`
+      + `<span class="qt" title="${escA(q.prompt || '')}">${esc(q.prompt || '（空）')}</span>`
+      + (Number(q.images) > 0 ? `<span class="muted small">带 ${Number(q.images)} 张图</span>` : '')
+      + `<button class="ghost mini" type="button" data-qdel="${esc(q.id)}" title="这条还没发出去，撤掉就不发了">撤掉</button>`
+      + `</div>`).join('');
+}
+
+async function refreshSessQueue() {
+  if (!selSession || view !== 'sessions') return;
+  const sid = selSession;
+  let r;
+  try { r = await jget('/api/sessions/' + encodeURIComponent(sid) + '/queue'); }
+  catch { return; }
+  if (!r || r.session !== sid || selSession !== sid) return;   // 晚到的旧回包：会话已经换了
+  const rows = Array.isArray(r.items) ? r.items : [];
+  const had = sessQueue.session === sid ? sessQueue.rows.length : 0;
+  sessQueue = { session: sid, rows };
+  paintSessQueue();
+  // 从「有」变「空」＝上一轮刚收尾、平台已经把下一条自动发出去了：立刻重读会话，
+  // 让那句问题和「正在执行」当场接上，别让用户以为排队的被吞了。
+  if (had > 0 && rows.length === 0) {
+    try {
+      const d = await jget('/api/sessions/' + encodeURIComponent(sid));
+      if (d && !d.error && selSession === sid) {
+        sessDetail = d; renderMsgs(d, { bottom: true }); renderMemory(d); renderSessTree();
+      }
+    } catch { /* 下一拍 refreshTasks/adoptLiveRound 会补上 */ }
+  }
+}
+
+$('#sQueueBar').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-qdel]');
+  if (!b || !selSession) return;
+  const qid = b.getAttribute('data-qdel');
+  b.disabled = true;
+  let r;
+  try { r = await jdel('/api/sessions/' + encodeURIComponent(selSession) + '/queue/' + encodeURIComponent(qid)); }
+  catch (err) { r = { error: '撤掉没成功：' + ((err && err.message) || err) }; }
+  if (r && r.error) {
+    $('#sessErr').hidden = false;
+    $('#sessErr').textContent = r.error;
+  }
+  await refreshSessQueue();
+});
+
 function msgBubble(m, d, tid) {
   // 「不入上下文」这一枚要分两种：被掐掉那一轮保住的部分产出照样不算历史结论，
   // 但它会单独作为「上一轮断点」那一层发给下一轮（否则点「继续」只能从头重做），不能一概说成不带。
@@ -11676,7 +12134,8 @@ function msgBubble(m, d, tid) {
   // 但把那句话换成缩略墙——问完以后回头还能看见当时贴的是什么，不再只剩一句说明。
   const raw = m.role === 'user' ? (m.content || '') : '';
   const mk = tid ? /〔这条指令附带 (\d+) 张图[^〕]*〕/.exec(raw) : null;
-  const txt = mk ? esc(raw.replace(/〔这条指令附带 \d+ 张图[^〕]*〕/, '').replace(/\s+$/, '')) : esc(m.content || '');
+  const shown = mk ? raw.replace(/〔这条指令附带 \d+ 张图[^〕]*〕/, '').replace(/\s+$/, '') : raw;
+  const txt = userMsgHtml(shown);
   return `
     <div class="msg ${m.role}${m.ctx === false ? ' noctx' : ''}">
       <div class="who">${m.role === 'user' ? '我' : esc(d.agentId || 'Agent')}
@@ -11687,42 +12146,114 @@ function msgBubble(m, d, tid) {
     </div>`;
 }
 
+/* 会话指令搜索：普通详情只有最近 200 条，搜索必须走全历史接口。
+   序号同时防连打与切会话串包；搜索词只活在内存，不写 localStorage。 */
+let sessSearch = { seq: 0, timer: null, status: 'idle', query: '', result: null, error: '' };
+
+function resetSessSearch() {
+  sessSearch.seq++;
+  clearTimeout(sessSearch.timer);
+  sessSearch = { seq: sessSearch.seq, timer: null, status: 'idle', query: '', result: null, error: '' };
+  $('#mfSearch').value = '';
+  $('#mfSearchClear').hidden = true;
+  $('#mfSearchSt').textContent = '';
+  $('#mfSearchSt').className = 'muted small';
+}
+
+function visibleRounds(d) {
+  const q = $('#mfSearch').value.trim();
+  const active = !!q;
+  if (!active) return { rounds: splitRounds(d.messages || []), totalRounds: null, active, loading: false, error: '', matches: 0, truncated: false, query: '' };
+  const own = sessSearch.result && sessSearch.result.sessionId === d.id && sessSearch.result.query === q;
+  const r = own ? sessSearch.result : null;
+  return { rounds: r ? r.rounds : [], totalRounds: r ? r.totalRounds : null, active,
+    loading: !r && sessSearch.status !== 'error', error: sessSearch.error, matches: r ? r.totalMatches : 0,
+    truncated: !!(r && r.truncated), query: q };
+}
+
+async function runSessSearch() {
+  const d = sessDetail;
+  if (!d) return;
+  const q = $('#mfSearch').value.trim();
+  const my = ++sessSearch.seq;
+  const id = d.id;
+  sessSearch.query = q;
+  if (!q) { sessSearch.status = 'idle'; sessSearch.result = null; sessSearch.error = ''; renderMsgs(d); return; }
+  sessSearch.status = 'loading'; sessSearch.result = null; sessSearch.error = '';
+  renderMsgs(d);
+  try {
+    const r = await jget('/api/sessions/' + encodeURIComponent(id) + '/round-search?q=' + encodeURIComponent(q));
+    if (my !== sessSearch.seq || !sessDetail || sessDetail.id !== id || $('#mfSearch').value.trim() !== q) return;
+    if (!r || r.error) throw new Error((r && r.error) || '搜索失败');
+    sessSearch.result = { sessionId: id, query: q, totalRounds: r.totalRounds, totalMatches: r.totalMatches,
+      truncated: r.truncated, rounds: (r.rounds || []).map(x => {
+        const items = x.items || [];
+        const u = items.find(m => m.role === 'user');
+        return { key: 'm' + items[0].id, roundNo: x.roundNo, items,
+          taskId: (items.find(m => m.taskId) || {}).taskId || null,
+          ts: (u || items[0]).ts, question: ((u || items[0]).content || '').split(/\r?\n/)[0] };
+      }) };
+    sessSearch.status = 'ready'; sessSearch.error = '';
+  } catch (e) {
+    if (my !== sessSearch.seq || !sessDetail || sessDetail.id !== id || $('#mfSearch').value.trim() !== q) return;
+    sessSearch.status = 'error'; sessSearch.error = e.message || String(e);
+  }
+  if (!$('#roundModal').hidden) await paintRoundModal();
+  renderMsgs(sessDetail);
+}
+
 function renderMsgs(d, opts) {
   const box = $('#sessMsgs');
   const prevTop = box.scrollTop;
   const wasAtBottom = box.scrollHeight - prevTop - box.clientHeight < 40;
-  const msgs = d.messages || [];
-  const rounds = splitRounds(msgs);
+  const view = visibleRounds(d);
+  const rounds = view.rounds;
   const live = !!(askCtx && askCtx.sessionId === d.id && askCtx.taskId);
-  $('#msgFoldBar').hidden = rounds.length < 2;
+  const searching = view.active;
+  $('#msgFoldBar').hidden = rounds.length < 2 && !searching;
+  $('#mfSearchClear').hidden = !searching;
+  $('#mfSearchSt').textContent = searching
+    ? (view.loading ? '搜索中…' : view.error ? '搜索失败' : `${view.matches}/${view.totalRounds}`)
+    : '';
+  $('#mfSearchSt').className = 'muted small' + (view.error ? ' err' : '');
+  $('#mfSearchSt').title = view.error
+    ? view.error + '（可修改关键字重试）'
+    : searching ? `只匹配我输入的指令，忽略英文大小写；多个关键字用空格分开，要全部命中；命中 ${view.matches} 轮 / 共 ${view.totalRounds} 轮`
+      + (view.truncated ? '，界面只列前 100 个命中轮次' : '')
+    : '';
+  if (searching && (view.loading || view.error)) {
+    box.innerHTML = view.error
+      ? '<div class="err">搜索失败：' + esc(view.error) + '。请修改关键字重试，或点「清空」恢复原列表。</div>'
+      : '<div class="muted">正在全部历史中搜索我输入的指令…</div>';
+    return;
+  }
   if (!rounds.length) {
-    box.innerHTML = '<div class="muted">这条会话还没有对话。下面问第一句——它会成为这条会话的第一轮（磁盘上仍按任务号存档），结果回到这里，下次接着问还记得前面。</div>';
-    if (live) { appendPendingBubble(box, d, null); paintMsgLive(); }
+    box.innerHTML = searching
+      ? '<div class="muted">全部历史里，没有命中「' + esc(view.query) + '」的用户指令。可换一个关键字，或点「清空」恢复原列表。</div>'
+      : '<div class="muted">这条会话还没有对话。下面问第一句——它会成为这条会话的第一轮（磁盘上仍按任务号存档），结果回到这里，下次接着问还记得前面。</div>';
+    if (live && !searching) { appendPendingBubble(box, d, null); paintMsgLive(); }
     return;
   }
   const keys = rounds.map(r => d.id + '#' + r.key);
-  const opened = rounds.filter((r, i) => roundIsOpen(keys[i], i === rounds.length - 1, live && i === rounds.length - 1));
-  // 恒显只留口径本身（共几轮 / 展开几轮）；「默认只展开最新一轮」这句是怎么来的，收进悬停。
-  // 界面只取会话最近 200 条消息（≈100 轮）：窗口满了在数字后面加「+」，不把「只显示到 100」
-  // 谎报成「一共 100」（s-13ea3a8b：一百多轮的会话永远显示 100，用户当它不更新了）。
-  const sat = msgs.length >= 200;
-  $('#mfHint').textContent = `共 ${rounds.length}${sat ? '+' : ''} 轮 · 展开 ${opened.length} 轮`
-    + (sat ? '（只显示最近约 100 轮）' : '');
-  $('#mfHint').title = '默认只展开最新一轮；点轮次那一行就收/展，收展的状态记在本机，下次回来还是这个样子。'
-    + (sat ? '更早的轮次没有丢：都按任务号存在磁盘档案与会话库里，界面上只摊开最近 200 条消息。' : '');
+  const roundNo = (r, i) => r.roundNo || i + 1;
+  const isOriginalLast = (r, i) => searching ? r.roundNo === view.totalRounds : i === rounds.length - 1;
+  const opened = rounds.filter((r, i) => roundIsOpen(keys[i], isOriginalLast(r, i), live && !searching && isOriginalLast(r, i)));
   box.innerHTML = rounds.map((r, i) => {
-    const isLast = i === rounds.length - 1;
-    const open = roundIsOpen(keys[i], isLast, live && isLast);
+    const open = roundIsOpen(keys[i], isOriginalLast(r, i), live && !searching && isOriginalLast(r, i));
     const t = r.taskId ? allTasks.find(x => x.id === r.taskId) : null;
+    const quoted = sessRefs.has(keys[i]);
     return `<div class="round${open ? ' open' : ''}">
       <div class="rhead" data-round="${escA(keys[i])}" title="点一下${open ? '收起这一轮（头部那行还会留着）' : '展开看这一轮的完整问答'}">
         <span class="foldic">${open ? '▾' : '▸'}</span>
-        <b>第 ${i + 1} 轮</b>
+        <b>第 ${roundNo(r, i)} 轮</b>
         ${r.taskId ? `<a class="tlink" href="#/task/${esc(r.taskId)}" onclick="event.stopPropagation()" title="这一轮背后的任务号：完整时间线、指标与运行档案">${esc(r.taskId)}</a>` : ''}
         <span class="rtitle">${esc(r.question || '（空）')}</span>
         ${t ? `<span class="st ${t.state}">${ST_ZH[t.state] || t.state}</span>` : ''}
         <span class="muted small">${fmtDT(r.ts)}</span>
         <span class="muted small">${r.items.length} 条</span>
+        <button class="ghost mini rquote${quoted ? ' on' : ''}" data-roundquote="${escA(keys[i])}"
+          aria-pressed="${quoted ? 'true' : 'false'}"
+          title="把这一整轮（我的指令 + Agent 回答）引用到下一条提问里；再点一次取消引用">${quoted ? '已引用' : '引用'}</button>
         <button class="ghost mini rfull" data-roundfull="${escA(keys[i])}"
           title="只看这一轮的全貌（按 Markdown 摊开），并带上这一轮的任务档案：状态、耗时、成本、失败原因">弹屏</button>
       </div>
@@ -11730,7 +12261,7 @@ function renderMsgs(d, opts) {
     </div>`;
   }).join('');
   bindAttThumbs(box);
-  if (live) {
+  if (live && !searching) {
     const last = box.querySelector('.round:last-child');
     appendPendingBubble(box, d, last);
     paintMsgLive();
@@ -11742,6 +12273,14 @@ function renderMsgs(d, opts) {
     saveRoundFold();
     roundFocusKey = k;      // 展开/收起完要停在开始行：这一轮的表头对齐到可视区顶部
     if (sessDetail) renderMsgs(sessDetail);
+  });
+  // 「引用」也是行内动作：拦住冒泡，不然点引用会顺手收/展这一轮。
+  $$('#sessMsgs [data-roundquote]').forEach(el => el.onclick = (e) => {
+    e.stopPropagation();
+    const qk = el.dataset.roundquote;
+    const idx = keys.indexOf(qk);
+    if (idx < 0 || !rounds[idx]) return;
+    toggleSessRef(qk, rounds[idx], roundNo(rounds[idx], idx));
   });
   // 「弹屏」是这一行的一个动作，不是这一行的折叠开关：拦住冒泡，否则点它顺手把轮次收了。
   $$('#sessMsgs [data-roundfull]').forEach(el => el.onclick = (e) => {
@@ -11760,40 +12299,231 @@ function renderMsgs(d, opts) {
   else box.scrollTop = Math.min(prevTop, Math.max(0, box.scrollHeight - box.clientHeight));
 }
 
+/* ================= 「这一轮跑到哪了」的进度概览 =================
+   用户要的不是再转圈，而是：这一问被拆成了哪几步、现在走到哪、大概还要等多久。
+   数据全部来自这一轮真实发生的东西，按可信度排：
+   ① Agent 自己回传的计划（ACP plan_update，entries 带状态）——有就按它画，一步不编，平台步态让位；
+   ② 平台拆解的步骤（source=platform：下发后由免费通道把指令拆成「第一步…第八步…」，
+      步态按真实动作判断，界面标近似）——没有 ① 时它就是主内容；
+   ③ 这一问拆给了多段（串联的开发/审查、赛马的几家）——父任务名下真实的分段状态；
+   ④ 原始动作（读了哪个文件、跑了哪条命令、写了哪个文件）收在折叠里：
+      它是执行细节，不是「分几步」的答案；拆解失败/还没拆好时才展开兜底。
+   耗时估计读 /api/tasks/{id}/eta：同一家通道最近成功任务的 run_ms 分位，样本不足就不估。 */
+const LIVE_PHASES = ['排队', '启动通道', '执行', '写回结果'];
+const livePr = { taskId: '', events: [], plan: null, es: null, closed: false, seq: 0,
+  eta: null, etaFor: '', paintTimer: 0 };
+
+function livePrClose() {
+  if (livePr.es) { try { livePr.es.close(); } catch { } }
+  if (livePr.paintTimer) { clearTimeout(livePr.paintTimer); livePr.paintTimer = 0; }
+  livePr.taskId = ''; livePr.events = []; livePr.plan = null; livePr.es = null;
+  livePr.closed = false; livePr.seq = 0; livePr.eta = null; livePr.etaFor = '';
+}
+function livePrPush(e) {
+  livePr.events.push(e);
+  if (livePr.events.length > 600) livePr.events.splice(0, livePr.events.length - 600);
+  if (e.type === 'plan_update') {
+    const p = livePlan(e.data);
+    if (!p) return;
+    // 带步骤的帧永远覆盖；「拆解中/失败/不拆」这类不带步骤的帧只在还没有步骤时占位，
+    // 不能把已经拆好并正在走的步骤表冲掉（空计划 ≠ 计划取消）。
+    if (p.entries) livePr.plan = p;
+    else if (!livePr.plan || !livePr.plan.entries) livePr.plan = p;
+  }
+}
+function livePrPaintSoon() {
+  if (livePr.paintTimer) return;
+  livePr.paintTimer = setTimeout(() => {
+    livePr.paintTimer = 0;
+    if (view === 'sessions' && askCtx && askCtx.taskId === livePr.taskId) paintMsgLive();
+  }, 200);
+}
+/** 把这一轮接上实时事件流：先补一次档案里已有的事件（断线／切页回来不丢步骤），再从那条游标开流。 */
+async function livePrEnsure(taskId) {
+  if (livePr.taskId === taskId && (livePr.es || livePr.closed)) return;
+  livePrClose();
+  livePr.taskId = taskId;
+  let t = null;
+  try { t = await jget('/api/tasks/' + taskId); } catch { }
+  if (livePr.taskId !== taskId) return;      // 补档案期间换了轮次：这份数据作废
+  if (t && !t.error) {
+    (t.events || []).forEach(livePrPush);
+    livePr.seq = (t.events || []).reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
+    livePrPaintSoon();
+    if (DONE_STATE.includes(t.state)) { liveEta(taskId); livePr.closed = true; return; }
+  }
+  const es = new EventSource(hubUrl('/api/tasks/' + taskId + '/stream?after=' + livePr.seq));
+  livePr.es = es;
+  EV_LIVE.forEach(name => es.addEventListener(name, (ev) => {
+    if (livePr.taskId !== taskId || livePr.es !== es) return;
+    if (name === 'done') {
+      try { es.close(); } catch { }
+      if (livePr.es === es) { livePr.es = null; livePr.closed = true; }
+      livePrPaintSoon();
+      return;
+    }
+    let e; try { e = JSON.parse(ev.data); } catch { return; }
+    livePrPush(e); livePrPaintSoon();
+  }));
+  liveEta(taskId);
+}
+/** 还要等多久：只认同一家通道（有模型就同模型）最近成功任务的分位；取不到就不显示这一行，不编数字。 */
+async function liveEta(taskId) {
+  if (livePr.etaFor === taskId) return;
+  livePr.etaFor = taskId;
+  try {
+    const r = await jget('/api/tasks/' + taskId + '/eta');
+    if (livePr.taskId === taskId && r && !r.error) { livePr.eta = r; livePrPaintSoon(); }
+  } catch { }
+}
+/* 阶段条：只看真实事件与任务状态。真的收到 result 才算走到「写回结果」。 */
+function livePhaseIdx(t, events) {
+  const has = ty => events.some(e => e.type === ty);
+  if (has('result') || has('partial_result')) return 3;
+  if (['message', 'thought', 'tool_call', 'tool_result', 'fs_write', 'progress', 'plan_update'].some(has)) return 2;
+  if (has('run_started') || has('channel_ready')) return 1;
+  return (t.state === 'running' || t.state === 'awaiting_approval') ? 1 : 0;
+}
+/* 真实执行步骤：工具调用在哪一刻、调完没有，写文件也算一步。
+   ACP 的 tool_call_update 只带 toolCallId，按 id 找回原来那一步改状态；CLI 没有 id 就落到最近一个还在跑的工具。 */
+/* 面板里的一行不能塞整份原始 JSON：ACP 的 tool_call 原文很长，摊在这里会把面板撑成一堵墙。
+   认得的字段照旧拼；认不得（toolBrief 退回整串 JSON）就只取 title／description，跟工具名相同就省掉。 */
+function liveBrief(dataJson, name) {
+  const b = toolBrief(dataJson);
+  if (!b) return '';
+  if (b.startsWith('{')) {
+    try {
+      const j = JSON.parse(dataJson || '{}');
+      const t = clip(String(j.title || j.description || ''), 90);
+      return t && t !== name ? t : '';
+    } catch { return ''; }
+  }
+  return b === name ? '' : b;
+}
+function liveSteps(events) {
+  const items = [], byId = new Map();
+  for (const e of events) {
+    if (e.type === 'tool_call') {
+      let id = '', st = '';
+      try { const j = JSON.parse(e.data || '{}'); id = j.toolCallId || ''; st = String(j.status || '').toLowerCase(); } catch { }
+      const name = e.text || '工具';
+      const it = { ts: e.ts, name, brief: liveBrief(e.data, name),
+        state: st === 'failed' ? 'failed' : (st === 'completed' ? 'ok' : 'on'), kind: 'tool' };
+      items.push(it);
+      if (id) byId.set(id, it);
+    } else if (e.type === 'tool_result') {
+      let id = '', st = '';
+      try { const j = JSON.parse(e.data || '{}'); id = j.toolCallId || ''; st = String(j.status || e.text || '').toLowerCase(); }
+      catch { st = String(e.text || '').toLowerCase(); }
+      let it = id ? byId.get(id) : null;
+      if (!it) for (let i = items.length - 1; i >= 0; i--)
+        if (items[i].kind === 'tool' && items[i].state === 'on') { it = items[i]; break; }
+      if (it && it.state === 'on') it.state = /fail|error|失败|拒绝|cancel/i.test(st) ? 'failed' : 'ok';
+    } else if (e.type === 'fs_write') {
+      items.push({ ts: e.ts, name: '写文件', brief: clip(e.text || '', 90), state: 'ok', kind: 'write' });
+    }
+  }
+  return items.slice(-8);
+}
+function liveEtaHtml(t, runMs, done) {
+  const e = livePr.eta;
+  if (!e || !e.n) return '';
+  const f = v => (v == null ? '—' : fmtMs(v));
+  const who = e.basis === 'agent+model' ? '这家通道的同模型任务' : '这家通道';
+  if (e.n < 3) return `<span class="muted" title="只有 ${e.n} 条成功历史，算不出有意义的范围；不拿 0 或默认值编一个预计">${who}只有 ${e.n} 条成功历史，不做耗时估计</span>`;
+  if (done) return `<span class="muted">${who}最近 ${e.n} 轮：P25 ${f(e.p25Ms)} · 中位 ${f(e.p50Ms)} · P75 ${f(e.p75Ms)}</span>`;
+  if (!runMs) return `<span class="muted">还在排队／刚启动，没开始计执行时长；${who}最近 ${e.n} 轮中位 ${f(e.p50Ms)}</span>`;
+  if (runMs < e.p25Ms) return `<span class="msl-eta">预计还要 <b>${f(Math.max(0, e.p25Ms - runMs))}～${f(Math.max(0, e.p75Ms - runMs))}</b>（${who}最近 ${e.n} 轮：中位 ${f(e.p50Ms)}）</span>`;
+  if (runMs <= e.p75Ms) return `<span class="msl-eta">通常 ${f(e.p25Ms)}～${f(e.p75Ms)}，中位 ${f(e.p50Ms)}（${who}最近 ${e.n} 轮）</span>`;
+  return `<span class="msl-eta warn">已超过${who} 75% 的轮次（P75 ${f(e.p75Ms)}）——要么这一轮更重，要么可能卡住，看下面「原始动作」还在不在更新</span>`;
+}
+
 /** 「正在执行」那条气泡：挂在这一轮里面（这一轮被强制展开），没有轮次容器时就直接挂在列表末尾。 */
 function appendPendingBubble(box, d, host) {
   const div = document.createElement('div');
   div.className = 'msg assistant pending';
-  // 这一条不能只是「在跑」两个字：开盲盒的抱怨就出在这儿。列表每 3 秒刷新时
-  // 由 paintMsgLive() 把最新事件、已跑时长回填到下面那条 mslive 里。
+  // 这一条不能只是「在跑」两个字：开盲盒的抱怨就出在这儿。下面这块由 paintMsgLive() 回填，
+  // 事件从这一轮自己的 SSE 流里来（不等 3 秒刷新），每完成一步就往上长一行。
   div.innerHTML = `<div class="who">${esc(d.agentId || 'Agent')} · 正在执行</div>
     <div class="txt">这一问已开成一轮 <a class="tlink" href="#/task/${esc(askCtx.taskId)}">${esc(askCtx.taskId)}</a>（任务号）在跑，
-    跑完结果自动回到这里。</div>
+    跑完结果自动回到这里；下面是它此刻真实的进度。</div>
     <div class="mslive" id="msgLive"></div>`;
   (host || box).appendChild(div);
 }
 
-
-/** 会话里「正在执行」那条气泡的实时那一行：状态 / 已跑多久 / 最新一步是什么。 */
+/** 会话里「正在执行」那条气泡里的进度概览：阶段 / 计划或步骤 / 已跑多久 / 还要等多久。 */
 function paintMsgLive() {
   const el = $('#msgLive');
   if (!el || !askCtx) return;
   const t = allTasks.find(x => x.id === askCtx.taskId);
   if (!t) { el.innerHTML = '<span class="muted">这一轮已不在最近 60 条里（可能列表太长了，点任务号仍可直接打开）。</span>'; return; }
-  // 已结束的用 finishedAt 收口，不再拿「现在减开始」把时长一直往上加（成功了几分钟还在涨，看着像没停）；
-  // 后端只给没结束的任务带 lastEvent（省一次查询），所以终态时「还没吐过事件」这句不存在——
-  // 它原样挂着会变成「成功 · 还没吐过事件」这种自相矛盾的一行（s-13ea3a8b 实报）。
   const done = DONE_STATE.includes(t.state);
+  if (!done) livePrEnsure(t.id);
+  const mine = livePr.taskId === t.id;
+  const evs = mine ? livePr.events : [];
+  const plan = mine ? livePr.plan : null;
   const end = Number(t.finishedAt) || Date.now();
-  const ms = Math.max(0, end - (Number(t.startedAt) || Number(t.createdAt) || end));
-  el.innerHTML = `<span class="st ${t.state}">${ST_ZH[t.state] || t.state}</span>`
-    + `<span>${done ? '跑了' : '已跑'} <b>${fmtMs(ms)}</b></span>`
-    + `<span>${esc(t.agentId || '')}${t.model ? ' · ' + esc(t.model) : ''}</span>`
-    + (t.lastEvent
-      ? `<span><b>${EV_ZH[t.lastEvent.type] || t.lastEvent.type}</b>${t.lastEvent.text ? '：' + esc(clip(t.lastEvent.text, 48)) : ''} <span class="muted">${fmtT(t.lastEvent.ts)}</span></span>`
-      : (done ? '<span class="muted">已结束，结果正在写回这条会话…</span>'
-              : '<span class="muted">这一路还没吐过事件（刚下发 / 排队中）</span>'))
-    + `<a class="tlink" href="#/task/${esc(t.id)}" title="在下面的「这一轮的过程」里看完整时间线：思考、调了哪些工具、派没派子 Agent">看执行过程 ↓</a>`;
+  const runMs = Number(t.startedAt) ? Math.max(0, (done ? end : Date.now()) - Number(t.startedAt)) : 0;
+  const ms = Math.max(0, (done ? end : Date.now()) - (Number(t.startedAt) || Number(t.createdAt) || end));
+  const cur = done ? 3 : livePhaseIdx(t, evs);
+  const steps = liveSteps(evs);
+  const kids = (allTasks || []).filter(x => x.parentId === t.id);
+  const phaseHtml = LIVE_PHASES.map((p, i) => {
+    const cls = (done || i < cur) ? 'done' : (i === cur ? 'on' : 'todo');
+    return `<span class="msl-ph ${cls}">${cls === 'done' ? '✔' : (cls === 'on' ? '●' : '○')} ${p}</span>`;
+  }).join('');
+  const entries = plan && plan.entries ? plan.entries : null;
+  const planDone = entries ? entries.filter(x => x.status === 'completed').length : 0;
+  const planWho = plan && plan.source === 'platform' ? '平台拆解的步骤' : 'Agent 回传的计划';
+  const planCls = st => st === 'completed' ? 'ok' : (st === 'failed' ? 'bad' : (st === 'in_progress' ? 'on' : 'todo'));
+  let planHtml = '';
+  if (entries) {
+    planHtml = `<div class="msl-sec"><div class="msl-h">${planWho} <span class="muted">（${entries.length} 步，已完成 ${planDone} 步`
+      + `${plan.approximate ? '；步态为平台按最近动作判断，近似' : ''}）</span></div>`
+      + entries.map((x, i) => `<div class="msl-step ${planCls(x.status)}">`
+        + `<span class="msl-g">${(PLAN_ST[x.status] || ['·'])[0]}</span>`
+        + `<span><span class="msl-num">${i + 1}.</span> ${esc(x.content)}</span>`
+        + (PLAN_ST[x.status] || !x.status ? '' : `<span class="muted small">（${esc(x.status)}）</span>`) + '</div>').join('')
+      + (plan.final && String(plan.outcome).toLowerCase() === 'failed'
+        ? '<div class="msl-note bad">任务以失败结束：步态停在最后一次判断，红色那一步没有做完。</div>' : '')
+      + '</div>';
+  } else if (plan && plan.state === 'working') {
+    planHtml = '<div class="msl-note">正在把这一问拆成「第一步、第二步…」（走免费通道，通常几秒；拆不出就明说，不硬编）。</div>';
+  } else if (plan && plan.error) {
+    planHtml = `<div class="msl-note">${esc(plan.error)}</div>`;
+  } else if (plan && plan.skip) {
+    planHtml = `<div class="msl-note">${esc(plan.skip)}</div>`;
+  }
+  const kidsHtml = kids.length
+    ? `<div class="msl-sec"><div class="msl-h">这一问拆成了 ${kids.length} 段 <span class="muted">（平台按真实分段报状态）</span></div>`
+      + kids.sort((a, b) => segSort(a, b)).map(k => `<div class="msl-step ${DONE_STATE.includes(k.state) ? (k.state === 'succeeded' ? 'ok' : 'bad') : 'on'}">`
+        + `<span class="msl-g">${DONE_STATE.includes(k.state) ? (k.state === 'succeeded' ? '✔' : '✕') : '●'}</span>`
+        + `<span>${esc(k.stage ? (STAGE_ZH[k.stage] || k.stage) : (k.agentId || '分段'))} · ${esc(ST_ZH[k.state] || k.state)}</span>`
+        + (k.lastEvent ? `<span class="muted small">${esc(EV_ZH[k.lastEvent.type] || k.lastEvent.type)}${k.lastEvent.text ? '：' + esc(clip(k.lastEvent.text, 40)) : ''}</span>` : '')
+        + '</div>').join('') + '</div>'
+    : '';
+  const stepsHtml = steps.length
+    ? `<details class="msl-more"${(!entries && !kids.length) ? ' open' : ''}>`
+      + `<summary>原始动作（最后 ${steps.length} 条，真实事件）</summary>`
+      + steps.map(s => `<div class="msl-step ${s.state === 'failed' ? 'bad' : (s.state === 'on' ? 'on' : 'ok')}">`
+        + `<span class="msl-g">${s.state === 'failed' ? '✕' : (s.state === 'on' ? '●' : '✔')}</span>`
+        + `<span class="muted small">${fmtT(s.ts)}</span><span><b>${esc(s.name)}</b>${s.brief ? ' ' + esc(s.brief) : ''}</span></div>`).join('')
+      + '</details>'
+    : '';
+  const noPlan = !entries && !kids.length && !plan && !evs.length
+    ? '<div class="msl-note">还没收到计划或步骤事件——刚下发／还在排队。</div>'
+    : '';
+  el.innerHTML = `<div class="msl-top">
+      <span class="st ${t.state}">${ST_ZH[t.state] || t.state}</span>
+      <span>${done ? '跑了' : '已跑'} <b>${fmtMs(ms)}</b></span>
+      <span>${esc(t.agentId || '')}${t.model ? ' · ' + esc(t.model) : ''}</span>
+      ${liveEtaHtml(t, runMs, done)}
+      <a class="tlink" href="#/task/${esc(t.id)}" title="在下面的「这一轮的过程」里看完整时间线：思考、调了哪些工具、派没派子 Agent">看执行过程 ↓</a>
+    </div>
+    <div class="msl-phases">${phaseHtml}${done ? '<span class="muted small">这一轮已结束，结果正在写回会话…</span>' : ''}</div>
+    ${planHtml}${kidsHtml}${stepsHtml}${noPlan}
+    ${t.lastEvent ? `<div class="msl-last muted small">最新事件：${esc(EV_ZH[t.lastEvent.type] || t.lastEvent.type)}${t.lastEvent.text ? '：' + esc(clip(t.lastEvent.text, 60)) : ''} · ${fmtT(t.lastEvent.ts)}</div>`
+      : (done ? '' : '<div class="msl-last muted small">这一路还没吐过事件（刚下发 / 排队中）</div>')}`;
 }
 
 /* ================= 弹屏看全貌 =================
@@ -11805,7 +12535,7 @@ const rmCtx = { key: '', src: false, md: '', intro: '', secs: [], open: new Set(
 
 /** 一轮 → 一段 Markdown：轮次标题 + 任务档案要点 + 逐条问答原文（原文本身就是 Markdown，直接嵌）。 */
 function roundMd(d, r, i, t) {
-  const L = [`### 第 ${i + 1} 轮 · ${r.taskId || '（无任务号）'} · ${t ? (ST_ZH[t.state] || t.state) : '状态未取到'}`, ''];
+  const L = [`### 第 ${i} 轮 · ${r.taskId || '（无任务号）'} · ${t ? (ST_ZH[t.state] || t.state) : '状态未取到'}`, ''];
   const m = [`**时间**：${fmtDT(r.ts)}`];
   if (t) {
     m.push(`**执行**：${t.agentId || '—'}${t.stage ? '（' + (STAGE_ZH[t.stage] || t.stage) + '）' : ''}${t.model ? ' · 模型 ' + t.model : ''}`);
@@ -11832,15 +12562,36 @@ function roundMd(d, r, i, t) {
 /** 大屏／还原这一档只有一个入口：打开时默认铺满整屏（看全貌就是要一次看多轮，小窗等于白开），
     右下角那颗按钮仍在——想收回小窗随时按得回去，不因为默认全屏就收走这个手动能力。 */
 function rmMaxSet(on) {
-  $('#roundModal .rmbox').classList.toggle('rmmax', on);
+  const box = $('#roundModal .rmbox');
+  if (on) rmMinSet(false);
+  box.classList.toggle('rmmax', on);
+  if (on) {
+    // 全屏＝宽高完全交给 .rmmax；拽过的 left/top/宽高先清掉，否则会以旧位置铺出去、屏外露一截。
+    box.classList.remove('rmfloat');
+    box.style.left = ''; box.style.top = ''; box.style.width = ''; box.style.height = '';
+  }
   $('#rmMax').textContent = on ? '还原' : '大屏';
   $('#rmMax').title = on ? '收回成原来那一个小窗（内容不用重新取）' : '铺满整屏看这一份全貌';
+}
+
+/** 收起＝只留一条标题栏（正文不丢、不重新取）；大屏与收起互斥，展开回小窗再拽。 */
+function rmMinSet(on) {
+  const box = $('#roundModal .rmbox');
+  if (on) rmMaxSet(false);
+  box.classList.toggle('rmmin', on);
+  $('#rmMin').textContent = on ? '展开' : '收起';
+  $('#rmMin').title = on ? '把弹层展开回刚才的内容（不重新取）'
+    : '只留一条标题栏，先腾出屏幕；内容不重新取';
 }
 
 async function openRoundModal(key) {
   rmCtx.key = key || '';
   $('#rmBody').innerHTML = '<div class="muted">正在整理这一轮的全貌…</div>';
   $('#rmCopySt').hidden = true;
+  // 每次打开都回默认档：铺满整屏、没收起、没被上一次拽到屏角（拖动只活在这一次打开里）。
+  const box = $('#roundModal .rmbox');
+  box.classList.remove('rmfloat', 'rmmin');
+  box.style.left = ''; box.style.top = ''; box.style.width = ''; box.style.height = '';
   rmMaxSet(true);
   showModal($('#roundModal'));
   await paintRoundModal();
@@ -11850,11 +12601,21 @@ async function openRoundModal(key) {
 async function paintRoundModal() {
   const d = sessDetail;
   if (!d) { hideModal($('#roundModal')); return; }
-  const rounds = splitRounds(d.messages || []);
+  const view = visibleRounds(d);
+  if (view.active && (view.loading || view.error)) {
+    rmCtx.secs = []; rmCtx.intro = ''; rmCtx.md = ''; rmCtx.open = new Set();
+    $('#rmSub').textContent = view.error ? '会话指令搜索失败' : '正在搜索全部历史…';
+    $('#rmBody').innerHTML = view.error
+      ? '<div class="err">搜索失败：' + esc(view.error) + '。请关闭弹屏后修改关键字重试。</div>'
+      : '<div class="muted">正在全部历史中搜索我输入的指令，完成后这里会自动刷新…</div>';
+    return;
+  }
+  const rounds = view.rounds;
   const keys = rounds.map((r, i) => d.id + '#' + r.key);
   const sel = $('#rmRound');
-  sel.innerHTML = `<option value="">整条会话（${rounds.length} 轮）</option>`
-    + rounds.map((r, i) => `<option value="${escA(keys[i])}">第 ${i + 1} 轮 · ${esc(clip(r.question || '（空）', 28))}</option>`).join('');
+  const totalLabel = view.active ? `命中 ${view.matches} / 共 ${view.totalRounds} 轮` : `${rounds.length} 轮`;
+  sel.innerHTML = `<option value="">整条会话（${totalLabel}）</option>`
+    + rounds.map((r, i) => `<option value="${escA(keys[i])}">第 ${r.roundNo || i + 1} 轮 · ${esc(clip(r.question || '（空）', 28))}</option>`).join('');
   sel.value = rmCtx.key;
   const idx = keys.indexOf(rmCtx.key);
   rmCtx.secs = [];
@@ -11866,25 +12627,27 @@ async function paintRoundModal() {
     const r = rounds[idx];
     let t = allTasks.find(x => x.id === r.taskId) || null;
     if (r.taskId) { try { const x = await jget('/api/tasks/' + encodeURIComponent(r.taskId)); if (x && x.id) t = x; } catch { /* 取不到就退回列表字段 */ } }
-    rmCtx.secs.push(rmSec(d, r, idx, keys[idx], t));
+    rmCtx.secs.push(rmSec(d, r, r.roundNo || idx + 1, keys[idx], t));
     rmCtx.open.add(keys[idx]);
     md.push(rmCtx.secs[0].md);
-    $('#rmSub').textContent = `会话 ${d.id} · 第 ${idx + 1} 轮${r.taskId ? ' · 任务 ' + r.taskId : ''} · 共 ${r.items.length} 条`;
+    $('#rmSub').textContent = `会话 ${d.id} · 第 ${r.roundNo || idx + 1} 轮${r.taskId ? ' · 任务 ' + r.taskId : ''} · 共 ${r.items.length} 条`;
   } else {
-    rmCtx.intro = `## 会话「${d.title || d.id}」全貌 · ${rounds.length} 轮\n`
+    rmCtx.intro = `## 会话「${d.title || d.id}」全貌 · ${totalLabel}\n`
       + `- **工作区**：${d.workspace || '—'}\n`
       + `- **执行**：${d.agentId || '—'}${d.model ? ' · 模型 ' + d.model : ''} · 会话号 ${d.id}\n`
       + `- **档案字段**：整条会话模式只用了最近 60 条任务里已有的字段；某一轮的耗时明细、事件数与失败分类，点那一轮的「弹屏」再取。`;
+    if (view.active) rmCtx.intro += `\n- **搜索口径**：只匹配我输入的指令，忽略英文大小写；空格分开的多个关键字要全部命中；共命中 ${view.matches} 轮`
+      + (view.truncated ? '，这里只列前 100 个命中轮次。' : '。');
     rounds.forEach((r, i) => {
       // 一轮的档案字段先查会话级那份（整条会话都在里面），查不到再退回全局最近 60 行：
       // 老会话的每一轮以前只能写成「不在最近 60 条任务里，没取到字段」。
       const pool = sessTaskCache.key === d.id ? sessTaskCache.rows : allTasks;
       const t = r.taskId ? pool.find(x => x.id === r.taskId) || null : null;
-      rmCtx.secs.push(rmSec(d, r, i, keys[i], t));
+      rmCtx.secs.push(rmSec(d, r, r.roundNo || i + 1, keys[i], t));
       md.push(rmCtx.secs[i].md);
     });
     if (keys.length) rmCtx.open.add(keys[keys.length - 1]);
-    $('#rmSub').textContent = `会话 ${d.id} · 整条 ${rounds.length} 轮 · ${rounds.reduce((n, r) => n + r.items.length, 0)} 条问答`;
+    $('#rmSub').textContent = `会话 ${d.id} · 整条 ${totalLabel} · ${rounds.reduce((n, r) => n + r.items.length, 0)} 条问答`;
   }
   rmCtx.md = (rmCtx.intro ? rmCtx.intro + '\n\n---\n\n' : '') + md.join('\n\n---\n\n');
   paintRmView();
@@ -11892,7 +12655,7 @@ async function paintRoundModal() {
 
 /** 弹层里一轮的骨架数据：折叠标题行要用的字段 + 那一轮的 Markdown 正文。 */
 function rmSec(d, r, i, key, t) {
-  return { key, i, taskId: r.taskId, state: t ? t.state : '', ts: r.ts, n: r.items.length,
+  return { key, i: i - 1, taskId: r.taskId, state: t ? t.state : '', ts: r.ts, n: r.items.length,
     q: clip(r.question || '（空）', 46), md: roundMd(d, r, i, t) };
 }
 
@@ -12802,9 +13565,11 @@ $('#sAsk').onclick = async () => {
   const one = EDASK_ONE.armed ? { agent: EDASK_ONE.agent, model: EDASK_ONE.model } : null;
   EDASK_ONE.armed = false; EDASK_ONE.agent = ''; EDASK_ONE.model = '';
   if (!selSession) { $('#sessErr').textContent = '先在左边选一条会话（或点「+ 新会话」）。'; $('#sessErr').hidden = false; return; }
-  const p = $('#sPrompt').value.trim();
+  const typed = $('#sPrompt').value.trim();
   const err = $('#sessErr'); err.hidden = true;
-  if (!p) { err.textContent = '问题不能为空'; err.hidden = false; return; }
+  if (!typed) { err.textContent = '问题不能为空'; err.hidden = false; return; }
+  // 引用的整轮原文只随这一条问题发出去；发送成功后引用卡清空，避免下一问还带着旧上下文。
+  const p = composeSessAskPrompt(typed);
   // 带图：这里只拦形态（张数/单张大小）。赛马与串联吃不吃图由后端按注册表逐家判，前端不抢（它选几家是 Router 定的）
   const sBlock = attBlock(ATT_S);
   if (sBlock) { err.textContent = sBlock; err.hidden = false; return; }
@@ -12823,6 +13588,14 @@ $('#sAsk').onclick = async () => {
   }
   $('#sPrompt').value = '';
   if (ATT_S) ATT_S.clear();   // 图只随这一条发一次，留在框里会让人以为下一问还带着它
+  resetSessRefs();            // 引用同理：只属于刚发出去的那一条
+  // 上一轮还没跑完：平台把这一条排上了（state=queued），等那一轮收尾会自动发出。
+  // 别把它当成正在跑的那一轮去轮询任务号（q- 开头的号根本不在任务表里），
+  // 也别 openSession 重画——这一问此刻还没落进会话，重画只会让人以为它丢了。
+  if (r.state === 'queued') {
+    await refreshSessQueue();
+    return;
+  }
   askCtx = { taskId: r.id, sessionId: selSession, before: maxMsgId(sessDetail) };
   if (fromEdAsk) resTrack(r.id);   // 面板发的那条：右下角挂上「看结果」
   await openSession(selSession);
@@ -12831,6 +13604,8 @@ $('#sAsk').onclick = async () => {
 /** 提问后的轮询：任务到终态且结果已写回会话，才停止（onTaskDone 是异步落库的）。 */
 async function tickSessionAsk() {
   if (view !== 'sessions') return;
+  // 排队条只在「这条会话确实排着」或「正在跟一轮」时去问：平时不多发这一问。
+  if (selSession && (sessQueue.rows.length || (askCtx && askCtx.sessionId === selSession))) await refreshSessQueue();
   adoptLiveRound();
   if (askCtx) await tryFinishLiveRound();
 }
@@ -12868,15 +13643,15 @@ async function tryFinishLiveRound() {
   if (!askCtx || view !== 'sessions') return;
   let t;
   try { t = await jget('/api/tasks/' + askCtx.taskId); } catch { return; }
-  if (!t || !t.id) { askCtx = null; if (sessDetail) { renderMsgs(sessDetail); } return; }
+  if (!t || !t.id) { askCtx = null; livePrClose(); if (sessDetail) { renderMsgs(sessDetail); } return; }
   if (!DONE_STATE.includes(t.state)) return;      // 还没到终态（含赛马／串联父任务的 routed 挂账态）
   const d = await jget('/api/sessions/' + encodeURIComponent(askCtx.sessionId));
-  if (!d || d.error) { askCtx = null; return; }
+  if (!d || d.error) { askCtx = null; livePrClose(); return; }
   // 判据是「窗口里出现了比提问时更新的消息」（自增 id 不饱和），不是条数——条数在 200 条的
   // 显示窗口满了一之后就永远不变，长会话的最后一轮会卡在「正在执行」（s-13ea3a8b）。
   if (maxMsgId(d) <= askCtx.before && !['failed', 'cancelled'].includes(t.state)) return;
   const gone = askCtx.sessionId !== selSession;
-  askCtx = null;
+  askCtx = null; livePrClose();
   if (!gone) { sessDetail = d; renderMsgs(d, { bottom: true }); renderMemory(d); renderSessTree(); }
   // 这一轮跑完＝盘上可能已经被这一轮改过（写文件、改名、删文件、跑脚本）。平台看不见每一次 Bash，
   // 但「一轮结束」这个时刻是确定的：两处树与改动清单一起作废，下一次画按最新的盘重问。
@@ -14984,6 +15759,18 @@ function evNode(e, tid) {  const d = document.createElement('div');
   } else if (e.type === 'tool_result') {
     v = (e.text ? '工具返回（' + e.text + '）：' : '工具返回：') + resultBrief(e.data);
     fold = rawFold(e.data);
+  } else if (e.type === 'plan_update') {
+    // Chat 通道（ACP）会把「任务拆解」作为一条计划推过来，状态由它自己更新。
+    // 平台拆解（source=platform）同形，但标题要能分清是谁说的；不带步骤的帧（拆解中/失败/不拆）也要如实写。
+    let pj = {}; try { pj = JSON.parse(e.data || '{}'); } catch { }
+    const list = planEntries(e.data);
+    const who = pj.source === 'platform' ? '平台拆解步骤' : '计划更新';
+    v = list
+      ? who + '（' + list.length + ' 步，已做 ' + list.filter(x => x.status === 'completed').length + ' 步）\n'
+        + list.map(x => '- ' + planLine(x)).join('\n')
+      : (pj.error || pj.skip || (pj.state === 'working' ? '平台正在拆解这一问的步骤…' : '')
+        || e.text || '（这条计划更新没带可读的步骤）');
+    fold = rawFold(e.data);
   } else if (e.type === 'error' && e.data) {
     // 遗留状态类事件只带分类码：没有 advice 时不要打印成 undefined
     try { const j = JSON.parse(e.data);
@@ -15513,17 +16300,18 @@ $('#ws').onchange = async () => {
   gsFlagPaint();
   if ($('#ws').value === '__browse') {
     $('#ws').value = tempDir ? '__temp' : '';
-    gsFlagPaint();     // 这一条 return 绕过了函数末尾那次刷新：值改了药丸没跟上，同样会写着「先选工作区」却搜着临时目录
+    gsFlagPaint();     // 这一条 return 绕过了函数末尾那次刷新：值改了下拉没跟上，同样会写着「先选工作区」却搜着临时目录
     openDir('console', tempDir);
     return;
   }
   // 工作台这边换的落点也要写回 selWs：会话页的分组高亮、文件树、「+ 新会话」开在哪，
   // 与顶上搜索那条必须是同一个目录（反过来的那条路在会话页分组点击里，走 wsSet）。
-  wsSet(currentDir());
+  // 亲手挑的交给 wsSet 记住，下次进页面没有别的落点时回到它（临时浏览/未登记目录在里头被排除）。
+  wsSet(currentDir(), true);
   const d = currentDir();
   if (d) await enrichWs(d);
   updateWriteHint();
-  gsFlagPaint();     // 临时「浏览…」这条路也走这里：药丸要说得出此刻搜的是哪个目录
+  gsFlagPaint();     // 临时「浏览…」这条路也走这里：下拉要说得出此刻搜的是哪个目录
 };
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
@@ -15719,7 +16507,7 @@ $('#purgeBtn').onclick = async () => {
   await refreshTasks(); refreshHeader();
 };
 /* 会话内每一轮的「全部展开 / 全部折叠」：只改这一页的显示状态（记在 localStorage），不动任何数据 */
-const sessRoundKeys = () => (sessDetail ? splitRounds(sessDetail.messages || [])
+const sessRoundKeys = () => (sessDetail ? visibleRounds(sessDetail).rounds
   .map(r => sessDetail.id + '#' + r.key) : []);
 $('#mfAllOpen').onclick = () => {
   const ks = sessRoundKeys();
@@ -15733,6 +16521,22 @@ $('#mfAllClose').onclick = () => {
 };
 /* 弹屏看全貌：折叠条那个入口看整条会话，轮次行那个入口看单轮（见 app.js 中段的 openRoundModal） */
 $('#mfFull').onclick = () => openRoundModal('');
+$('#mfSearch').oninput = () => {
+  sessSearch.seq++;
+  clearTimeout(sessSearch.timer);
+  sessSearch.status = 'idle'; sessSearch.result = null; sessSearch.error = '';
+  $('#mfSearchClear').hidden = !$('#mfSearch').value.trim();
+  const q = $('#mfSearch').value.trim();
+  if (sessDetail) renderMsgs(sessDetail);
+  if (q) sessSearch.timer = setTimeout(runSessSearch, 250);
+};
+$('#mfSearchClear').onclick = () => {
+  clearTimeout(sessSearch.timer);
+  $('#mfSearch').value = '';
+  resetSessSearch();
+  if (sessDetail) renderMsgs(sessDetail);
+  $('#mfSearch').focus();
+};
 $('#rmClose').onclick = () => hideModal($('#roundModal'));
 $('#rmRound').onchange = () => { rmCtx.key = $('#rmRound').value; paintRoundModal(); };
 $('#rmAllOpen').onclick = () => { rmCtx.open = new Set(rmCtx.secs.map(s => s.key)); paintRmView(); };
@@ -15740,6 +16544,41 @@ $('#rmAllClose').onclick = () => { rmCtx.open = new Set(); paintRmView(); };
 $('#rmSrc').onclick = () => { rmCtx.src = !rmCtx.src; paintRmView(); };
 $('#rmCopy').onclick = () => rmCopy();
 $('#rmMax').onclick = () => rmMaxSet(!$('#roundModal .rmbox').classList.contains('rmmax'));
+$('#rmMin').onclick = () => rmMinSet(!$('#roundModal .rmbox').classList.contains('rmmin'));
+
+/* 弹屏可拖：拽标题栏空白处挪窗外（按钮/下拉/输入框那几块不抢），全屏时先「还原」再拽。
+   拖只活在这一次打开里：再次打开回到屏幕中央，不把上次的位置记成全局状态。 */
+(() => {
+  const head = $('#roundModal .rmhead');
+  let drag = null;
+  head.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || $('#roundModal').hidden) return;
+    if (e.target.closest('button,select,input,label,a')) return;
+    const box = $('#roundModal .rmbox');
+    if (box.classList.contains('rmmax')) return;
+    const r = box.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    box.classList.add('rmfloat');
+    box.style.width = r.width + 'px';
+    box.style.height = r.height + 'px';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
+    document.body.style.userSelect = 'none';
+    e.preventDefault();
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const box = $('#roundModal .rmbox');
+    const w = box.offsetWidth, h = box.offsetHeight;
+    const maxX = Math.max(0, innerWidth - Math.min(w, innerWidth));
+    const maxY = Math.max(0, innerHeight - Math.min(h, innerHeight));
+    box.style.left = Math.min(Math.max(0, e.clientX - drag.dx), maxX) + 'px';
+    box.style.top = Math.min(Math.max(0, e.clientY - drag.dy), maxY) + 'px';
+  });
+  const stop = () => { if (drag) { drag = null; document.body.style.userSelect = ''; } };
+  document.addEventListener('pointerup', stop);
+  document.addEventListener('pointercancel', stop);
+})();
 
 /* 集成中心顶栏：重探 / 过滤 / 只看可接（过滤只影响这一页的显示，不动配置） */
 $('#igRefresh').onclick = () => loadIntegrations(true);
@@ -15786,6 +16625,11 @@ const tlSvcWs = () => gsDir() || selWs || '';
 
 function toolsEnter() {
   if (!toolsBound) { toolsBind(); toolsCardsBind(); tlMcpLoadConfig(); tlMcLoad(); tlLanLoad(); toolsBound = true; }
+  // 独立页面放在工具箱里的维护卡（SQL 台数据源、Redis 连接…）各自登记到这里：
+  // 每次进工具箱都让它们重取一遍名单（别端上次的旧表），本文件不认识具体是哪一张卡。
+  (window.AgentHubToolbox || []).forEach(fn => {
+    try { fn(); } catch (e) { console.warn('工具箱维护卡挂载失败：' + (e && e.message || e)); }
+  });
   $('#tlSvcWs').textContent = '工作区：' + (tlSvcWs() || baseName(selWs || '') || '（未选）');
   tlSvcRefresh();
 }
@@ -15982,6 +16826,9 @@ function toolsBind() {
     try { r = await jpost('/api/tools/run', { ws, cmd }); }
     catch (e) { r = { error: '运行请求失败：' + ((e && e.message) || e) }; }
     finally { btn.disabled = false; }   // 请求失败也要把「运行」钮放回来（审查修复：以前灰死到刷新）
+    // 命令回来了就当盘可能被动过（mvn / git / 任意脚本都可能写文件）：树缓存走唯一失效口重拉。
+    // 只读命令（dir 之类）刷一次也只是重画，成本一次请求，比「跑了 mvn install 树里还是旧 target」划算。
+    fsInvalidate(true);
     if (!r || r.error) { out.textContent = '✗ ' + ((r && r.error) || '运行失败'); return; }
     out.textContent = '退出码 ' + r.exit + ' · ' + r.ms + 'ms\n\n' + (r.output || '（无输出）');
   };

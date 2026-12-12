@@ -224,6 +224,9 @@ select { cursor: pointer; }
 /* 行里的标签是给人认字用的，不许被下拉框挤到竖着断字（窄屏时「项目说明注入」断成两行就是这条） */
 .row > label { flex: 0 0 auto; word-break: keep-all; }
 .row select, .row input { flex: 1 1 auto; }
+/* 勾选方块/单选钮不吃上面那条 width:100%：它们被拉成整行宽后，旁边的说明会被挤到下一行，
+   窄容器里还会竖着断字（SQL 台结果头「列头注释不截断」实测 label 高 41px）。按内容宽摆回行内。 */
+input[type="checkbox"], input[type="radio"] { width: auto; flex: 0 0 auto; }
 .checks { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
 .chk { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; color: var(--fg); cursor: pointer; }
 .chk input { width: auto; flex: 0 0 auto; accent-color: var(--acc); }
@@ -582,12 +585,36 @@ ol.steps li { margin-bottom: 6px; }
   word-break: break-all; }
 .vcrline:hover, .vcrline:focus { background: var(--card2); outline: 1px solid var(--line); }
 .vcrline .muted { margin-right: 6px; }
-/* 会话里那条「正在执行」的气泡下面：不点开也知道跑到哪一步了 */
-.mslive { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px;
-  padding: 6px 8px; border: 1px dashed var(--line); border-radius: 6px;
-  font-size: 12px; color: var(--fg2); background: var(--card); }
+/* 会话里那条「正在执行」的气泡下面：这一轮跑到哪、拆成几步、还要多久——不点开也知道。
+   阶段/步骤的状态色只用 --ok/--acc/--err/--muted 四档（都按 ≥4.5:1 量过），不另造色值。 */
+.mslive { display: block; margin-top: 6px; padding: 8px 10px; border: 1px dashed var(--line);
+  border-radius: 6px; font-size: 12px; color: var(--fg2); background: var(--card); }
 .mslive b { color: var(--fg); }
-.mslive .stale { color: var(--err); }
+.msl-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.msl-eta { color: var(--fg); }
+.msl-eta.warn { color: var(--warn); }
+.msl-phases { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 7px; }
+.msl-ph { padding: 1px 7px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--card2); color: var(--muted); font-size: 11.5px; }
+.msl-ph.done { color: var(--ok); border-color: var(--ok); }
+.msl-ph.on { color: var(--acc); border-color: var(--acc); }
+.msl-sec { margin-top: 7px; border-top: 1px solid var(--line); padding-top: 6px; }
+.msl-h { color: var(--fg2); margin-bottom: 3px; }
+.msl-step { display: flex; gap: 6px; align-items: baseline; padding: 1px 0; color: var(--fg2); }
+.msl-step > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.msl-g { flex: 0 0 12px; text-align: center; }
+.msl-step.ok .msl-g { color: var(--ok); }
+.msl-step.on .msl-g { color: var(--acc); }
+.msl-step.bad, .msl-step.bad .msl-g { color: var(--err); }
+.msl-step.todo { color: var(--muted); }
+.msl-num { color: var(--fg); font-variant-numeric: tabular-nums; }
+.msl-note { margin-top: 6px; color: var(--muted); }
+.msl-note.bad { color: var(--err); }
+/* 原始动作收在折叠里：它是执行细节，不是「分几步」的答案；拆解没成时才默认展开兜底。 */
+.msl-more { margin-top: 7px; border-top: 1px solid var(--line); padding-top: 6px; }
+.msl-more > summary { cursor: pointer; color: var(--muted); }
+.msl-more > summary:hover { color: var(--fg2); }
+.msl-last { margin-top: 6px; }
 
 /* ---------- 改动文件并排对比（任务详情 → 改动文件） ---------- */
 .dfile { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px; background: var(--card2); }
@@ -828,6 +855,12 @@ ol.steps li { margin-bottom: 6px; }
    宽和高都能拽右下角改，「大屏」再给一档铺满整屏的；只读展示，不往里塞操作按钮。 */
 .rmbox { width: min(1400px, 94vw); max-height: 94vh; resize: both; overflow: auto; }
 .rmbox.rmmax { width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh; }
+/* 拽着标题栏挪：脱离 flex 居中，按 left/top 定位（右下角拽大小的能力照旧留着）。 */
+.rmbox.rmfloat { position: fixed; margin: 0; }
+/* 收起：只留标题栏与「展开 / 关闭」，正文不丢、不重新取。 */
+.rmbox.rmmin { height: auto !important; min-height: 0; max-height: none; overflow: hidden; }
+.rmbox.rmmin .modal-body { display: none; }
+.rmbox.rmmin .rmhead > :not(b):not(#rmMin):not(#rmClose) { display: none; }
 .rmbox .modal-body { flex: 1 1 auto; min-height: 0; }
 .rmhead { flex-wrap: wrap; row-gap: 6px; }
 .rmhead select { min-width: 250px; max-width: 460px; }
@@ -982,8 +1015,11 @@ ol.steps li { margin-bottom: 6px; }
 .gs input[type="search"] { flex: 1 1 auto; width: auto; min-width: 0; }
 .gsflag { font-size: 11.5px; color: var(--fg2); flex: 0 1 auto; min-width: 0; max-width: 460px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 没选工作区时搜索是无意义的，这一档必须用状态色说出口，不能只写在悬停里 */
-.gsflag.nowork { color: var(--warn); }
+/* 没选工作区时搜索是无意义的，这一档必须用状态色说出口，不能只写在悬停里。
+   工作区下拉恒显；没落点时用状态色提醒「先选工作区」，有落点时就是平常的下拉 */
+.gsbar select.nowork { color: var(--warn); border-color: rgba(240, 166, 58, .55); }
+/* 同一行里的工作区下拉：目录名要看得清，太长按视口收 */
+#gsWsPick { max-width: 260px; }
 .gsdrop { position: fixed; top: 96px; right: 14px; z-index: 46; width: min(900px, 94vw);
   max-height: 68vh; display: flex; flex-direction: column; overflow: hidden;
   background: var(--card); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
@@ -1193,7 +1229,15 @@ ol.steps li { margin-bottom: 6px; }
    flex-wrap:nowrap 强制单行：.modal-head 全局允许 wrap，编辑器这排 15 枚图标+搜索框会折成两行
    （实测搜索框 flex 抢满第一行、图标全掉第二行），这排必须钉死一行。 */
 .edhead { flex: 0 0 auto; gap: 6px; flex-wrap: nowrap; }
-.edhead .edq { flex: 1 1 auto; min-width: 160px; max-width: none; }
+/* 搜索框让出位置给「工作区」下拉（用户点单：这一排不许换行，可以压缩搜索框）：
+   只吃剩下的空间（basis 0），文件名那一格先保住；空间不够时搜索框缩到 90px，再由文件名省略号收。 */
+.edhead .edq { flex: 1 1 0; min-width: 90px; max-width: none; }
+/* 编辑器头的工作区下拉：跟顶栏搜索条是同一颗控件（同一个落点，换完左栏树跟着换）。
+   长路径靠 max-width 收住，绝不再把搜索框/图标挤到第二行。 */
+.edhead .edwslab { flex: 0 0 auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.edhead #edWsPick { flex: 0 0 auto; width: auto; min-width: 122px; max-width: 168px;
+  height: 28px; padding: 0 6px; font-size: 12px; text-overflow: ellipsis; }
+.edhead #edWsPick.nowork { color: var(--warn); border-color: rgba(240,166,58,.55); }
 /* 路径这一行：**只写文件名**（整条绝对路径太长，收进悬停话里），点一下复制的是文件名，
    整条路径归右边「复制完整路径」那颗。虚下划线＝「这一行本身是个可点的按钮」，
    和正文里文件路径链接同一个记号；万一标题比头部还长，靠省略号收，不换行撑破头部。 */
@@ -1392,11 +1436,18 @@ ol.steps li { margin-bottom: 6px; }
 .resquery input { flex: 1 1 168px; min-width: 0; font-size: 12px; }
 .resquery button { flex: 0 0 auto; }
 .resquery .muted { flex: 1 1 100%; min-width: 0; font-size: 11.5px; word-break: break-all; }
-/* 轮次切换那一排：头一句「共几轮 · 现在第几轮」恒显，后面每轮一枚药丸。
+/* 轮次切换：默认只占一行——总数/当前第几轮 + 上一轮/下一轮 + 展开入口恒显；
+   全部轮次按需展开，放在最高三行的滚动框里，轮次再多也不把结果正文挤没。
    颜色只由 .pill/.write/.err 出（和右下角那枚、代码框底栏那枚同一套映射），这里不另配一套色。 */
-.resrounds { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  row-gap: 5px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
-.resrounds .muted { flex: 1 1 100%; min-width: 0; font-size: 11.5px; }
+.resrounds { position: relative; flex: 0 0 auto; display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+  padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.resrline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 5px; }
+.resrline .muted { flex: 1 1 180px; min-width: 0; font-size: 11.5px; }
+/* 展开的全部轮次是浮在正文上的一层下拉（不是把正文挤下去）：窗尺寸不变、正文高度不变，
+   最高三行，超出在框里滚动；点完某一轮或再按一次「收起轮次」就收回去。 */
+.resrgrid { position: absolute; left: 10px; right: 10px; top: calc(100% - 2px); z-index: 6;
+  display: flex; flex-wrap: wrap; gap: 5px; max-height: 92px; overflow: auto; padding: 6px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow); }
 button.resround { cursor: pointer; padding: 1px 9px; font-size: 12px; }
 button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-weight: 600; }
 
@@ -1459,9 +1510,12 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
   --diff-add: #17402c; --diff-del: #5a2229;
   --shadow: 0 3px 12px rgba(0, 0, 0, .55);
 }
-/* 正文选中用 IDEA 那一条深蓝；光标亮一档，深底上也看得见 */
+/* 正文选中（文内查找停住的那一处也是它）用亮天蓝铺底、字压深：
+   原来 IDEA 深蓝 #214283 压在正文底 #2b2b2b 上只亮 1.55:1，跟「同名处」的记号笔黄一比，
+   反倒是选中那处最不显眼（用户截图点名）。现在底色对正文底 5.9:1，色相与暖黄分得开；
+   深字压这层底 8.6:1。CM 内核同名两条写在 web-src/cm6/entry.js 里，改色要两边一起改。 */
 .eddark .edtext { caret-color: #e6edf3; }
-.eddark .edtext::selection { background: #214283; color: #ffffff; }
+.eddark .edtext::selection { background: #38bdf8; color: #08131f; }
 /* 实心主按钮（「保存（Ctrl+S）」那一档）不能拿这一层的 --acc 当底色：--acc (#86c0ff) 是给文字、
    链接、焦点框用的亮蓝，铺满一整个按钮就成了浅蓝底 + 深字，夹在 Darcula 这一屏里像一张没刷皮肤的
    浅色系统按钮（用户截图点名的那一条）。--acc 本身不能改（改深了链接对比度就掉），所以只把实心主
@@ -1620,6 +1674,45 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
 .round > .msg.assistant { border-left: 3px solid var(--ok); }
 .foldbar { display: flex; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; } /* 间距不在这条里写：由上面 .sessbtns,.foldbar 那条统一管 */
 .foldbar .muted { font-size: 12px; }
+/* label 自带「上 10px 下 4px」的行距；搜索框是同一排按钮的一部分，不能让它把这一排撑成两行高。 */
+.roundsearch { display: flex; align-items: center; flex: 0 1 300px; min-width: 220px; gap: 6px;
+  margin: 0; color: var(--fg2); font-size: 12px; }
+.roundsearch > span { flex: none; white-space: nowrap; }
+.roundsearch input[type="search"] { flex: 1 1 auto; width: 170px; min-width: 100px;
+  height: 24px; min-height: 24px; padding: 2px 8px; font-size: 12px; border-color: var(--muted); }
+.roundsearch button { flex: none; min-height: 24px; padding: 2px 9px; }
+#mfSearchSt { flex: none; align-self: center; white-space: nowrap; }
+#mfSearchSt.err { color: var(--err); margin: 0; }
+@media (max-width: 900px) {
+  .roundsearch { flex-basis: 100%; }
+  .roundsearch input[type="search"] { width: auto; }
+}
+/* 引用历史轮次：每一轮行尾一枚「引用」，选中的在提问框上方排成可移除的引用卡。 */
+/* button.mini 的通用规则带 margin-left:auto；轮次行里有两枚动作按钮，不归零会把它们顶成几段空白。 */
+.rhead button.mini { margin-left: 0; }
+.rhead .rquote.on { border-color: var(--acc); color: var(--acc); font-weight: 600; }
+.quotebar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 6px; }
+.quotebar > .qlabel { flex: none; color: var(--fg2); font-size: 12px; }
+.qchip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  border: 1px solid var(--acc); border-radius: 999px; padding: 2px 3px 2px 9px;
+  background: var(--card2); color: var(--fg); font-size: 12px; }
+.qchip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qchip > button { flex: none; min-height: 20px; padding: 0 5px; border: 0; background: transparent;
+  color: var(--muted); font-size: 11px; }
+.qchip > button:hover { background: var(--hover); color: var(--err); }
+/* 同一会话排队：上一轮没跑完时新指令先排在这里，跑完自动发出；条目在发出前可撤。 */
+.queuebar { display: flex; flex-direction: column; gap: 4px; margin: 0 0 6px; padding: 6px 8px;
+  border: 1px dashed var(--line); border-radius: 6px; background: var(--card2); }
+.queuebar .qh { color: var(--muted); font-size: 11.5px; }
+.queuebar .qrow { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.queuebar .qrow .qn { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.queuebar .qrow .qt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 发出去的消息里引用块默认收起，只留「引用第 N 轮」这一行；要看原文再点开。 */
+.msgQuote { margin: 0 0 6px; padding: 4px 7px; border-left: 3px solid var(--acc);
+  border-radius: 4px; background: var(--chip); }
+.msgQuote > summary { cursor: pointer; color: var(--fg2); font-size: 12px; }
+.msgQuote > pre { max-height: 220px; overflow: auto; margin: 6px 0 0; white-space: pre-wrap;
+  font-family: var(--mono); font-size: 12px; color: var(--fg2); }
 .msg { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed var(--line); }
 .msg:last-child { border-bottom: 0; margin-bottom: 0; padding-bottom: 0; }
 .msg .who { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
@@ -2038,7 +2131,11 @@ button:focus-visible, .btnlink:focus-visible, .nav:focus-visible, .tab:focus-vis
   border-color: var(--acc); color: var(--acc); }
 
 /* ---------- 第七十一批：查找与替换弹层（Ctrl+F） ---------- */
+/* 非模态：挂 .modal.float，遮罩透明且不接事件，拖开后编辑区照常能点、能改。
+   拖拽只改框自己的 left/top（.pos），宽高仍由上面那条 width 定。 */
 #edRepModal .modal-box { width: min(760px, 94vw); }
+#edRepModal > .modal-box > .modal-head { cursor: grab; }
+#edRepModal > .modal-box.dragging > .modal-head { cursor: grabbing; }
 /* 查找/替换两枚输入框一行排开，等分占满（旧内核编辑框那档窄屏也不换行） */
 .reprow { display: flex; gap: 8px; margin-bottom: 8px; }
 .reprow input[type="search"] { flex: 1 1 0; min-width: 0; }

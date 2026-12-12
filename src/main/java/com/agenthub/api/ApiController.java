@@ -71,6 +71,8 @@ public class ApiController {
     private final com.agenthub.cfg.Integrations integrations;
     /** 查更新（Z3）：只向更新源问版本号，不下载不安装；界面拿它的状态药丸。 */
     private final com.agenthub.cfg.UpdateCheck updates;
+    /** 连接器宿主（第七批）：平台托管 MCP 连接器的进程与工具清单，统一桥从它取所有连接器工具。 */
+    private final com.agenthub.cfg.ConnectorHub connectors;
     private final FsBrowser fs = new FsBrowser();
     private final ObjectMapper om = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -83,11 +85,13 @@ public class ApiController {
                          SessionService sessions, ModelCatalog models,
                          com.agenthub.notify.Notifier notifier, com.agenthub.orchest.Purge purge,
                          com.agenthub.cfg.Integrations integrations, com.agenthub.cfg.UpdateCheck updates,
+                         com.agenthub.cfg.ConnectorHub connectors,
                          ObjectProvider<BuildProperties> build,
                          @org.springframework.beans.factory.annotation.Value("${agenthub.allow-shutdown:true}") boolean allowShutdown) {
         this.cfg = cfg; this.db = db; this.tasks = tasks; this.approvals = approvals;
         this.sessions = sessions; this.models = models; this.notifier = notifier; this.purge = purge;
         this.integrations = integrations; this.updates = updates;
+        this.connectors = connectors;
         this.allowShutdown = allowShutdown;
         BuildProperties bp = build.getIfAvailable();
         this.version = bp != null && bp.getVersion() != null ? bp.getVersion() : "dev";
@@ -271,6 +275,22 @@ public class ApiController {
             m.put("archive", Map.of("dir", ar.toString(), "files", files));
         }
         return m;
+    }
+
+    /**
+     * 这一轮「还要等多久」的估计，只拿真实历史撑着：同一家通道（有模型就同模型）最近 50 条
+     * **成功**任务的 run_ms 分位。样本不足 3 条照实回 n，界面写「样本不够，不估计」——
+     * 不拿 0 或默认值编一个"预计 5 分钟"出来。run_ms 不含排队，所以界面只在通道真开跑之后才把它当剩余时间用。
+     */
+    @GetMapping("/api/tasks/{id}/eta")
+    Map<String, Object> taskEta(@PathVariable String id) {
+        Task t = db.getTask(id);
+        if (t == null) return Map.of("error", "not found");
+        Map<String, Object> out = new LinkedHashMap<>(db.runStats(t.agentId, t.model, 50, 3));
+        out.put("taskState", String.valueOf(t.state));
+        out.put("startedAt", t.startedAt);
+        out.put("createdAt", t.createdAt);
+        return out;
     }
 
     /**
@@ -1835,9 +1855,75 @@ public class ApiController {
             else log.info("fs/list(jar) {} → {} 目录 / {} 文件", path, r.get("dirCount"), r.get("fileCount"));
             return r;
         }
+        // Maven 工程的 pom.xml（第八十三批）：点开 = 问 mvn 要 classpath，把依赖 jar 列成一层虚拟目录——
+        // 像 IDEA 的 External Libraries：依赖行是本地仓库里的 jar，往下点开复用包展开（JarLens.listEntries）
+        // 与 class 反编译那整条链，零新读路径；清单在 Maven.deps 里按 pom 修改时间缓存。
+        if (isPomXmlPath(path)) {
+            Map<String, Object> r = mavenDepsLayer(path);
+            if (r.containsKey("error")) log.warn("fs/list(mvn-deps) {} → {}", path, r.get("error"));
+            else log.info("fs/list(mvn-deps) {} → {} 个依赖 jar · {} 毫秒", path, r.get("fileCount"), r.get("ms"));
+            return r;
+        }
         Map<String, Object> r = fs.list(path, files);
         if (r.containsKey("error")) log.warn("fs/list {} → {}", path, r.get("error"));
         return r;
+    }
+
+    /** path 是不是磁盘上一个叫 pom.xml 的文件：坏路径不抛，当普通路径交给磁盘列表。 */
+    private static boolean isPomXmlPath(String p) {
+        if (p == null || p.isBlank() || p.contains("!/")) return false;
+        try {
+            java.nio.file.Path f = java.nio.file.Paths.get(p.trim());
+            return f.getFileName() != null && "pom.xml".equalsIgnoreCase(f.getFileName().toString())
+                && java.nio.file.Files.isRegularFile(f);
+        } catch (Exception e) { return false; }
+    }
+
+    /**
+     * pom.xml 的「Maven 依赖」那一层：载荷与 {@code FsBrowser.list} 同形（前端同一套展开机制），
+     * entries 是依赖 jar 的文件行（path＝本地仓库绝对路径，前端按 jar 文件名给行挂展开箭头）。
+     * 失败（没有 mvn / 解析不出 / 超时）回 error：树里展开那一层会把原因原样显示出来，不猜、不静默。
+     */
+    private Map<String, Object> mavenDepsLayer(String path) {
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        long t0 = System.currentTimeMillis();
+        Maven.Deps d = Maven.deps(path, Maven.DEPS_TIMEOUT_SEC, cfg.dataDir);
+        if (!d.ok()) {
+            out.put("error", "Maven 依赖解析失败：" + d.note());
+            out.put("ms", d.ms());
+            return out;
+        }
+        List<Map<String, Object>> entries = new java.util.ArrayList<>();
+        boolean truncated = false;
+        for (String jar : d.jars()) {
+            if (entries.size() >= com.agenthub.workspace.FsBrowser.MAX_ENTRIES) { truncated = true; break; }
+            java.nio.file.Path jp = java.nio.file.Path.of(jar);
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("name", jp.getFileName().toString());
+            m.put("path", jar);
+            m.put("directory", false);
+            m.put("readable", true);
+            m.put("size", safeSize(jp));
+            m.put("status", "");
+            entries.add(m);
+        }
+        out.put("path", path);
+        out.put("parent", "");
+        out.put("entries", entries);
+        out.put("fileCount", entries.size());
+        out.put("dirCount", 0);
+        out.put("withFiles", true);
+        out.put("truncated", truncated);
+        out.put("note", "Maven 依赖 · " + entries.size() + " 个 jar（问 mvn 要的 classpath，含 test 范围）："
+            + "点 ▸ 或双击展开 jar 看包内条目，class 点开自动反编译。清单按 pom 修改时间缓存约 10 分钟"
+            + (d.note() == null ? "" : "。" + d.note()));
+        if (d.note() != null) out.put("depNote", d.note());
+        out.put("ms", System.currentTimeMillis() - t0);
+        return out;
+    }
+
+    private static long safeSize(java.nio.file.Path p) {
+        try { return java.nio.file.Files.size(p); } catch (Exception e) { return -1L; }
     }
 
     /**
@@ -2757,6 +2843,151 @@ public class ApiController {
         Map<String, Object> r = com.agenthub.cfg.McpManager.deploy(cfg, name, targets, remove);
         log.info("mcp/deploy {} → {}（{}）", name, targets, remove ? "移除" : "upsert");
         return r;
+    }
+
+    /**
+     * 连接器页（第七批）：登记清单 + 各自运行时。运行时由 {@link com.agenthub.cfg.ConnectorHub}
+     * 托管进程；这里只摆形状。「统一入口桥」的配置与各家 CLI 现状一并带上，页面不用再拼。
+     */
+    @GetMapping("/api/connectors")
+    Map<String, Object> connectorsList() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (Map<String, Object> raw : com.agenthub.cfg.McpManager.load(cfg)) {
+            String name = String.valueOf(raw.get("name"));
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", name);
+            m.put("command", raw.get("command"));
+            m.put("args", raw.get("args") instanceof List<?> l ? l : List.of());
+            m.put("note", raw.get("note") == null ? "" : raw.get("note"));
+            m.put("enabled", !Boolean.FALSE.equals(raw.get("enabled")));
+            m.put("write", Boolean.TRUE.equals(raw.get("write")));
+            m.put("env", raw.get("env") instanceof Map<?, ?> ? raw.get("env") : Map.of());
+            if (raw.get("cwd") != null) m.put("cwd", raw.get("cwd"));
+            m.put("system", com.agenthub.cfg.ConnectorHub.SYSTEM.equals(name));
+            m.put("runtime", connectors.runtime(name));
+            list.add(m);
+        }
+        Map<String, Object> reg = com.agenthub.cfg.McpManager.registry(cfg);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("connectors", list);
+        out.put("bridge", mcpConfig());
+        out.put("targets", reg.get("targets"));
+        out.put("regFile", reg.get("regFile"));
+        return out;
+    }
+
+    /**
+     * 登记/更新一条连接器（连接器页）。args 一行一个、env 是 KEY→VALUE；
+     * 「允许写工具」默认关（只放行声明只读的工具），「启用」默认开。
+     * 保存后旧进程立刻停掉，新命令后台起来读工具——不留「界面写的是新命令、跑的还是旧进程」。
+     */
+    @PostMapping("/api/connectors/save")
+    Map<String, Object> connectorSave(@RequestBody Map<String, Object> body) {
+        String oldName = strOrNull(body.get("oldName"));
+        String name = strOrNull(body.get("name"));
+        if (com.agenthub.cfg.ConnectorHub.SYSTEM.equals(name) || com.agenthub.cfg.ConnectorHub.SYSTEM.equals(oldName))
+            return Map.of("error", "「" + com.agenthub.cfg.ConnectorHub.SYSTEM + "」是平台内置的统一入口桥，不在这里改（工具箱 → MCP 接入卡里看它的配置）");
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("name", name);
+        fields.put("command", body.get("command"));
+        List<String> args = new ArrayList<>();
+        if (body.get("args") instanceof List<?> l) for (Object o : l) if (o != null && !String.valueOf(o).isBlank()) args.add(String.valueOf(o));
+        fields.put("args", args);
+        fields.put("note", strOrNull(body.get("note")) == null ? "" : strOrNull(body.get("note")));
+        fields.put("enabled", !Boolean.FALSE.equals(body.get("enabled")));
+        fields.put("write", Boolean.TRUE.equals(body.get("write")));
+        if (body.get("env") instanceof Map<?, ?> em) {
+            Map<String, String> env = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> en : em.entrySet()) {
+                String k = String.valueOf(en.getKey()).strip();
+                if (!k.matches("[A-Za-z_][A-Za-z0-9_]*"))
+                    return Map.of("error", "环境变量名不合法：" + k + "（只认字母/数字/下划线，且不以数字开头）");
+                env.put(k, en.getValue() == null ? "" : String.valueOf(en.getValue()));
+            }
+            if (!env.isEmpty()) fields.put("env", env);
+        }
+        String cwd = strOrNull(body.get("cwd"));
+        if (cwd != null) fields.put("cwd", cwd);
+        Map<String, Object> r = com.agenthub.cfg.McpManager.saveRaw(cfg, oldName, fields);
+        if (r.containsKey("error")) return r;
+        String key = oldName == null || oldName.isBlank() ? name : oldName;
+        connectors.stop(key);
+        if (Boolean.TRUE.equals(fields.get("enabled"))) connectors.startAsync(name);
+        log.info("连接器保存 {}（enabled={} write={}）", name, fields.get("enabled"), fields.get("write"));
+        return Map.of("ok", true, "runtime", connectors.runtime(name));
+    }
+
+    /** 删除一条连接器登记（先停进程；统一入口桥不许删）。 */
+    @PostMapping("/api/connectors/remove")
+    Map<String, Object> connectorRemove(@RequestBody Map<String, Object> body) {
+        String name = strOrNull(body.get("name"));
+        if (name == null) return Map.of("error", "name 不能为空");
+        if (com.agenthub.cfg.ConnectorHub.SYSTEM.equals(name))
+            return Map.of("error", "「" + com.agenthub.cfg.ConnectorHub.SYSTEM + "」是平台内置的统一入口桥，不能删");
+        connectors.stop(name);
+        return com.agenthub.cfg.McpManager.remove(cfg, name);
+    }
+
+    /** 启动/复用一条连接器并刷新工具清单（页面「启动并读工具」「刷新工具」同一口）。 */
+    @PostMapping("/api/connectors/start")
+    Map<String, Object> connectorStart(@RequestBody Map<String, Object> body) {
+        String name = strOrNull(body.get("name"));
+        if (name == null) return Map.of("error", "name 不能为空");
+        return connectors.start(name);
+    }
+
+    /** 停一条连接器进程（工具目录保留，下次调用再起）。 */
+    @PostMapping("/api/connectors/stop")
+    Map<String, Object> connectorStop(@RequestBody Map<String, Object> body) {
+        String name = strOrNull(body.get("name"));
+        if (name == null) return Map.of("error", "name 不能为空");
+        return connectors.stop(name);
+    }
+
+    /**
+     * 统一入口的工具清单（给 deploy/mcp/agenthub-mcp.mjs 桥用）。
+     * 工具名已带连接器前缀；「只读」策略下写工具在这里就不出现。
+     */
+    @GetMapping("/api/connectors/tools")
+    Map<String, Object> connectorTools() {
+        return connectors.bridgeTools();
+    }
+
+    /**
+     * 连接器市场：目录（config/connector-catalog.yaml）+ 本机 Claude Code / Qoder / ZCode 里
+     * 已配的 stdio server。env 的值不下发到浏览器，只有键名与个数。
+     */
+    @GetMapping("/api/connectors/catalog")
+    Map<String, Object> connectorCatalog() {
+        return connectors.market();
+    }
+
+    /** 一键添加目录里的一条（命令、参数、env 都由服务端从目录读，页面只报名字）。 */
+    @PostMapping("/api/connectors/add-preset")
+    Map<String, Object> connectorAddPreset(@RequestBody Map<String, Object> body) {
+        String name = strOrNull(body.get("name"));
+        if (name == null) return Map.of("error", "name 不能为空");
+        return connectors.addPreset(name);
+    }
+
+    /** 把本机某家 CLI 配置里的一条 stdio server 原样搬进平台（凭据由服务端读配置落表，不经过浏览器）。 */
+    @PostMapping("/api/connectors/add-local")
+    Map<String, Object> connectorAddLocal(@RequestBody Map<String, Object> body) {
+        String source = strOrNull(body.get("source"));
+        String name = strOrNull(body.get("name"));
+        if (source == null || name == null) return Map.of("error", "source / name 都不能为空");
+        return connectors.addLocal(source, name);
+    }
+
+    /** 统一入口转发一次工具调用（桥只转发，策略/进程/审计都在平台）。 */
+    @PostMapping("/api/connectors/call")
+    @SuppressWarnings("unchecked")
+    Map<String, Object> connectorCall(@RequestBody Map<String, Object> body) {
+        String name = strOrNull(body.get("name"));
+        if (name == null) return Map.of("error", "name 不能为空");
+        Map<String, Object> args = body.get("arguments") instanceof Map<?, ?> m
+            ? (Map<String, Object>) m : Map.of();
+        return connectors.call(name, args);
     }
 
     /**
@@ -4560,17 +4791,42 @@ public class ApiController {
         Models.Session s = sessions.get(id);
         if (s == null) return Map.of("error", "会话不存在: " + id);
         Map<String, Object> m = sessionJson(s);
+        m.put("messages", messageJson(sessions.messages(id, 200)));
+        m.put("memoryLayers", sessions.memoryLayers(id, ""));
+        return m;
+    }
+
+    /** 全历史搜索用户指令。普通详情仍只取最近 200 条；只有搜索才一次读全会话并在内存分轮。
+     *  最多回 100 个命中轮，但 totalMatches 是真实总数，界面必须把截断说清楚。 */
+    @GetMapping("/api/sessions/{id}/round-search")
+    Map<String, Object> sessionRoundSearch(@PathVariable String id, @RequestParam(defaultValue = "") String q) {
+        if (sessions.get(id) == null) return Map.of("error", "会话不存在: " + id);
+        SessionService.RoundSearchResult r = sessions.searchRounds(id, q);
+        List<Map<String, Object>> rounds = new ArrayList<>();
+        for (SessionService.RoundHit hit : r.rounds()) {
+            Map<String, Object> jr = new LinkedHashMap<>();
+            jr.put("roundNo", hit.roundNo());
+            jr.put("items", messageJson(hit.items()));
+            rounds.add(jr);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("totalRounds", r.totalRounds());
+        out.put("totalMatches", r.totalMatches());
+        out.put("truncated", r.truncated());
+        out.put("rounds", rounds);
+        return out;
+    }
+
+    private static List<Map<String, Object>> messageJson(List<Models.Message> messages) {
         List<Map<String, Object>> msgs = new ArrayList<>();
-        for (Models.Message msg : sessions.messages(id, 200)) {
+        for (Models.Message msg : messages) {
             Map<String, Object> jm = new LinkedHashMap<>();
             jm.put("id", msg.id()); jm.put("role", msg.role()); jm.put("taskId", msg.taskId());
             jm.put("content", msg.content()); jm.put("ts", msg.ts());
             jm.put("ctx", msg.ctx());     // false＝这句不喂给下一轮（失败/未通过体检），界面上要标出来
             msgs.add(jm);
         }
-        m.put("messages", msgs);
-        m.put("memoryLayers", sessions.memoryLayers(id, ""));
-        return m;
+        return msgs;
     }
 
     /** 读布尔档：body 里没这个键＝用旧值（会话的执行档是"改哪档写哪档"，不是整表覆盖）。 */
@@ -4640,6 +4896,26 @@ public class ApiController {
         }
     }
 
+    /** 会话里排着队的问句（上一轮没跑完时先排这里；点「提问」返回的 state=queued 就是排上了）。 */
+    @GetMapping("/api/sessions/{id}/queue")
+    Map<String, Object> sessionQueue(@PathVariable String id) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("session", id);
+        m.put("items", sessions.queued(id));
+        return m;
+    }
+
+    /** 撤掉一条还没发出去的排队问句；已经开始跑的会返回 ok=false（那要去任务里取消）。 */
+    @DeleteMapping("/api/sessions/{id}/queue/{qid}")
+    Map<String, Object> cancelQueued(@PathVariable String id, @PathVariable String qid) {
+        boolean ok = sessions.cancelQueued(id, qid);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", ok);
+        m.put("remaining", sessions.queued(id).size());
+        if (!ok) m.put("error", "这条已经轮到了或不在队列里；要停它请到任务里取消");
+        return m;
+    }
+
     /** 记忆面板：这次会注入哪几层、各多少字符（用户要能看见"它到底记住了什么"）。 */
     @GetMapping("/api/sessions/{id}/memory")
     Map<String, Object> sessionMemory(@PathVariable String id,
@@ -4692,6 +4968,8 @@ public class ApiController {
             m.put("preview", purge.sessionPlan(id).json());
             return m;
         }
+        // 会话都没了，还排着的问句不能留给下一次同号会话冒出来。
+        sessions.clearQueue(id);
         return purge.session(id, purgeFiles);
     }
 

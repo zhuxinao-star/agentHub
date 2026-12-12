@@ -11,9 +11,14 @@ import com.agenthub.store.Db;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * 会话与记忆（用户要求：「不能提问一次，下次再接着问就不知道前面的事情了」）。
@@ -62,6 +67,23 @@ public final class SessionService {
     /** 双向依赖由 Beans 装配后回填（构造期成环会起不来）。 */
     public void setTaskService(TaskService t) { this.tasks = t; }
 
+    /**
+     * 同一会话的排队（用户点单：「上一轮还没执行完又发起新指令，要像 Qoder 一样排队」）。
+     * 只排**这一句话**，不提前落 user 消息——提前落会让上一轮的答复排到它后面，
+     * 界面上那轮答复就被算进新问题那一轮里了。真正下发时才组上下文、才写消息。
+     * 队列只在内存里：服务重启后排队内容不保留；正在跑的那一轮照旧收尾，不会因此丢结果。
+     */
+    private final Map<String, ArrayDeque<QueuedAsk>> askQueues = new HashMap<>();
+    private final Object askQueueLock = new Object();
+
+    /** 一条排队的问句。images 是用户当时贴的图，等到真下发才随任务走；agent/model 是「这一次用」那两点名（空串＝跟会话）。 */
+    public record QueuedAsk(String id, String prompt, List<AgentAdapter.Image> images,
+                            String agent, String model, long createdAt) {}
+
+    /** 给界面看的排队条目：不出图片字节、不出上下文，只出用户认得出的那几样。 */
+    public record QueuedView(String id, String prompt, int images, String agent, String model, long createdAt) {}
+
+
     // ---------- 会话生命周期 ----------
 
     /** 在某个工作区下开一个新会话。执行档（通道/模型/权限/赛马/串联）记住在会话上，续问时不用再选。 */
@@ -88,6 +110,60 @@ public final class SessionService {
 
     /** 会话原文（界面显示用；已摘要的消息照样在）。 */
     public List<Message> messages(String id, int limit) { return db.messages(id, limit); }
+
+    /** 搜索只认用户指令；命中后返回整轮（该指令及其后的全部回答），轮次号始终是全会话绝对序号。 */
+    public record RoundHit(int roundNo, List<Message> items) {}
+    public record RoundSearchResult(int totalRounds, int totalMatches, boolean truncated, List<RoundHit> rounds) {}
+
+    static final int ROUND_SEARCH_MAX = 100;
+    /** 只剥平台追加在用户原文末尾的贴图留痕；用户自己输入的同款文字不在末尾就不会被删。 */
+    private static final Pattern IMAGE_MARK_SUFFIX = Pattern.compile(
+        "\n〔这条指令附带 \\d+ 张图；图只随这一条发一次，往后的历史里不再有它〕$");
+
+    /** 界面引用历史轮次时写进这一条用户消息的正文；搜索只认用户自己问的那句，不把引用块里的旧内容重复算一遍。 */
+    private static final Pattern QUOTE_BLOCK = Pattern.compile(
+        "〔引用第 \\d+ 轮[^〕]*〕\\R[\\s\\S]*?\\R〔引用结束〕");
+
+    /** 关键字按空白拆开（含全角空格），同一轮我的指令里必须每个词都出现；顺序无关。 */
+    private static final Pattern KEYWORD_SPLIT = Pattern.compile("[\\s\\p{Z}]+");
+
+    static RoundSearchResult searchRounds(List<Message> messages, String keyword) {
+        List<List<Message>> all = new ArrayList<>();
+        for (Message m : messages) {
+            if ("user".equals(m.role()) || all.isEmpty()) {
+                all.add(new ArrayList<>());
+            }
+            all.get(all.size() - 1).add(m);
+        }
+        List<String> needles = new ArrayList<>();
+        if (keyword != null) {
+            for (String k : KEYWORD_SPLIT.split(keyword)) {
+                String t = k.strip().toLowerCase(Locale.ROOT);
+                if (!t.isEmpty()) needles.add(t);
+            }
+        }
+        List<RoundHit> hits = new ArrayList<>();
+        int total = 0;
+        for (int i = 0; i < all.size(); i++) {
+            List<Message> round = all.get(i);
+            boolean match = !needles.isEmpty() && round.stream().anyMatch(m -> {
+                if (!"user".equals(m.role()) || m.content() == null) return false;
+                String text = QUOTE_BLOCK.matcher(m.content()).replaceAll("");
+                text = IMAGE_MARK_SUFFIX.matcher(text).replaceFirst("");
+                text = text.toLowerCase(Locale.ROOT);
+                for (String needle : needles) if (!text.contains(needle)) return false;
+                return true;
+            });
+            if (!match) continue;
+            total++;
+            if (hits.size() < ROUND_SEARCH_MAX) hits.add(new RoundHit(i + 1, List.copyOf(round)));
+        }
+        return new RoundSearchResult(all.size(), total, total > hits.size(), hits);
+    }
+
+    public RoundSearchResult searchRounds(String id, String keyword) {
+        return searchRounds(db.messages(id, Integer.MAX_VALUE), keyword);
+    }
 
     /**
      * 侧栏的会话列表。
@@ -265,6 +341,39 @@ public final class SessionService {
         String agent = agOv.isEmpty() ? s.agentId() : agOv;
         String model = mdOv.isEmpty() ? s.model() : mdOv;
 
+        // 「上一轮没跑完」与「哪条先下发」必须是一把锁里判的：两个标签页同时发问时，
+        // 不锁会出现两条都看见"空闲"、各起一条，排队就白做了。
+        synchronized (askQueueLock) {
+            if (db.hasLiveRootTask(sessionId)) {
+                QueuedAsk q = new QueuedAsk("q-" + UUID.randomUUID().toString().substring(0, 8), prompt,
+                    images == null ? List.of() : List.copyOf(images), agOv, mdOv, System.currentTimeMillis());
+                ArrayDeque<QueuedAsk> qq = askQueues.computeIfAbsent(sessionId, k -> new ArrayDeque<>());
+                qq.addLast(q);
+                log.info("会话 {} 上一轮还没跑完，这条先排队（现在第 {} 条待发）：{}",
+                    sessionId, qq.size(), cut(prompt, 80));
+                // 回一个"排队中"的任务形状给界面：它只用来画队列表，不落库、不进任务列表；
+                // state=queued 让界面别把它当成正在跑的那一轮去轮询任务号。
+                Task stub = new Task();
+                stub.id = q.id();
+                stub.sessionId = sessionId;
+                stub.prompt = prompt;
+                stub.agentId = agent;
+                stub.model = model;
+                stub.workdir = nz(s.workspacePath()).isBlank() ? null : s.workspacePath();
+                stub.state = TaskState.queued;
+                stub.createdAt = q.createdAt();
+                stub.budgetZero = s.budgetZero();
+                stub.allowWrite = s.allowWrite();
+                return stub;
+            }
+            return startNow(s, prompt, images, agent, model, agOv, mdOv);
+        }
+    }
+
+    /** 真下发这一问（直接问与排队轮到的都走这里）：组上下文、落消息、建任务；被拒撤回刚写的那一行。 */
+    private Task startNow(Session s, String prompt, List<AgentAdapter.Image> images,
+                          String agent, String model, String agOv, String mdOv) {
+        String sessionId = s.id();
         String context = contextFor(sessionId, prompt);
         long userMsg = db.appendMessage(sessionId, "user", null, prompt + imageMark(images));
         String workdir = nz(s.workspacePath()).isBlank() ? null : s.workspacePath();
@@ -301,6 +410,75 @@ public final class SessionService {
         return t;
     }
 
+    /** 这条会话当前排着几条（给界面画「排队中」；空表＝没排）。 */
+    public List<QueuedView> queued(String sessionId) {
+        synchronized (askQueueLock) {
+            ArrayDeque<QueuedAsk> q = askQueues.get(sessionId);
+            if (q == null || q.isEmpty()) return List.of();
+            List<QueuedView> out = new ArrayList<>(q.size());
+            for (QueuedAsk a : q) {
+                out.add(new QueuedView(a.id(), a.prompt(), a.images().size(), a.agent(), a.model(), a.createdAt()));
+            }
+            return out;
+        }
+    }
+
+    /** 撤掉一条还没下发的排队问句。false＝它已经轮到了（或本来就不在），要去任务里取消。 */
+    public boolean cancelQueued(String sessionId, String queueId) {
+        synchronized (askQueueLock) {
+            ArrayDeque<QueuedAsk> q = askQueues.get(sessionId);
+            if (q == null) return false;
+            boolean removed = q.removeIf(a -> a.id().equals(queueId));
+            if (q.isEmpty()) askQueues.remove(sessionId);
+            return removed;
+        }
+    }
+
+    /** 会话被删时把还没发的排队一起清掉。 */
+    public void clearQueue(String sessionId) {
+        synchronized (askQueueLock) { askQueues.remove(sessionId); }
+    }
+
+    /**
+     * 一个根任务收尾后，若队列里还有人，自动把下一条发出去（像 Qoder 一样接着跑）。
+     * 上下文在这一刻才组：上一轮的答复已经写进 messages，新问题能读到它；排队时那句没落库，不会被重复带上。
+     */
+    public void pumpAskQueue(String sessionId) {
+        synchronized (askQueueLock) {
+            ArrayDeque<QueuedAsk> q = askQueues.get(sessionId);
+            if (q == null || q.isEmpty()) { askQueues.remove(sessionId); return; }
+            // 极少数情况下父任务已终态但还有分段没落干净；等下一次回调再发，绝不并发起两条。
+            if (db.hasLiveRootTask(sessionId)) return;
+            Session s = db.getSession(sessionId);
+            if (s == null) {
+                log.warn("会话 {} 已不存在，排队的 {} 条一并丢掉", sessionId, q.size());
+                askQueues.remove(sessionId);
+                return;
+            }
+            QueuedAsk next = q.pollFirst();
+            if (q.isEmpty()) askQueues.remove(sessionId);
+            try {
+                Task t = startNow(s, next.prompt(), next.images(),
+                    next.agent().isEmpty() ? s.agentId() : next.agent(),
+                    next.model().isEmpty() ? s.model() : next.model(),
+                    next.agent(), next.model());
+                log.info("会话 {} 上一轮已收尾，自动下发排队的那条（队列 {}）→ 任务 {}",
+                    sessionId, next.id(), t.id);
+            } catch (RuntimeException e) {
+                // 排队时没机会判的闸门（例如中途这家被停用）会在这里才炸。不能让它悄悄消失：
+                // 把这句话按普通一问落进会话，再补一条答复说明为什么没发出去，用户看得见、也删得掉。
+                String why = TaskService.rootMsg(e);
+                log.warn("会话 {} 排队的那条（{}）自动下发被拒：{}", sessionId, next.id(), why);
+                try {
+                    db.appendMessage(sessionId, "user", null, next.prompt() + imageMark(next.images()));
+                    db.appendMessage(sessionId, "assistant", null, "这条排队中的指令没能发出去：" + why, false);
+                } catch (RuntimeException cleanup) {
+                    log.warn("会话 {} 排队失败后连说明也没写进库：原拒绝＝{}，写入失败＝{}",
+                        sessionId, why, TaskService.rootMsg(cleanup));
+                }
+            }
+        }
+    }
     /** 会话里那条问题存下来的贴图留痕；没贴图就一个字都不加，历史跟改造前长得一模一样。 */
     private static String imageMark(List<AgentAdapter.Image> images) {
         int n = images == null ? 0 : images.size();
@@ -562,6 +740,8 @@ public final class SessionService {
         log.info("会话 {} 收到任务 {} 的结果（{} 字符，状态 {}{}）", t.sessionId, taskId, text.length(), t.state,
             old.isEmpty() ? "" : "，改写已有 " + old.size() + " 行");
         if (summarize) maybeSummarize(t.sessionId);
+        // 这一轮已经收尾并把答复写进会话，才轮到排队里的下一条（见 pumpAskQueue）。
+        pumpAskQueue(t.sessionId);
     }
 
     /**
