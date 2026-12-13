@@ -213,17 +213,31 @@ public class DbDebugService {
 
     // ---------------------------------------------------------------- 源码（断点要行号）
 
-    /** 断点用的源码：Oracle／达梦读 ALL_SOURCE；包里的子程序读整个包体（断点行就是包体行号）。 */
+    /**
+     * 断点用的源码：Oracle／达梦读 ALL_SOURCE；包里的子程序读整个包体（断点行就是包体行号）。
+     *
+     * <p>{@code frame=true} 是另一档：栈上某一帧（RUNTIME_INFO 的 Program.Owner／Name）所在的那一段。
+     * 运行中步入别的函数／包时，Program.Name 是那一段自己的单元名、Line# 是那一段自己的行号，
+     * 不能拿它往正在显示的这份源码上画（否则包体第 6 行会被标成函数第 6 行——用户看到的「乱跳」）。
+     */
     public Map<String, Object> source(Map<String, Object> body) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         long envId = lng(body.get("envId"), -1);
         Env e = envOf(envId, out);
         if (e == null) return out;
+        boolean frame = Boolean.TRUE.equals(body.get("frame")) || "true".equalsIgnoreCase(str(body.get("frame")));
+        String rawOwner = str(body.get("owner")).trim();
+        String rawName = str(body.get("name")).trim();
         String owner = ident(body.get("owner"));
         String pkg = ident(body.get("pkg"));
         String name = ident(body.get("name"));
         String kind = ident(body.get("kind"));
+        if (frame && name == null && !rawName.isEmpty()
+                && rawName.length() <= 200 && rawName.indexOf('\n') < 0 && rawName.indexOf('\r') < 0) {
+            // 帧名是库自己报回来的（引用过的标识符可能带小写／空格），按原样作参数绑定查，不拼 SQL
+            name = rawName;
+        }
         if (name == null) {
             out.put("ok", false);
             out.put("error", "对象名不合规格，没查库");
@@ -237,60 +251,201 @@ public class DbDebugService {
         String srcName = pkg != null ? pkg : name;
         String srcType = pkg != null ? "PACKAGE BODY" : ("FUNCTION".equals(kind) ? "FUNCTION" : "PROCEDURE");
         String sql = "SELECT LINE, TEXT FROM ALL_SOURCE WHERE OWNER = ? AND NAME = ? AND TYPE = ? ORDER BY LINE";
-        try (Connection c = DriverManager.getConnection(e.url, e.user, e.pass);
-             PreparedStatement ps = c.prepareStatement(sql)) {
+        try (Connection c = DriverManager.getConnection(e.url, e.user, e.pass)) {
             String own = owner == null || owner.isBlank() ? e.user.toUpperCase(Locale.ROOT) : owner;
-            ps.setString(1, own);
-            ps.setString(2, srcName);
-            ps.setString(3, srcType);
-            ps.setQueryTimeout(10);
-            List<Map<String, Object>> lines = new ArrayList<>();
-            boolean noLineNo = false;
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    Object no = rs.getObject(1);
-                    String text = rs.getString(2);
-                    if (text == null) text = "";
-                    if (no instanceof Number n) {
-                        Map<String, Object> l = new LinkedHashMap<>();
-                        l.put("line", n.intValue());
-                        l.put("text", text);
-                        lines.add(l);
-                    } else {
-                        noLineNo = true;
-                        // 达梦 ALL_SOURCE 实测把整段原文挤在一行、LINE 列回空：按原文里的换行顺序编号，
-                        // 并把这件事明说——编号可能与编译器行号对不上，界面上不能装作是库给的行号。
-                        String[] parts = text.split("\\r?\\n", -1);
-                        for (int i = 0; i < parts.length; i++) {
+            if (frame) return frameSource(c, out, rawOwner, rawName, name, e.user);
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                ps.setString(1, own);
+                ps.setString(2, srcName);
+                ps.setString(3, srcType);
+                ps.setQueryTimeout(10);
+                List<Map<String, Object>> lines = new ArrayList<>();
+                boolean noLineNo = false;
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        Object no = rs.getObject(1);
+                        String text = rs.getString(2);
+                        if (text == null) text = "";
+                        if (no instanceof Number n) {
                             Map<String, Object> l = new LinkedHashMap<>();
-                            l.put("line", i + 1);
-                            l.put("text", parts[i]);
+                            l.put("line", n.intValue());
+                            l.put("text", text);
                             lines.add(l);
+                        } else {
+                            noLineNo = true;
+                            // 达梦 ALL_SOURCE 实测把整段原文挤在一行、LINE 列回空：按原文里的换行顺序编号，
+                            // 并把这件事明说——编号可能与编译器行号对不上，界面上不能装作是库给的行号。
+                            String[] parts = text.split("\\r?\\n", -1);
+                            for (int i = 0; i < parts.length; i++) {
+                                Map<String, Object> l = new LinkedHashMap<>();
+                                l.put("line", i + 1);
+                                l.put("text", parts[i]);
+                                lines.add(l);
+                            }
                         }
                     }
                 }
-            }
-            out.put("owner", owner);
-            out.put("pkg", pkg);
-            out.put("name", name);
-            out.put("sourceName", srcName);
-            out.put("sourceType", srcType);
-            out.put("namespace", pkg != null ? NS_PKG_BODY : NS_TOPLEVEL);
-            out.put("lines", lines);
-            out.put("lineCount", lines.size());
-            if (lines.isEmpty()) {
-                out.put("ok", false);
-                out.put("error", "ALL_SOURCE 里没读到 " + (owner == null ? "" : owner + ".")
-                        + srcName + " 的 " + srcType + " 原文——没有行号就设不了断点");
-            } else if (noLineNo) {
-                out.put("lineNote", "库里没给行号（达梦把原文放在一行里），上面是按原文换行顺序编的号；"
-                        + "断点行可能和运行时行号对不上，以单步停下的实际行为准");
+                out.put("owner", own);
+                out.put("pkg", pkg);
+                out.put("name", name);
+                out.put("sourceName", srcName);
+                out.put("sourceType", srcType);
+                out.put("namespace", pkg != null ? NS_PKG_BODY : NS_TOPLEVEL);
+                out.put("lines", lines);
+                out.put("lineCount", lines.size());
+                if (lines.isEmpty()) {
+                    out.put("ok", false);
+                    out.put("error", "ALL_SOURCE 里没读到 " + (owner == null ? "" : owner + ".")
+                            + srcName + " 的 " + srcType + " 原文——没有行号就设不了断点");
+                } else if (noLineNo) {
+                    out.put("lineNote", "库里没给行号（达梦把原文放在一行里），上面是按原文换行顺序编的号；"
+                            + "断点行可能和运行时行号对不上，以单步停下的实际行为准");
+                }
             }
         } catch (SQLException ex) {
             out.put("ok", false);
             out.put("error", "读源码没成：" + chain(ex));
         }
         return out;
+    }
+
+    /**
+     * 按「栈上这一帧」读源码。RUNTIME_INFO 的 Program.Owner／Name 说的是运行中那个程序单元：
+     * 包体里的过程回的是包名（Namespace=包体），函数回函数名；Line# 与 ALL_SOURCE.LINE 同一口径。
+     * 同名在 ALL_SOURCE 里可能有包规范＋包体两份，正在跑的只可能在包体里，所以包体优先。
+     */
+    private Map<String, Object> frameSource(Connection c, Map<String, Object> out, String rawOwner,
+                                            String rawName, String name, String defaultOwner) throws SQLException {
+        out.put("frame", true);
+        List<String> owners = new ArrayList<>();
+        if (rawOwner != null && !rawOwner.isBlank()) {
+            String up = ident(rawOwner);
+            if (up != null) owners.add(up);
+            if (!rawOwner.equals(up)) owners.add(rawOwner);
+        } else if (defaultOwner != null && !defaultOwner.isBlank()) {
+            owners.add(defaultOwner.toUpperCase(Locale.ROOT));
+        }
+        if (owners.isEmpty()) owners.add(null);
+        List<String> names = new ArrayList<>();
+        names.add(name);
+        if (!rawName.isEmpty() && !rawName.equals(name)) names.add(rawName);
+
+        List<Map<String, Object>> rows = new ArrayList<>();
+        String gotName = name;
+        String gotOwner = owners.get(0);
+        outer:
+        for (String own : owners) {
+            for (String nm : names) {
+                rows = allSourceRows(c, nm, own);
+                if (!rows.isEmpty()) { gotName = nm; gotOwner = own; break outer; }
+            }
+        }
+        if (rows.isEmpty()) {
+            out.put("ok", false);
+            out.put("owner", gotOwner == null ? "" : gotOwner);
+            out.put("sourceName", gotName);
+            out.put("error", "栈上的这段（" + (gotOwner == null ? "" : gotOwner + ".") + gotName
+                    + "）在 ALL_SOURCE 里没读到源码：可能是系统包／别的库的对象／没带调试源码。"
+                    + "行号是那一段自己的，断点仍只能设在调试对象上。");
+            return out;
+        }
+        // 同名可能有多份（包规范＋包体）：分组后挑「正在跑的」那份
+        Map<String, List<Map<String, Object>>> groups = new LinkedHashMap<>();
+        for (Map<String, Object> r : rows) {
+            groups.computeIfAbsent(str(r.get("type")), k -> new ArrayList<>()).add(r);
+        }
+        String best = "";
+        int bestScore = -1;
+        for (String type : groups.keySet()) {
+            int score = frameTypeScore(type);
+            if (score > bestScore) { bestScore = score; best = type; }
+        }
+        List<Map<String, Object>> picked = groups.get(best);
+        List<Map<String, Object>> lines = new ArrayList<>();
+        boolean noLineNo = false;
+        int last = 0;
+        for (Map<String, Object> r : picked) {
+            Object no = r.get("line");
+            String text = str(r.get("text"));
+            if (no instanceof Number n) {
+                Map<String, Object> l = new LinkedHashMap<>();
+                l.put("line", n.intValue());
+                l.put("text", text);
+                lines.add(l);
+                last = n.intValue();
+            } else {
+                noLineNo = true;
+                String[] parts = text.split("\\r?\\n", -1);
+                int len = parts.length;
+                // 达梦每格原文自带收尾换行：最后那个空串是行终止符，不是空行（否则行距翻倍）
+                if (len > 1 && parts[len - 1].isEmpty()) len--;
+                int base = last > 0 ? last + 1 : 1;
+                for (int i = 0; i < len; i++) {
+                    Map<String, Object> l = new LinkedHashMap<>();
+                    l.put("line", base + i);
+                    l.put("text", parts[i]);
+                    lines.add(l);
+                }
+                last = base + len - 1;
+            }
+        }
+        Map<String, Object> first = picked.get(0);
+        String realOwner = str(first.get("owner"));
+        if (realOwner.isEmpty()) realOwner = gotOwner == null ? "" : gotOwner;
+        String realName = str(first.get("name"));
+        if (realName.isEmpty()) realName = gotName;
+        out.put("owner", realOwner);
+        out.put("name", realName);
+        out.put("sourceName", realName);
+        out.put("sourceType", best);
+        out.put("namespace", String.valueOf(best).toUpperCase(Locale.ROOT).contains("BODY") ? NS_PKG_BODY : NS_TOPLEVEL);
+        out.put("lines", lines);
+        out.put("lineCount", lines.size());
+        if (lines.isEmpty()) {
+            out.put("ok", false);
+            out.put("error", "栈上的这段（" + (realOwner.isEmpty() ? "" : realOwner + ".") + realName
+                    + "）在 ALL_SOURCE 里只有空行，没有源码行号可对");
+        } else if (noLineNo) {
+            out.put("lineNote", "库里没给行号（达梦把原文放在一行里），上面是按原文换行顺序编的号；"
+                    + "跟运行时的行号可能对不上，以单步停下的实际行为准");
+        }
+        return out;
+    }
+
+    /** 同一名字的几份原文里挑「运行中那一段」：包体／类型体在前，其次函数、过程，包规范只是声明不会在跑。 */
+    private static int frameTypeScore(String type) {
+        String t = type == null ? "" : type.trim().toUpperCase(Locale.ROOT);
+        if (t.contains("BODY")) return 100;
+        if (t.contains("FUNCTION") || t.equals("FUNC")) return 80;
+        if (t.contains("PROCEDURE") || t.equals("PROC")) return 70;
+        if (t.contains("TRIGGER") || t.equals("TRIG")) return 60;
+        if (t.contains("PACKAGE") || t.contains("SPEC")) return 50;
+        if (t.equals("TYPE")) return 40;
+        return 10;
+    }
+
+    /** 按名字（＋可空属主）取 ALL_SOURCE 原行；名字／属主都走参数绑定。 */
+    private static List<Map<String, Object>> allSourceRows(Connection c, String name, String owner) throws SQLException {
+        String sql = "SELECT OWNER, NAME, TYPE, LINE, TEXT FROM ALL_SOURCE WHERE NAME = ?"
+                + (owner == null ? "" : " AND OWNER = ?") + " ORDER BY TYPE, LINE";
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, name);
+            if (owner != null) ps.setString(2, owner);
+            ps.setQueryTimeout(10);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("owner", rs.getString(1));
+                    m.put("name", rs.getString(2));
+                    m.put("type", rs.getString(3));
+                    m.put("line", rs.getObject(4));
+                    m.put("text", rs.getString(5));
+                    rows.add(m);
+                }
+            }
+        }
+        return rows;
     }
 
     // ---------------------------------------------------------------- 单步：开始／控制／状态／停
@@ -321,7 +476,19 @@ public class DbDebugService {
         String owner = ident(prog.get("owner"));
         String pkg = ident(prog.get("pkg"));
         String name = ident(prog.get("name"));
+        String kind = str(prog.get("kind")).trim().toUpperCase(Locale.ROOT);
         if (owner == null && e.user != null && !e.user.isBlank()) owner = e.user.toUpperCase(Locale.ROOT);
+
+        // 对象编译时没带调试信息（PLSQL_DEBUG=FALSE）就先拦下来：这种对象 DBMS_DEBUG 只回
+        // 「解释器启动」，一步下去找不到进入/行事件，整段直接跑完——用户看到的就是「点开始调试直接就过去了」。
+        // 只读查数据字典，不碰目标对象；命中直接把情况和补救命令一起回给前端（等用户点，绝不自动重编译）。
+        if ("oracle".equals(e.dbType)) {
+            Map<String, Object> nb = noDebugInfo(e, owner, pkg, name, kind);
+            if (nb != null) {
+                out.putAll(nb);
+                return out;
+            }
+        }
 
         Session s = new Session(UUID.randomUUID().toString().replace("-", "").substring(0, 16),
                 envId, e.dbType, sql, values, outs, owner, pkg, name);
@@ -382,6 +549,152 @@ public class DbDebugService {
             out.put("ok", false);
             out.put("error", "调试会话没起来：" + firstLine(ex));
             LOG.warn("dbg start failed env={} sql={}: {}", envId, sql, firstLine(ex));
+        }
+        return out;
+    }
+
+    /**
+     * 只读确认目标对象编译时带没带调试信息。命中 PLSQL_DEBUG=FALSE 就回一段结构化说明＋
+     * 一条能直接执行的 ALTER ... COMPILE DEBUG；没命中／查不到就返回 null（照常调试，不误拦）。
+     *
+     * <p>为什么不用 DBMS_DEBUG.GET_LINE_MAP 判：实测没带调试信息的对象它照样回 rc=0、
+     * 还给一份 linemap，拿它当判据会把 FALSE 当 TRUE。唯一的判据是 ALL_PLSQL_OBJECT_SETTINGS.PLSQL_DEBUG。
+     * 包里的子程序看包体的开关（TYPE='PACKAGE BODY'），包规范只是声明。
+     */
+    private Map<String, Object> noDebugInfo(Env e, String owner, String pkg, String name, String kind) {
+        if (owner == null || name == null) return null;
+        String type = debugFlagType(pkg, kind);
+        if (type == null) return null;
+        String unit = pkg != null ? pkg : name;
+        String flag;
+        try (Connection c = DriverManager.getConnection(e.url, e.user, e.pass)) {
+            flag = plsqlDebugFlag(c, owner, unit, type);
+        } catch (SQLException ex) {
+            // 查不动数据字典不挡调试：宁可照常开一次，也不拿读不到当 FALSE 误拦。
+            LOG.info("dbg 前置检查没查成（不挡调试）owner={} name={} type={}: {}", owner, unit, type, firstLine(ex));
+            return null;
+        }
+        if (!"FALSE".equalsIgnoreCase(flag)) return null;
+        String ddl = compileDebugDdl(type, owner, unit);
+        if (ddl == null) return null;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", false);
+        out.put("noDebugInfo", true);
+        out.put("dbType", "oracle");
+        out.put("plsqlDebug", flag);
+        out.put("ddl", ddl);
+        Map<String, Object> pg = new LinkedHashMap<>();
+        pg.put("owner", owner);
+        pg.put("pkg", pkg == null ? "" : pkg);
+        pg.put("name", name);
+        pg.put("kind", kind);
+        pg.put("type", type);
+        out.put("program", pg);
+        out.put("error", "这个 " + type + "（" + owner + "." + unit + "）编译时没带调试信息"
+                + "（数据字典 PLSQL_DEBUG=FALSE）。Oracle 调试器只会停在「解释器启动」，"
+                + "再走一步找不到进入/行事件，整段直接跑完——所以看起来是「点开始调试直接就过去了」。"
+                + "先把它重编译成调试版（不改源码，只加调试信息）：" + ddl);
+        LOG.info("dbg 前置检查：env {} {}.{} ({}) PLSQL_DEBUG=FALSE，未打开调试会话", e.dbType, owner, unit, type);
+        return out;
+    }
+
+    /** 顶层对象按 kind 定 TYPE；包里的子程序一律看包体（包规范只是声明，没有可停在的行）。 */
+    private static String debugFlagType(String pkg, String kind) {
+        if (pkg != null) return "PACKAGE BODY";
+        return switch (kind == null ? "" : kind) {
+            case "FUNCTION", "FUNC" -> "FUNCTION";
+            case "PROCEDURE", "PROC" -> "PROCEDURE";
+            case "TRIGGER", "TRIG" -> "TRIGGER";
+            case "TYPE", "TYPE BODY" -> "TYPE BODY";
+            default -> null;
+        };
+    }
+
+    /** 数据字典里这一个单元的 PLSQL_DEBUG（TRUE/FALSE）；查不到这一行回 null。名字走绑定，不拼串。 */
+    private static String plsqlDebugFlag(Connection c, String owner, String name, String type) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT PLSQL_DEBUG FROM ALL_PLSQL_OBJECT_SETTINGS WHERE OWNER=? AND NAME=? AND TYPE=?")) {
+            ps.setString(1, owner);
+            ps.setString(2, name);
+            ps.setString(3, type);
+            ps.setQueryTimeout(10);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    /** 对象类型 → 对应的 ALTER ... COMPILE DEBUG（属主／名字已过 ident 白名单，外加引号）。 */
+    private static String compileDebugDdl(String type, String owner, String name) {
+        String q = "\"" + owner + "\".\"" + name + "\"";
+        return switch (type) {
+            case "PACKAGE BODY" -> "ALTER PACKAGE " + q + " COMPILE DEBUG BODY";
+            case "FUNCTION" -> "ALTER FUNCTION " + q + " COMPILE DEBUG";
+            case "PROCEDURE" -> "ALTER PROCEDURE " + q + " COMPILE DEBUG";
+            case "TRIGGER" -> "ALTER TRIGGER " + q + " COMPILE DEBUG";
+            case "TYPE BODY" -> "ALTER TYPE " + q + " COMPILE DEBUG BODY";
+            default -> null;
+        };
+    }
+
+    /**
+     * 「编译调试版并重试」：只重编译用户点的这一个对象（ALTER ... COMPILE DEBUG），不改源码、不执行对象。
+     * 前端只有用户显式点按钮才会调到这里；start 里绝不偷偷做这一步。权限/编译报错照实回。
+     */
+    public Map<String, Object> compileDebug(Map<String, Object> body) {
+        long envId = lng(body.get("envId"), -1);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        Env e = envOf(envId, out);
+        if (e == null) return out;
+        if (!"oracle".equals(e.dbType)) {
+            out.put("ok", false);
+            out.put("error", engineName(e.dbType) + " 没有 PLSQL_DEBUG 这个编译开关，既不需要、也做不了「编译调试版」。");
+            return out;
+        }
+        Map<?, ?> prog = body.get("program") instanceof Map<?, ?> pm ? pm : Map.of();
+        String owner = ident(prog.get("owner"));
+        String pkg = ident(prog.get("pkg"));
+        String name = ident(prog.get("name"));
+        String kind = str(prog.get("kind")).trim().toUpperCase(Locale.ROOT);
+        if (owner == null && e.user != null && !e.user.isBlank()) owner = e.user.toUpperCase(Locale.ROOT);
+        if (owner == null || name == null) {
+            out.put("ok", false);
+            out.put("error", "没说清是哪个对象（属主／名字认不出来），不替你猜");
+            return out;
+        }
+        String type = debugFlagType(pkg, kind);
+        String unit = pkg != null ? pkg : name;
+        String ddl = type == null ? null : compileDebugDdl(type, owner, unit);
+        if (ddl == null) {
+            out.put("ok", false);
+            out.put("error", "认不出这个对象类型（kind=" + (kind.isEmpty() ? "空" : kind)
+                    + "），不知道用哪条 ALTER ... COMPILE DEBUG");
+            return out;
+        }
+        out.put("ddl", ddl);
+        try (Connection c = DriverManager.getConnection(e.url, e.user, e.pass)) {
+            c.setAutoCommit(true);
+            try (Statement st = c.createStatement()) {
+                st.setQueryTimeout(120);
+                st.execute(ddl);
+            }
+            // 执行完回读一次：真的变成 TRUE 才算成（ALTER 在某些状态下会「成功但没生效」）。
+            String now = plsqlDebugFlag(c, owner, unit, type);
+            out.put("plsqlDebug", now);
+            if ("TRUE".equalsIgnoreCase(now)) {
+                out.put("note", "已编译成调试版（数据字典回读 PLSQL_DEBUG=TRUE）；现在重新开始调试。");
+            } else {
+                out.put("ok", false);
+                out.put("error", "重编译命令执行了，但数据字典回读 PLSQL_DEBUG="
+                        + (now == null ? "（查不到这一行）" : now)
+                        + "，还不是 TRUE：可能没权限改这个对象，或对象刚被别的会话替换。请人工确认后再试。");
+            }
+            LOG.info("dbg compile-debug env={} {} -> PLSQL_DEBUG={}", envId, ddl, now);
+        } catch (SQLException ex) {
+            out.put("ok", false);
+            out.put("error", "重编译成调试版没成：" + chain(ex));
+            LOG.warn("dbg compile-debug env={} {} failed: {}", envId, ddl, chain(ex));
         }
         return out;
     }

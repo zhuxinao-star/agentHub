@@ -4882,17 +4882,27 @@ function csBrowseOpen(opts) {
         return;
       }
       if (!dbg.source) { box.innerHTML = `<div class="empty" style="padding:16px 10px">正在读源码…</div>`; return; }
-      if (!dbg.source.ok) {
-        box.innerHTML = `<div class="empty" style="padding:16px 10px;color:var(--amber)">源码没取到：${esc(dbg.source.error || "后端没回原因")}`
-          + `<br>仍可单步（看不到行号就设不了断点）。</div>`;
+      if (dbg.source.loading) {
+        box.innerHTML = `<div class="empty" style="padding:16px 10px">正在读这一帧的源码：${esc(unitLabel(dbg.viewUnit))}…</div>`;
         return;
       }
-      const open = st && st.state === "paused" ? st.line : null;
-      const bps = new Set([...(dbg.pending || []), ...(((st && st.breakpoints) || []).map(b => b.line))]);
+      if (!dbg.source.ok) {
+        box.innerHTML = `<div class="empty" style="padding:16px 10px;color:var(--amber)">源码没取到：${esc(dbg.source.error || "后端没回原因")}`
+          + `<br>仍可单步（看不到行号就设不了断点）。`
+          + `<div class="mt"><button type="button" data-dsrc="retry">再读一次</button></div></div>`;
+        return;
+      }
+      // 行号属于「暂停的那一帧」那一段源码：只有正在看的就是那一段，才把这行点亮；
+      // 看的是别的单元（比如包体里步入了一个函数）时绝不把函数第 N 行画到包体第 N 行上。
+      const fu = pausedFrameOf(st);
+      const open = fu && sameUnit(dbg.viewUnit, fu) ? st.line : null;
+      const onObj = !dbg.objUnit || sameUnit(dbg.viewUnit, dbg.objUnit);
+      const bps = onObj ? new Set([...(dbg.pending || []), ...(((st && st.breakpoints) || []).map(b => b.line))]) : new Set();
       box.innerHTML = (dbg.source.lines || []).map(l => {
         const cls = (open != null && l.line === open) ? " cur" : "";
         const dot = bps.has(l.line) ? "●" : "";
-        return `<div class="cs-dbg-line${cls}" data-line="${l.line}" title="单击行号设／删断点">`
+        const tip = onObj ? "单击行号设／删断点" : "断点只能设在调试对象上";
+        return `<div class="cs-dbg-line${cls}" data-line="${l.line}" title="${tip}">`
           + `<span class="cs-dbg-gut"><span class="cs-dbg-bp">${dot}</span>${l.line}</span>`
           + `<code>${esc(l.text || "")}</code></div>`;
       }).join("");
@@ -4901,6 +4911,128 @@ function csBrowseOpen(opts) {
         const el = box.querySelector(`.cs-dbg-line[data-line="${open}"]`);
         if (el) el.scrollIntoView({ block: "center" });
       }
+    };
+
+    // ---- 按帧看源码：栈顶那一针在哪个单元，行号就属于哪一段（包体里的过程步入函数时尤其要分清）
+    const dnorm = s => String(s == null ? "" : s).trim().toUpperCase();
+    /** 两个「程序单元」是不是同一段：名字必须一样；两边都报了属主时属主也要一样。 */
+    const sameUnit = (a, b) => !!a && !!b && !!a.name && !!b.name
+      && dnorm(a.name) === dnorm(b.name)
+      && (!a.owner || !b.owner || dnorm(a.owner) === dnorm(b.owner));
+    const unitLabel = u => u && u.name ? [u.owner, u.name].filter(Boolean).join(".") : "";
+    const dbgUnitKey = u => u && u.name ? dnorm(u.owner) + "/" + dnorm(u.name) : "";
+    const dbgTypeLabel = t => ({
+      "PACKAGE BODY": "包体", "PACKAGE": "包规范", "FUNCTION": "函数", "FUNC": "函数",
+      "PROCEDURE": "过程", "PROC": "过程", "TRIGGER": "触发器", "TRIG": "触发器",
+      "TYPE BODY": "类型体", "TYPE": "类型",
+    }[String(t || "").toUpperCase()] || (t || "源码"));
+    /** 暂停帧：只有「暂停且带行号且库报了程序单元名」才算得出是哪一段。 */
+    const pausedFrameOf = r => (r && r.state === "paused" && r.line != null && r.program && r.program.name)
+      ? { owner: r.program.owner || "", name: r.program.name } : null;
+
+    /** 换左边显示的那份源码（栏上恒显「正在看什么」。 */
+    const setDbgView = (src, unit) => {
+      if (!dbg) return;
+      dbg.source = src;
+      dbg.viewUnit = unit || null;
+      dbg.viewKey = dbgUnitKey(unit);
+      paintDbgSource(dbg.last);
+      paintDbgBar(dbg.last);
+    };
+
+    /** 栏上恒显：正在看哪一段 + 当前停在哪一段第几行（就在这一页／不在这页）+ 退回调试对象。 */
+    const paintDbgBar = r => {
+      const bar = x("dbar");
+      if (!bar) return;
+      if (!dbg) { bar.innerHTML = ""; bar.hidden = true; return; }
+      const st = r || dbg.last;
+      const v = dbg.viewUnit;
+      const items = [];
+      const typeTxt = (dbg.source && dbg.source.ok && dbg.source.sourceType) ? dbgTypeLabel(dbg.source.sourceType) : "";
+      if (v && v.name) items.push(`<span class="cs-dbg-where">正在看 <b>${esc(unitLabel(v))}</b>${typeTxt ? " · " + esc(typeTxt) : ""}</span>`);
+      const fu = pausedFrameOf(st);
+      if (st && st.state === "paused") {
+        const on = !!fu && sameUnit(v, fu);
+        const where = fu
+          ? `${unitLabel(fu)} 第 ${st.line == null ? "?" : st.line} 行${on ? "（就在这一页）" : "（不在这页）"}`
+          : `第 ${st.line == null ? "?" : st.line} 行（库没报对象名）`;
+        items.push(`<span class="cs-dbg-at ${on ? "on" : "off"}">⏸ 当前停在 ${esc(where)}`
+          + `${st.stackDepth ? " · 栈深 " + st.stackDepth : ""}</span>`);
+        if (fu && !on) items.push(`<button type="button" data-dbar="frame">看这一帧源码</button>`);
+      }
+      if (v && dbg.objUnit && !sameUnit(v, dbg.objUnit)) {
+        items.push(`<button type="button" data-dbar="obj">回到调试对象</button>`);
+        items.push(`<span class="cs-dbg-bpnote">断点只能设在 ${esc(unitLabel(dbg.objUnit))} 上</span>`);
+      }
+      bar.innerHTML = items.join("");
+      bar.hidden = items.length === 0;
+    };
+
+    /** 读「调试对象」自身的源码（断点只认它）。onlyIfObj：只在这页还显示着它时才换上。 */
+    const loadObjSource = async onlyIfObj => {
+      if (!dbg) return;
+      const seq = ++dbg.viewSeq;
+      let src;
+      try {
+        src = await api("/api/db-debug/source", { envId: S.envId, owner: meta.owner || "", pkg: meta.pkg || "",
+          name: meta.name || "", kind: meta.kind || "" });
+      } catch (e) { src = { ok: false, error: "接口没通（/api/db-debug/source）：" + ((e && e.message) || e) }; }
+      if (!dbg || !m2.isConnected) return;
+      src = src || { ok: false, error: "后端没回话" };
+      dbg.objSource = src;
+      dbg.objUnit = src.ok
+        ? { owner: src.owner || meta.owner || "", name: src.sourceName || (meta.pkg || meta.name || "") }
+        : null;
+      if (seq !== dbg.viewSeq) return;
+      if (onlyIfObj && dbg.viewUnit && !sameUnit(dbg.viewUnit, dbg.objUnit)) return;
+      setDbgView(src, dbg.objUnit);
+    };
+
+    /** 读「栈上这一帧」所在那一段的源码：缓存按单元名存，失败也缓存（下次暂停不反复打库），手动重试强制刷新。 */
+    const loadFrameView = async (unit, force) => {
+      if (!dbg || !unit || !unit.name) return;
+      if (dbg.objSource && dbg.objUnit && sameUnit(unit, dbg.objUnit)) { setDbgView(dbg.objSource, dbg.objUnit); return; }
+      const key = dbgUnitKey(unit);
+      if (!force) {
+        const cached = dbg.srcCache.get(key);
+        if (cached) { setDbgView(cached, cached.__unit || unit); return; }
+      }
+      if (dbg.loadingKey === key) return;
+      dbg.loadingKey = key;
+      const seq = ++dbg.viewSeq;
+      setDbgView({ loading: true, owner: unit.owner, sourceName: unit.name }, unit);
+      let src;
+      try {
+        src = await api("/api/db-debug/source", { envId: S.envId, owner: unit.owner || "", name: unit.name, frame: true });
+      } catch (e) { src = { ok: false, error: "接口没通（/api/db-debug/source）：" + ((e && e.message) || e) }; }
+      if (!dbg || !m2.isConnected) return;
+      if (dbg.loadingKey === key) dbg.loadingKey = null;
+      src = src || { ok: false, error: "后端没回话" };
+      if (src.ok) src.__unit = { owner: src.owner || unit.owner || "", name: src.sourceName || unit.name };
+      dbg.srcCache.set(key, src);
+      if (seq !== dbg.viewSeq) return;
+      // 慢回包：回来时已经不在这一帧了就不换页（全新的状态同步会决定看哪页）
+      if (!sameUnit(pausedFrameOf(dbg.last), unit)) return;
+      setDbgView(src, src.ok ? src.__unit : unit);
+    };
+
+    /** 每个状态都过一遍：跟随开＝暂停在哪一段就换到哪一段；不跟随＝保持当前页，只在栏上提示。 */
+    const frameViewSync = r => {
+      if (!dbg) return;
+      // 不跟随时也按新状态重画这一页：页没换，但「停在哪一行」变了——
+      // 只看的是调试对象就点亮新那一行，看的是别段就收起旧高亮，绝不留在上一拍的行上。
+      if (!dbg.follow) { paintDbgSource(r); paintDbgBar(r); return; }
+      const fu = pausedFrameOf(r);
+      if (fu) {
+        if (!sameUnit(dbg.viewUnit, fu)) { loadFrameView(fu, false); return; }
+        paintDbgSource(r);
+        paintDbgBar(r);
+        return;
+      }
+      // 不在暂停态：回到调试对象那一页，跑完还能看结果与断点
+      if (dbg.objSource && dbg.objUnit && !sameUnit(dbg.viewUnit, dbg.objUnit)) { setDbgView(dbg.objSource, dbg.objUnit); return; }
+      paintDbgSource(r);
+      paintDbgBar(r);
     };
 
     const applyDbg = r => {
@@ -4921,7 +5053,7 @@ function csBrowseOpen(opts) {
           + ((r && r.error) ? `<div class="sq-err" style="margin-top:5px;font-size:12px">${esc(r.error)}</div>` : "")
           + ((r && (r.notes || []).length) ? `<div class="muted" style="font-size:11px;margin-top:4px">${r.notes.map(esc).join("<br>")}</div>` : "");
       }
-      paintDbgSource(r);
+      frameViewSync(r);
       const bpsBox = x("dbps");
       if (bpsBox) {
         const got = ((r && r.breakpoints) || []).map(b => "第 " + b.line + " 行");
@@ -5068,6 +5200,59 @@ function csBrowseOpen(opts) {
       box.innerHTML = h;
     };
 
+    /**
+     * 没带调试信息（Oracle PLSQL_DEBUG=FALSE）时的恒显面板：说清「为什么直接就过去了」，
+     * 给出确切的重编译语句，只有用户点按钮才会执行；编译成后自动再开一次调试。
+     * 不把它塞进状态格：状态格一行放不下，而且要让人一眼看到 DDL 和按钮。
+     */
+    const showNoDebug = r => {
+      const st = x("dstate");
+      if (st) {
+        st.className = "cs-dbg-state st-error";
+        st.innerHTML = `<div><span class="cs-dbg-dot"></span><b>没启动：这个对象没带调试信息</b></div>`
+          + `<div class="muted" style="font-size:11px;margin-top:3px">对象没执行，也没有哪一行被跑过</div>`;
+      }
+      const box = x("dres");
+      if (!box) return;
+      box.innerHTML = `<div class="cs-dbg-nodbg">
+          <div><b>为什么点「开始调试」直接就过去了：</b>${esc(r.error || "")}</div>
+          <label class="f mt">编译调试版的语句（只加调试信息，不改源码；点下面按钮才会执行）</label>
+          <pre class="cs-dbg-pre">${esc(r.ddl || "")}</pre>
+          <div class="mt" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" data-x="dfixdbg">🛠 编译调试版并重试</button>
+            <span class="muted" style="font-size:12px">需要这个对象的 ALTER 权限；编译好会自动再开一次调试。</span>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:5px" data-x="dfixmsg"></div>
+        </div>`;
+      const b = box.querySelector('[data-x="dfixdbg"]');
+      if (!b) return;
+      b.onclick = async () => {
+        if (!dbg) return;
+        const msg = box.querySelector('[data-x="dfixmsg"]');
+        b.disabled = true;
+        b.textContent = "正在编译…";
+        let c;
+        try {
+          c = await api("/api/db-debug/compile-debug", { envId: S.envId,
+            program: { owner: meta.owner || "", pkg: meta.pkg || "", name: meta.name || "", kind: meta.kind || "" } });
+        } catch (e) {
+          c = { ok: false, error: "接口没通（/api/db-debug/compile-debug）：" + ((e && e.message) || e) };
+        }
+        if (!dbg || !m2.isConnected) return;
+        if (!c || !c.ok) {
+          b.disabled = false;
+          b.textContent = "🛠 编译调试版并重试";
+          if (msg) msg.innerHTML = `<span class="sq-err">${esc((c && c.error) || "后端没回原因")}</span>`
+            + (c && c.ddl ? `<div style="margin-top:3px">执行的是：<code>${esc(c.ddl)}</code></div>` : "");
+          return;
+        }
+        // 编译成了：把它当作新一轮开始（旧面板由 startDbg 的成功结果覆盖／清空）
+        b.textContent = "已编译，正在重新开始…";
+        box.innerHTML = "";
+        await startDbg();
+      };
+    };
+
     const startDbg = async () => {
       if (!dbg || dbg.token) return;
       const btn = x("dstart");
@@ -5076,7 +5261,7 @@ function csBrowseOpen(opts) {
       try {
         r = await api("/api/db-debug/start", {
           envId: S.envId, sql: dbg.inv.sql, values: dbg.inv.values, outParams: dbg.inv.outParams,
-          program: { owner: meta.owner || "", pkg: meta.pkg || "", name: meta.name || "" },
+          program: { owner: meta.owner || "", pkg: meta.pkg || "", name: meta.name || "", kind: meta.kind || "" },
           breaks: [...(dbg.pending || [])],
         });
       } catch (e) {
@@ -5087,6 +5272,7 @@ function csBrowseOpen(opts) {
         if (r && r.token) api("/api/db-debug/stop", { token: r.token }).catch(() => { });
         return;
       }
+      if (r && r.noDebugInfo) return showNoDebug(r);
       if (!r || !r.ok) return applyDbg(r || { ok: false, error: "后端没回话" });
       dbg.token = r.token;
       dbg.pending.clear();
@@ -5106,13 +5292,18 @@ function csBrowseOpen(opts) {
           <span class="cs-dbg-cap" data-x="dcap">正在探能力…</span>
           <span class="muted" data-x="dcapnote" style="font-size:12px;max-width:620px"></span>
           <span style="flex:1"></span>
+          <label class="cs-dbg-follow" title="停在栈上别的程序（另一个函数／包）时，自动切到那一段的源码；断点仍只认调试对象">
+            <input type="checkbox" data-x="dfollow" checked>跟随当前帧</label>
           <button type="button" data-x="dtrace">▶ 跟踪执行</button>
           <button type="button" data-x="dstart" disabled title="能力探完之后才放开">🐞 开始调试</button>
           <button type="button" data-x="dback">↩ 返回参数</button>
         </div>
         <div class="cs-dbg-warn">调试／跟踪都会真调用这个对象（参数就是上面那份）；调用后回滚，对象内部自己 COMMIT 的挡不住。</div>
         <div class="cs-dbg-main">
-          <div class="cs-dbg-src" data-x="dsrc"></div>
+          <div class="cs-dbg-srccol">
+            <div class="cs-dbg-srcbar" data-x="dbar" hidden></div>
+            <div class="cs-dbg-src" data-x="dsrc"></div>
+          </div>
           <aside class="cs-dbg-side">
             <div class="cs-dbg-state st-idle" data-x="dstate"><div><span class="cs-dbg-dot"></span><b>未开始</b></div></div>
             <div class="cs-dbg-ctrl" data-x="dctrl">
@@ -5133,7 +5324,9 @@ function csBrowseOpen(opts) {
         <div data-x="dtres"></div>`;
       bodyEl.parentNode.insertBefore(pane, bodyEl);
       bodyEl.style.display = "none";
-      dbg = { inv, token: null, caps: null, source: null, pending: new Set(), last: null, canceled: false, polling: false };
+      dbg = { inv, token: null, caps: null, source: null, pending: new Set(), last: null, canceled: false, polling: false,
+        objSource: null, objUnit: null, srcCache: new Map(), viewUnit: null, viewKey: null, follow: true,
+        viewSeq: 0, loadingKey: null };
       // 关掉整个对话框（✕／点遮罩）时把后台会话收掉
       const mo = new MutationObserver(() => {
         if (m2.isConnected) return;
@@ -5170,11 +5363,40 @@ function csBrowseOpen(opts) {
         if (!b || b.disabled) return;
         if (b.dataset.dcmd === "stop") stopDbg(); else sendDbgControl(b.dataset.dcmd);
       });
+      x("dfollow").onchange = e => {
+        if (!dbg) return;
+        dbg.follow = !!e.target.checked;
+        if (dbg.follow) frameViewSync(dbg.last); else paintDbgBar(dbg.last);
+      };
+      x("dbar").addEventListener("click", e => {
+        const b = e.target.closest("[data-dbar]");
+        if (!b || !dbg) return;
+        if (b.dataset.dbar === "frame") {
+          const fu = pausedFrameOf(dbg.last);
+          if (fu) loadFrameView(fu, true);
+          return;
+        }
+        if (b.dataset.dbar === "obj") {
+          // 退回调试对象＝不再跟着帧跑（勾选框会照实反映，想再跟随就重新勾上）
+          dbg.follow = false;
+          if (x("dfollow")) x("dfollow").checked = false;
+          if (dbg.objSource) setDbgView(dbg.objSource, dbg.objUnit); else loadObjSource(false);
+        }
+      });
       x("dsrc").addEventListener("click", async e => {
+        const retry = e.target.closest("[data-dsrc]");
+        if (retry && retry.dataset.dsrc === "retry" && dbg) {
+          if (!dbg.viewUnit || sameUnit(dbg.viewUnit, dbg.objUnit)) loadObjSource(true);
+          else loadFrameView(dbg.viewUnit, true);
+          return;
+        }
         if (!e.target.closest(".cs-dbg-gut") || !dbg || !dbg.caps || !(dbg.caps.step || {}).ok) return;
         const lineEl = e.target.closest(".cs-dbg-line");
         const line = lineEl ? Number(lineEl.dataset.line) : 0;
         if (!line) return;
+        // 断点行号只对调试对象自己的源码成立；在栈上别的单元的页上点了，绝不能把它的行号设到对象身上
+        if (dbg.viewUnit && dbg.objUnit && !sameUnit(dbg.viewUnit, dbg.objUnit))
+          return toast(`断点只能设在调试对象 ${unitLabel(dbg.objUnit)} 上；现在看的是 ${unitLabel(dbg.viewUnit)}（栈上的另一段），点【回到调试对象】再设`, true);
         if (!dbg.token) {
           if (dbg.pending.has(line)) dbg.pending.delete(line); else dbg.pending.add(line);
           paintDbgSource(dbg.last);
@@ -5219,16 +5441,7 @@ function csBrowseOpen(opts) {
       }
       if (caps.trace && caps.trace.note) x("dtrace").title = caps.trace.note;
       paintDbgSource(null);
-      if (stepOk) {
-        let src;
-        try {
-          src = await api("/api/db-debug/source", { envId: S.envId, owner: meta.owner || "", pkg: meta.pkg || "",
-            name: meta.name || "", kind: meta.kind || "" });
-        } catch (e) { src = { ok: false, error: "接口没通（/api/db-debug/source）：" + ((e && e.message) || e) }; }
-        if (!m2.isConnected || !dbg) return;
-        dbg.source = src;
-        paintDbgSource(dbg.last);
-      }
+      if (stepOk) await loadObjSource(false);
     };
 
     x("dbg").onclick = openDbg;

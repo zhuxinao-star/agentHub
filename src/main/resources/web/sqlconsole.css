@@ -540,6 +540,18 @@
 .sq-modal .cs-dbg-warn { font-size: 12px; line-height: 1.5; padding: 5px 8px; margin: 2px 0 8px;
   border-left: 3px solid var(--warn); background: var(--bg2); border-radius: 3px; color: var(--fg2); }
 .sq-modal .cs-dbg-main { display: grid; grid-template-columns: minmax(0, 1fr) 236px; gap: 10px; align-items: stretch; }
+.sq-modal .cs-dbg-srccol { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
+.sq-modal .cs-dbg-srcbar { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  min-height: 22px; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+.sq-modal .cs-dbg-srcbar[hidden] { display: none; }
+.sq-modal .cs-dbg-srcbar button { margin: 0; padding: 1px 7px; font-size: 11.5px; }
+.sq-modal .cs-dbg-where b { color: var(--fg); }
+.sq-modal .cs-dbg-at { font-weight: 600; }
+.sq-modal .cs-dbg-at.on { color: var(--warn); }
+.sq-modal .cs-dbg-at.off { color: var(--err); }
+.sq-modal .cs-dbg-bpnote { color: var(--muted); }
+.sq-modal .cs-dbg-follow { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--fg2); }
+.sq-modal .cs-dbg-follow input { margin: 0; }
 .sq-modal .cs-dbg-src { min-height: 220px; max-height: 48vh; overflow: auto; border: 1px solid var(--line);
   border-radius: var(--r); background: var(--input); font: 12px/1.5 var(--mono); }
 .sq-modal .cs-dbg-line { display: flex; align-items: flex-start; white-space: pre; }
@@ -580,6 +592,12 @@
 .sq-modal .cs-dbg-pre { max-height: 30vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
   background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r);
   padding: 7px 10px; font: 12px/1.5 var(--mono); margin: 0; }
+/* 没带调试信息的恒显面板：原因 + 确切 DDL + 用户点了才执行的按钮 */
+.sq-modal .cs-dbg-nodbg { margin-top: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55;
+  border: 1px solid var(--err); border-left-width: 4px; border-radius: 6px; background: var(--diff-del);
+  color: var(--fg); }
+.sq-modal .cs-dbg-nodbg .cs-dbg-pre { margin-top: 5px; }
+.sq-modal .cs-dbg-nodbg code { font: inherit; }
 .sq-modal .cs-dbg-trace-h { font-size: 12.5px; padding-top: 10px; border-top: 1px dashed var(--line); margin-top: 10px; }
 .sq-modal .cs-dbg-trace-h .muted { font-size: 11.5px; margin-left: 4px; }
 @media (max-width: 900px) {

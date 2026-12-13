@@ -369,6 +369,19 @@ public class SqController {
         }
     }
 
+    /**
+     * 把一个 Oracle 对象重编译成调试版（ALTER ... COMPILE DEBUG）。只在前端「编译调试版并重试」
+     * 按钮被用户点击时调用；start 里绝不自动发这条 DDL。
+     */
+    @PostMapping("/api/db-debug/compile-debug")
+    public Map<String, Object> dbDebugCompileDebug(@RequestBody Map<String, Object> body) {
+        try {
+            return dbDebug.compileDebug(body);
+        } catch (Exception e) {
+            return Map.of("ok", false, "error", "编译调试版没成：" + String.valueOf(e.getMessage()));
+        }
+    }
+
     @PostMapping("/api/db-debug/control")
     public Map<String, Object> dbDebugControl(@RequestBody Map<String, Object> body) {
         try {
