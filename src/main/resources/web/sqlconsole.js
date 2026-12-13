@@ -926,7 +926,7 @@ function csRender() {
       <div class="sq-top">
         <div class="cs-toolbar">
       <button id="csRunBtn" class="cs-run" data-tip="执行：选中几条就跑几条，不选中跑整框。快捷键 F8。" onclick="csRun(this)">▶</button>
-      <label class="cs-tgl" data-tip="提交更改：默认不勾＝执行完回滚，库里不留痕；勾上＝执行后 COMMIT（仅管理员）。"><input type="checkbox" id="csCommit" onchange="csPaintState()"><span>⤴</span></label>
+      <label class="cs-tgl" data-tip="提交更改：默认勾＝执行后 COMMIT（真落库）；取消勾＝执行完回滚、库里不留痕（仅管理员）。"><input type="checkbox" id="csCommit" checked onchange="csPaintState()"><span>⤴</span></label>
       <label class="cs-tgl" data-tip="带出列中文注释：在同一条连接上多查一次字典视图，给结果集每一列带出注释。"><input type="checkbox" id="csNotes" checked onchange="csPaintState()"><span>🏷</span></label>
       <span class="cs-sep"></span>
       <select id="csMode" onchange="csModeChanged()" title="形态：查询＝普通预编译；存储过程／函数＝CallableStatement（出参位先注册再回读，填了值就是 INOUT，留空是纯 OUT）。">
