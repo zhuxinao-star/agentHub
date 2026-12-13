@@ -565,6 +565,10 @@ ol.steps li { margin-bottom: 6px; }
   background: var(--hover); outline: 1px solid var(--line); outline-offset: -1px; }
 .vclist .vcline .vcgo { float: right; margin-left: 8px; color: var(--acc); white-space: nowrap; }
 .vclist .vcline.vcopen:hover .vcgo { text-decoration: underline; }
+/* 改动清单顶上「已提交、没推送」的那一块：每行尾一枚「推送…」，行本身不是可点的 div，
+   按钮要稳在行内、不要被长路径挤到下一行；路径仍允许换行。 */
+.vclist .vcline .vcpush { float: right; margin-left: 8px; }
+.fsPending > .vclist { max-height: 18vh; margin: 6px 0 0; }
 .vclabel { display: block; margin: 2px 0 4px; font-size: 12.5px; color: var(--fg2); }
 /* 提交弹窗里那两段可展开的东西：开头三步的规矩、以及「没进这一步」的逐条清单。
    收起时只留一行标题——要提哪些文件一眼看得见；展开才占地方，长文字不挡判断。 */

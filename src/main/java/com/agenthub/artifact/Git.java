@@ -911,14 +911,22 @@ public final class Git {
      * @param initial git 那条 {@code ## } 头记录写的是 {@code No commits yet on …}，也就是这个仓库
      *                一次提交都还没有。svn 恒为 false。用它来说「还没有第一次提交」，就不必再为这条
      *                单独起一次 {@code rev-parse}（改动清单每个仓库只起一条命令的口径靠这个才立得住）
+     * @param ahead   相对上游领先几个提交，直接读 {@code ##} 头里的 {@code [ahead N]}；<b>没配上游、
+     *                上游已 gone、或读不到时是 null</b>——null 是「没上报」，不是「领先 0 个」。
+     *                界面靠它说「已提交、还没推送」，不必为每个仓库再起一次 {@code rev-list}
+     * @param behind  同上，{@code [behind N]}；读不到同样是 null
      */
     public record StatusList(String repo, Kind kind, Map<String, String> byRel, String note, String branch,
-                             boolean initial, Set<String> phantom) {
+                             boolean initial, Set<String> phantom, Integer ahead, Integer behind) {
         /** 没有「从未提交过又已删掉」这一档可报时（命令没问成、或退回文本态的 svn）就是空集。
          *  第五十六批起 svn 那条路也报幽灵了：{@code svn status --xml} 的 {@code revision="-1"}，
          *  见 {@link #svnSnap}。 */
         StatusList(String repo, Kind kind, Map<String, String> byRel, String note, String branch, boolean initial) {
-            this(repo, kind, byRel, note, branch, initial, java.util.Set.of());
+            this(repo, kind, byRel, note, branch, initial, java.util.Set.of(), null, null);
+        }
+        StatusList(String repo, Kind kind, Map<String, String> byRel, String note, String branch, boolean initial,
+                   Set<String> phantom) {
+            this(repo, kind, byRel, note, branch, initial, phantom, null, null);
         }
         static StatusList noRepo() { return new StatusList(null, null, Map.of(), null, null, false); }
     }
@@ -953,6 +961,7 @@ public final class Git {
         boolean cut = false;
         String branch = null;
         boolean initial = false;
+        Integer ahead = null, behind = null;
         if (k == Kind.GIT) {
             Path root = Path.of(repo).toAbsolutePath().normalize();
             String rel;
@@ -973,6 +982,8 @@ public final class Git {
             GitPorcelain gp = parsePorcelain(cr.out(), 500);
             branch = gp.branch();
             initial = gp.initial();
+            ahead = gp.ahead();
+            behind = gp.behind();
             for (Map.Entry<String, String> en : gp.byRepoRel().entrySet()) {
                 String r = stripDirPrefix(rel, en.getKey());
                 if (r == null || r.isBlank()) continue;
@@ -1013,13 +1024,15 @@ public final class Git {
                     : null, null, false, svnPh);
         }
         return new StatusList(repo, k, byRel,
-            cut ? "这一层下面的改动超过 500 个，只标了前 500 个" : null, branch, initial);
+            cut ? "这一层下面的改动超过 500 个，只标了前 500 个" : null, branch, initial,
+            java.util.Set.of(), ahead, behind);
     }
 
-    /** {@code git status --porcelain -z} 解析出来的东西：仓库根口径的改动表 + 头记录里的分支／初始仓库标记。 */
+    /** {@code git status --porcelain -z} 解析出来的东西：仓库根口径的改动表 + 头记录里的分支／初始仓库标记／领先落后。 */
     private record GitPorcelain(Map<String, String> byRepoRel, boolean cut, String branch, boolean initial,
-                                Set<String> phantom) {
-        static final GitPorcelain EMPTY = new GitPorcelain(Map.of(), false, null, false, java.util.Set.of());
+                                Set<String> phantom, Integer ahead, Integer behind) {
+        static final GitPorcelain EMPTY = new GitPorcelain(Map.of(), false, null, false, java.util.Set.of(),
+            null, null);
     }
 
     /**
@@ -1036,10 +1049,18 @@ public final class Git {
         Set<String> phantom = new HashSet<>();
         String[] parts = out.split("\u0000", -1);
         int from = 0;
+        Integer ahead = null, behind = null;
         if (parts.length > 0 && parts[0].startsWith("## ")) {
             from = 1;
             branch = parseBranch(parts[0]);
             initial = parts[0].contains("No commits yet on ");
+            // 头记录形如 `## main...origin/main [ahead 1, behind 2]`；没配上游时没有方括号，
+            // 上游 gone 时是 `[gone]`——这两种都不填数，留给界面念「未上报」，不许冒充 0。
+            java.util.regex.Matcher zone = java.util.regex.Pattern.compile("\\[([^\\]]+)\\]").matcher(parts[0]);
+            if (zone.find()) {
+                ahead = countIn(zone.group(1), "ahead");
+                behind = countIn(zone.group(1), "behind");
+            }
         }
         for (int i = from; i < parts.length; i++) {
             String t = parts[i];
@@ -1056,7 +1077,13 @@ public final class Git {
             if ("AD".equals(code)) phantom.add(p);
             if (byRel.size() >= cap) { cut = true; break; }
         }
-        return new GitPorcelain(byRel, cut, branch, initial, phantom);
+        return new GitPorcelain(byRel, cut, branch, initial, phantom, ahead, behind);
+    }
+
+    /** 从 {@code [ahead 1, behind 2]} 里取一个数；没出现就 null（不把「没写」读成 0）。 */
+    private static Integer countIn(String s, String word) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b" + word + " (\\d+)").matcher(s);
+        return m.find() ? Integer.valueOf(m.group(1)) : null;
     }
 
     // ---------- 目录树展开用的状态快照 ----------
@@ -1430,7 +1457,7 @@ public final class Git {
         String note = cut ? "这一层下面的改动超过 500 个，只标了前 500 个"
             : gp.cut() ? "仓库里的改动超过 " + STATUS_SNAP_CAP + " 个（读到上限就停了），这一层可能少标了一部分"
             : null;
-        return new StatusList(repo, k, byRel, note, gp.branch(), gp.initial(), ph);
+        return new StatusList(repo, k, byRel, note, gp.branch(), gp.initial(), ph, gp.ahead(), gp.behind());
     }
 
     /**
@@ -3777,19 +3804,23 @@ public final class Git {
      *
      * @param upstream 形如 {@code origin/master}；分支配了远端但本地还没有那个跟踪引用时为 null（git 自己标 {@code [gone]}）
      * @param url      svn 的仓库 URL；git 那边看 {@code remote}/{@code remoteUrl}
+     * @param pending  {@code ahead > 0} 时本地领先上游的那几个提交（最多 20 条，给「已提交、还没推送」
+     *                 这一块逐条念）；没有领先、或领先数读不出来时是空表——空表不能说成「没有未推送的提交」，
+     *                 那是 {@code ahead} 的活
      */
     public record RepoInfo(String repo, Kind kind, String branch, String upstream, String remote,
-                           String remoteUrl, Integer ahead, Integer behind, String url, String revision, String note) {}
+                           String remoteUrl, Integer ahead, Integer behind, String url, String revision, String note,
+                           List<LogEntry> pending) {}
 
     /** 读一个仓库的分支/上游/远端（git）或 URL/修订号（svn）；只读，不 fetch、不改任何东西。 */
     public static RepoInfo info(String repo) {
         Kind k = kindOf(repo);
         if (k == null) return new RepoInfo(repo, null, null, null, null, null, null, null, null, null,
-            "这里不是 git / svn 仓库根: " + repo);
+            "这里不是 git / svn 仓库根: " + repo, List.of());
         if (k == Kind.SVN) {
             String u = oneLine(run(List.of("svn", "--non-interactive", "info", "--show-item", "url", repo), 10));
             return new RepoInfo(repo, k, null, null, null, null, null, null, maskUrl(u), svnRevision(repo),
-                "svn 提交即入库，没有推送这一步");
+                "svn 提交即入库，没有推送这一步", List.of());
         }
         String branch = oneLine(run(git(repo, "rev-parse", "--abbrev-ref", "HEAD"), 10));
         String upstream = oneLine(run(git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"), 10));
@@ -3815,7 +3846,15 @@ public final class Git {
         } else {
             note = "分支 " + (branch == null ? "（读不出）" : branch) + " 没有配置远端与上游，这一步没法推送";
         }
-        return new RepoInfo(repo, k, branch, upstream, remote, remoteUrl, ahead, behind, null, null, note);
+        // 已经提交、还没推送的那几个提交：只在确实领先时多问一条 git log（20 条封顶）。
+        // 这一条只服务于「让用户看见哪些提交没推」，读不到就留空表；ahead 本身照旧按上面的口径念。
+        List<LogEntry> pending = List.of();
+        if (ahead != null && ahead > 0) {
+            ApplyResult p = runProc(gitRo(repo, "log", "-n", "20",
+                "--pretty=format:%x1e%h%x1f%an%x1f%ad%x1f%s", "--date=format:%Y-%m-%d %H:%M", "@{u}..HEAD"), 20);
+            if (p.ok()) pending = parseLog(p.out());
+        }
+        return new RepoInfo(repo, k, branch, upstream, remote, remoteUrl, ahead, behind, null, null, note, pending);
     }
 
     /** 命令输出的一行读数：空白与 null 统一成 null（「没报」），不改写成空串（会被读成「报了个空值」）。 */

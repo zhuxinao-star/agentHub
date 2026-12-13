@@ -6726,6 +6726,7 @@ function fsFlatRepoGroup(title, cls, ri, files, note, hidden) {
   const tips = [
     files.length + ' 个文件 · ' + fsStatusSum(files),
     (ri.kind || '') + (ri.branch ? ' · ' + ri.branch : ''),
+    Number(ri.ahead) > 0 ? '另有 ' + Number(ri.ahead) + ' 个提交已提交、还没推送（在清单上面点「推送…」）' : '',
     ri.display && ri.display !== '.' ? '仓库位置：' + ri.display : '',
     note || '', ri.note || '',
     ngone ? '其中 ' + ngone + ' 个磁盘上已经没有这个文件：提交会把「删掉它」一起记进版本库' : '',
@@ -6740,9 +6741,27 @@ function fsFlatRepoGroup(title, cls, ri, files, note, hidden) {
       <b>${esc(title)}</b>${addGroup}</summary>
     <div class="frows">${files.map(fsFlatRow).join('')}</div></details>`;
 }
+/** 「已提交、还没推送」恒显一块：这些提交不在改动清单里（工作区是干净的），
+ *  不单独摆出来用户就只剩「用命令撤销提交再重提」这一条路。每个仓库一枚「推送…」，
+ *  点进去就是提交层，预检只按仓库问、不拿勾选凑数。领先数读不到的仓库不摆在这儿（不当成 0），
+ *  提交层里按仓库逐个念「未上报」与原因。 */
+function fsPendingBoxHtml(repos) {
+  const pend = (repos || []).filter(ri => ri.kind === 'git' && Number(ri.ahead) > 0);
+  if (!pend.length) return '';
+  const total = pend.reduce((n, ri) => n + Number(ri.ahead || 0), 0);
+  const rows = pend.map(ri => `<div class="vcline">
+    <b>${esc(ri.display && ri.display !== '.' ? ri.display : baseName(ri.repo))}</b>
+    <span class="muted small">${esc(ri.branch || '分支未上报')} · ${Number(ri.ahead)} 个提交已提交、还没推送</span>
+    <button type="button" class="ghost mini vcpush" data-vcs-act="push-repo" data-repo="${escA(ri.repo)}"
+      title="${escA('打开提交层，把这个仓库已提交、还没推送的提交推到它自己的上游（不用撤销提交）：' + ri.repo)}">推送…</button></div>`).join('');
+  return `<div class="box warn fsPending"><b>还有 ${total} 个提交已经提交、但还没推送</b>
+    <div class="muted small">不用撤销提交再重来：点「推送…」把已经提交、还没推送的提交推到各仓库自己的上游。</div>
+    <div class="vclist">${rows}</div></div>`;
+}
 function fsFlatHtml(r) {
   fsGroups.clear();
   const repos = (r.repos || []).map((x, i) => Object.assign({ i }, x));
+  const pending = fsPendingBoxHtml(repos);
   const out = [];
   const changed = [], untracked = [];
   repos.forEach(ri => {
@@ -6783,10 +6802,12 @@ function fsFlatHtml(r) {
     untracked, 'untracked'));
   const notes = (r.notes || []).map(x => `<div class="box warn"><b>有的仓库没列进来</b><div class="muted small">${esc(x)}</div></div>`);
   if (!out.filter(Boolean).length) {
-    notes.push(`<div class="muted">${repos.length ? '这些仓库都没有未提交的改动——这份清单只列 git / svn 报出来的改动（同一份状态最长记 120 秒，刚在 IDE 里改过就点上面「刷新」重问）。'
+    notes.push(`<div class="muted">${repos.length
+      ? (pending ? '这些仓库没有未提交的改动；上面那几条已提交、还没推送——不用撤销提交，点「推送…」即可。'
+        : '这些仓库都没有未提交的改动——这份清单只列 git / svn 报出来的改动（同一份状态最长记 120 秒，刚在 IDE 里改过就点上面「刷新」重问）。')
       : '这个目录下面没找到 git / svn 仓库。不在任何仓库里的文件提交不了，所以不进这份清单；要看它们请切回「目录树」。'}</div>`);
   }
-  return notes.join('') + out.join('');
+  return pending + notes.join('') + out.join('');
 }
 async function loadFsChanges(fresh) {
   const box = $('#fsTree'), head = $('#fsPath');
@@ -10481,6 +10502,7 @@ document.addEventListener('click', (e) => {
     else if (what === 'fs-add-dir') fsVcsAdd([act.dataset.p || ''], act);   // 目录那一枚交的是目录本身，递归由后端那条命令自己管
     else if (what === 'fs-add-group') fsVcsAddGroup(act);
     else if (what === 'fs-del-group') fsDelGroupChecked(act);
+    else if (what === 'push-repo') openCommit('fs', '', [act.dataset.repo || '']);
     else if (what === 'use-msg') vcUseMsg(act.dataset.msg || '');
     else if (what === 'ws-diff') openWsDiff(act.dataset.path || '');
     else if (what === 'mvn-open') openMvn(act.dataset.path || '');
@@ -15090,7 +15112,10 @@ $('#fdOpen').onclick = () => {
    有一组该提交却没提交成功时，③不会去推任何东西（推的可能是上一次没推上去的提交，那不是你要的）。
    svn 提交即入库、没有③这一步，后端把这句原话回出来，界面照原样念。
    身份（git 的 user.name / email）一概不碰，没配就把命令原话摊在结果里。 */
-const vcCtx = { scope: 'fs', taskId: '', paths: [], plan: null, busy: false, seq: 0, runSeq: 0 };
+// repos：这一层要看的仓库根。从改动清单的「推送…」进来时只有仓库、没有勾选文件；
+// 普通勾选进来时预检完会把各仓库根记下来——这样提交完文件从勾选里摘掉之后，
+// 还能按仓库再问一次「有没有已提交、没推送的提交」，不必撤销提交再重来。
+const vcCtx = { scope: 'fs', taskId: '', paths: [], repos: [], plan: null, busy: false, seq: 0, runSeq: 0 };
 function vcCurrent(seq, runSeq) {
   return seq === vcCtx.seq && (runSeq == null || runSeq === vcCtx.runSeq) && !$('#vcModal').hidden;
 }
@@ -15098,23 +15123,43 @@ const BUCKET_ZH = { add: '要先加入 VCS', commit: '可以提交', skip: '这�
 function commitSel(scope, taskId) { return scope === 'task' ? taskSelOf(taskId) : fsSel; }
 function vcErr(msg) { const e = $('#vcErr'); if (!e) return; e.hidden = false; e.textContent = msg; }
 function vcBusy(on) { vcCtx.busy = on; vcSync(); }
-/** 这一份勾选里各桶各几个：按钮的可用性只由它算，不靠"按钮消失"表达状态。 */
+/** 这一份勾选里各桶各几个：按钮的可用性只由它算，不靠"按钮消失"表达状态。
+ *  pending＝各 git 仓库领先上游的提交数（已提交、还没推送）；unknown＝领先数读不出来的仓库数
+ *  （没配上游或状态命令没给出头记录）——读不到不许当 0 算，界面要照实念「未上报」。 */
 function vcCounts() {
   const gs = (vcCtx.plan && vcCtx.plan.groups) || [];
-  let add = 0, commit = 0;
-  gs.forEach(g => (g.files || []).forEach(x => {
-    if (x.bucket === 'add') add++; else if (x.bucket === 'commit') commit++;
-  }));
-  return { add, commit, git: gs.some(g => g.kind === 'git'), n: gs.length };
+  let add = 0, commit = 0, pending = 0, pendingRepos = 0, unknown = 0;
+  gs.forEach(g => {
+    (g.files || []).forEach(x => {
+      if (x.bucket === 'add') add++; else if (x.bucket === 'commit') commit++;
+    });
+    if (g.kind === 'git') {
+      const a = g.info ? g.info.ahead : null;
+      if (a == null) unknown++;
+      else if (a > 0) { pending += a; pendingRepos++; }
+    }
+  });
+  return { add, commit, pending, pendingRepos, unknown, git: gs.some(g => g.kind === 'git'), n: gs.length };
 }
 function vcSync() {
   const c = vcCounts(), lock = vcCtx.busy;
   const set = (sel, en, txt) => { const el = $(sel); if (!el) return; el.disabled = !en; if (txt != null) el.textContent = txt; };
   set('#vcAdd', !lock && c.add > 0, '① 加入 VCS' + (c.add ? '（' + c.add + ' 个）' : ''));
   set('#vcGo', !lock && c.commit > 0, '② 提交' + (c.commit ? '（' + c.commit + ' 个）' : ''));
-  set('#vcPush', !lock && c.git, c.commit ? '③ 提交并推送' : '③ 只推送（这一轮没有要提交的）');
+  // ③ 不再只服务"这一轮要提交的文件"：这一轮没有要提交的，也要能把已经提交、还没推送的提交推上去。
+  const pushTxt = c.commit > 0 ? '③ 提交并推送'
+    : c.pendingRepos ? '③ 推送（' + c.pending + ' 个提交未推送）'
+      : c.unknown > 0 ? '③ 只推送（领先数未上报）'
+        : '③ 只推送（没有未推送的提交）';
+  set('#vcPush', !lock && c.git, pushTxt);
+  const pb = $('#vcPush');
+  if (pb) pb.title = c.commit > 0
+    ? '先做②的提交，再把每个 git 分支推到它自己配置的上游；没配上游的仓库不推，原因原话报回来'
+    : '这一轮没有要提交的文件：只把已经提交、还没推送的提交推到它自己配置的上游（不撤销提交、不重新提交）；'
+      + '没配上游的仓库不推，原因原话报回来';
   set('#vcPlanBtn', !lock);
-  set('#vcPull', !lock && (vcCtx.plan != null));
+  // 「先拉取更新」按文件跑（git pull / svn update）；只按仓库问的这一路没有文件可拉，置灰而不是点了报错。
+  set('#vcPull', !lock && (vcCtx.plan != null) && vcCtx.paths.length > 0);
 }
 /** 仓库事实那一行：读不到的一律念「未上报」，不许用空串或 0 冒充「报了个零」。 */
 function vcInfoLine(i) {
@@ -15127,20 +15172,28 @@ function vcInfoLine(i) {
     i.behind == null ? '落后未上报' : '落后 ' + i.behind + ' 个提交'];
   return bits.join(' · ') + (i.note ? '（' + i.note + '）' : '');
 }
-async function openCommit(scope, taskId) {
+/** 打开提交层。repos 非空＝「只按仓库看未推送的提交」（从改动清单那枚「推送…」进来：
+ *  没有文件可勾，也不拿别处还勾着的文件来凑数）。 */
+async function openCommit(scope, taskId, repos) {
   taskId = taskId || '';
+  const reps = (repos || []).map(String).filter(Boolean);
   const map = commitSel(scope, taskId);
-  const paths = [...map.values()];
-  if (!paths.length) return;
-  vcCtx.scope = scope; vcCtx.taskId = taskId; vcCtx.paths = paths; vcCtx.plan = null; vcCtx.busy = false;
+  // 按仓库来的这一路忽略勾选：用户点的是某个仓库的「推送…」，别把另一个仓库勾着的文件带进来。
+  const paths = reps.length ? [] : [...map.values()];
+  if (!paths.length && !reps.length) return;
+  vcCtx.scope = scope; vcCtx.taskId = taskId; vcCtx.paths = paths; vcCtx.repos = reps;
+  vcCtx.plan = null; vcCtx.busy = false;
   vcCtx.seq++; vcCtx.runSeq++;   // 换一份勾选：在飞预检、提交/推送/拉取回包全部作废
   $('#vcMsg').value = '';
   $('#vcMsgFrom').textContent = '';
   $('#vcRecent').open = false;
   $('#vcRecentSum').textContent = '从最近提交说明里挑一条（每个仓库最近 ' + VC_RECENT_N + ' 条）';
   $('#vcRecentBody').innerHTML = '<div class="muted small">预检跑完后自动列出各仓库最近的提交说明。</div>';
-  $('#vcTitle').textContent = scope === 'task' ? '这条任务勾选文件的版本操作' : '文件树勾选文件的版本操作';
-  $('#vcSub').textContent = paths.length + ' 个文件 · 预检中…';
+  $('#vcTitle').textContent = reps.length
+    ? '未推送的提交（按仓库）'
+    : scope === 'task' ? '这条任务勾选文件的版本操作' : '文件树勾选文件的版本操作';
+  $('#vcSub').textContent = paths.length ? paths.length + ' 个文件 · 预检中…'
+    : reps.length + ' 个仓库 · 预检中…';
   $('#vcGroups').innerHTML = '<div class="muted small" style="padding:6px 2px">'
     + '正在按所属仓库实问 git / svn 的状态（只读，一个字节都不写）…</div>';
   $('#vcErr').hidden = true; $('#vcOut').innerHTML = '';
@@ -15156,10 +15209,11 @@ async function vcPlan() {
   // 用户看到「可以提交」点的却是另一批文件。所以回来的时候只认「还是不是我这一发」。
   const seq = vcCtx.seq;
   const paths = vcCtx.paths.slice();
+  const repos = (vcCtx.repos || []).slice();
   vcBusy(true);
   $('#vcErr').hidden = true;
   let r;
-  try { r = await jpost('/api/vcs/plan', { paths }); }
+  try { r = await jpost('/api/vcs/plan', { paths, repos }); }
   catch (e) {
     if (!vcCurrent(seq)) return;
     vcBusy(false); vcCtx.plan = null; vcSync(); $('#vcGroups').innerHTML = ''; vcErr('预检请求失败：' + (e && e.message || e)); return;
@@ -15176,6 +15230,9 @@ async function vcPlan() {
   }
   vcCtx.plan = r;
   const groups = r.groups || [];
+  // 预检回来的仓库根记下来：等会儿提交完、文件从勾选里摘光了，还要按这些仓库再问一次
+  // 「有没有已提交、没推送的提交」——否则 ③ 会因为没有勾选文件而永远点不亮。
+  vcCtx.repos = groups.map(g => g.repo).filter(Boolean);
   // 这一页只列「真的要动版本库」的那些：要先加入 VCS 的、可以直接提交的。
   // 已经和已提交版本一致、被忽略规则挡住、有冲突、磁盘上没有的、没落进仓库的——这些这一步轮不到，
   // 摊在清单里只会让人以为「这么多都要提」，既费眼又容易点错。但也不许悄悄不念：
@@ -15206,16 +15263,53 @@ async function vcPlan() {
       <b>${esc(x.rel || x.abs || '')}</b> <span class="muted small">${esc(x.repo ? x.repo + ' · ' : '')}${
         esc(x.reason || '这一步轮不到它')}</span></div>`;
   };
+  /** 一组「已提交、还没推送」的提交：这一块只讲这一件事——不用撤销提交，点 ③ 推上去。 */
+  const pendingHtml = (g) => {
+    const i = g.info || {}, es = i.pending || [];
+    const more = Number(i.pendingMore || 0);
+    return `<div class="vcgroup vcpending"><div class="vchead"><b>${esc(g.repoName || g.repo || '?')}</b>
+        <span class="pill ${g.kind === 'svn' ? 'free' : 'write'}">${esc(g.kind || '类型未上报')}</span>
+        <span class="vcinfo">${esc(vcInfoLine(i))}</span></div>
+      <div class="muted small" style="padding:2px 0 4px">这些提交已经在本地提交了，只差推送——
+        不用撤销提交、也不用重新提交，直接点下面 <b>③</b> 把已经提交、还没推送的提交推到上游。</div>
+      <div class="vclist">${es.map(e => `<div class="vcline">
+        <b>${esc(e.rev || '?')}</b> <span class="muted small">${esc((e.when || '') + ' · ' + (e.author || ''))}</span>
+        ${esc(e.subject || '（没有说明）')}</div>`).join('')
+        || '<div class="vcline muted">提交清单没读出来（git log 没跑成），但领先数说确实有没推送的提交。</div>'}</div>
+      ${more > 0 ? `<div class="muted small">另有 ${more} 个更早的提交没列在这儿；③ 会一起推。</div>` : ''}</div>`;
+  };
   const out = [];
-  let shownCount = 0, shownGroups = 0;
+  let shownCount = 0, shownGroups = 0, pendingAll = 0, pendingRepoN = 0, unknownRepos = 0;
   groups.forEach(g => {
     const rows = (g.files || []).filter(GO);
-    if (!rows.length) return;   // 这一组一个都进不了这一步：整组不占位置，它的文件在下面那段里逐条念
-    shownCount += rows.length; shownGroups++;
-    out.push(`<div class="vcgroup"><div class="vchead"><b>${esc(g.repoName || g.repo || '?')}</b>
-        <span class="pill ${g.kind === 'svn' ? 'free' : 'write'}">${esc(g.kind || '类型未上报')}</span>
-        <span class="vcinfo">${esc(vcInfoLine(g.info))}</span></div>
-      <div class="vclist">${rows.map(rowHtml).join('')}</div></div>`);
+    const i = g.info || {};
+    // 领先数读不到时 ahead 是 null，不能当 0：unknownRepos 单独数，界面念「未上报」。
+    const ahead = g.kind === 'git' && i.ahead != null && Number(i.ahead) > 0 ? Number(i.ahead) : 0;
+    if (ahead) { pendingAll += ahead; pendingRepoN++; }
+    if (g.kind === 'git' && i.ahead == null) unknownRepos++;
+    if (rows.length) {
+      shownCount += rows.length; shownGroups++;
+      out.push(`<div class="vcgroup"><div class="vchead"><b>${esc(g.repoName || g.repo || '?')}</b>
+          <span class="pill ${g.kind === 'svn' ? 'free' : 'write'}">${esc(g.kind || '类型未上报')}</span>
+          <span class="vcinfo">${esc(vcInfoLine(i))}</span></div>
+        <div class="vclist">${rows.map(rowHtml).join('')}</div>
+        ${ahead ? `<div class="muted small" style="padding-top:4px">这个仓库另外还有 <b>${ahead}</b> 个提交已经提交、还没推送：点 ③ 会一起推上去。</div>` : ''}</div>`);
+      return;
+    }
+    // 这一组没有文件要动、但确实有没推送的提交：照样摆出来，③ 推它。
+    if (ahead) { out.push(pendingHtml(g)); return; }
+    // 只按仓库进来的这一路（没有勾选文件）：每个仓库都要有说法，不能端出空白。
+    if (!paths.length) {
+      if (g.kind === 'git') out.push(`<div class="vcgroup"><div class="vchead"><b>${esc(g.repoName || g.repo || '?')}</b>
+          <span class="pill write">${esc(g.kind)}</span>
+          <span class="vcinfo">${esc(vcInfoLine(i))}</span></div>
+        <div class="muted small" style="padding:4px 0">${i.ahead == null
+          ? '领先/落后读不出来，不能当成「没有未推送的提交」：' + esc(i.note || '仓库没给原因')
+          : '本地与上游一致，没有未推送的提交。'}</div></div>`);
+      else out.push(`<div class="vcgroup"><div class="vchead"><b>${esc(g.repoName || g.repo || '?')}</b>
+          <span class="pill free">svn</span><span class="vcinfo">${esc(vcInfoLine(i))}</span></div>
+        <div class="muted small" style="padding:4px 0">svn 提交即入库，没有推送这一步。</div></div>`);
+    }
   });
   // 没进这一步的那些按原因归类：恒显一行「有多少、为什么」，逐条清单收进可展开的那一段。
   const WHY = { clean: '和已提交版本一致', ignored: '被忽略规则挡住', conflict: '有未解决的冲突',
@@ -15231,7 +15325,16 @@ async function vcPlan() {
   const whyTxt = [...cats.entries()].map(([c, n]) => WHY_ZH[c] + ' ' + n).join(' · ');
   const total = paths.length;
   let note = '';
-  if (cats.size) {
+  if (!total) {
+    // 只按仓库进来：没有文件清单，要念的只是「哪些仓库没进来」和「是不是真没有未推送的提交」。
+    if ((r.skipped || []).length) {
+      note = `<div class="box warn"><b>有 ${r.skipped.length} 个仓库没进来</b>
+        <div class="vclist">${r.skipped.map(s => `<div class="vcline"><b>${esc(s.path || '')}</b>
+          <span class="muted small">${esc(s.reason || '没给原因')}</span></div>`).join('')}</div></div>`;
+    }
+    if (!groups.length && !note) note = '<div class="box warn"><b>预检没找到任何仓库</b>给出的路径不是 git / svn 仓库根。</div>';
+    if (groups.length && !out.length) note = '<div class="box ok"><b>这些仓库没有未推送的提交</b></div>';
+  } else if (cats.size) {
     const head = shownCount
       ? `你勾选了 <b>${total}</b> 个文件，这一页列的是轮得到下一步的 <b>${shownCount}</b> 个（下面就是它们）。`
       : `你勾选的 <b>${total}</b> 个文件，这一步一个都轮不到。`;
@@ -15239,11 +15342,21 @@ async function vcPlan() {
       另外 <b>${omitted.length + noReport}</b> 个轮不到这一步：${esc(whyTxt)}。
       <details><summary>展开看轮不到的是哪些、各自什么原因</summary>
         <div class="vclist">${omitted.map(omitHtml).join('')}</div></details></div>`;
+  } else if (!shownCount && !pendingAll) {
+    note = '<div class="box ok"><b>这些仓库没有要提交的改动，也没有未推送的提交</b>'
+      + '<div class="muted small">本地与上游一致；要提别的文件，回清单重新勾。</div></div>';
   }
-  if (!shownCount && !cats.size) note = '<div class="box warn"><b>预检没找到任何仓库</b>勾选的路径都不在 git / svn 工作副本里。</div>';
+  if (unknownRepos) {
+    note += `<div class="box warn"><b>有 ${unknownRepos} 个仓库的领先/落后读不出来</b>`
+      + '<div class="muted small">没配上游或状态命令没给出头记录——不能当成「没有未推送的提交」，'
+      + '每个仓库的原话见各组的仓库事实那一行。</div></div>';
+  }
   $('#vcSub').textContent = shownCount
     ? '这一步要动 ' + shownCount + ' 个文件 · 分属 ' + shownGroups + ' 个仓库'
-    : '勾选的 ' + total + ' 个文件这一步都轮不到';
+      + (pendingAll ? ' · 另有 ' + pendingAll + ' 个提交未推送' : '')
+    : pendingRepoN ? '已提交、还没推送：' + pendingAll + ' 个提交 · 分属 ' + pendingRepoN + ' 个仓库'
+      : total ? '勾选的 ' + total + ' 个文件这一步都轮不到'
+        : (unknownRepos ? '领先数未上报：' + unknownRepos + ' 个仓库（不当成没有未推送）' : '这些仓库没有未推送的提交');
   $('#vcGroups').innerHTML = note + out.join('');
   vcSync();   // 分组算出来了必须同步一次按钮：vcBusy(false) 早于 plan 落位，那时数还是 0
   vcRecentLoad(r);
@@ -15375,16 +15488,25 @@ function vcGroupCard(c, action) {
         : (c.err || c.out || '（命令没有输出，也没有报错）'))}</div>
     ${c.info ? '<div class="vcinfo">' + esc(vcInfoLine(c.info)) + '</div>' : ''}</div>`;
 }
-/** ①②③ 共用的执行入口：action='add'|'commit'|'push'。 */
+/** ①②③ 共用的执行入口：action='add'|'commit'|'push'。
+ *  ③ 分两种口径：这一轮有能提交的文件 → 先提交再推送（老口径）；
+ *  这一轮没有要提交的文件 → <b>只推送</b>，把已经提交、还没推送的提交直接推上去——
+ *  绝不为了推一次而「撤销提交再重提」，那正是用户报的坑。 */
 async function vcRun(action) {
   if (vcCtx.busy) return;
   const seq = vcCtx.seq, runSeq = ++vcCtx.runSeq;
   const scope = vcCtx.scope, taskId = vcCtx.taskId;
-  const paths = vcCtx.paths.slice(), plan = vcCtx.plan;
+  const paths = vcCtx.paths.slice(), repos = (vcCtx.repos || []).slice(), plan = vcCtx.plan;
   const msg = ($('#vcMsg').value || '').trim();
   const current = () => vcCurrent(seq, runSeq);
-  if (!paths.length) return vcErr('已经没有勾选的文件了：关闭这一层，重新勾选后再来。');
   const c = vcCounts();
+  // 没有勾选文件也能推：按仓库问的这一路只认 repos。
+  const pushOnly = action === 'push' && c.commit === 0;
+  if (!paths.length && !(pushOnly && repos.length)) {
+    return vcErr(action === 'push'
+      ? '没有可推送的仓库：关闭这一层，按仓库或勾选文件再来。'
+      : '已经没有勾选的文件了：关闭这一层，重新勾选后再来。');
+  }
   if (action !== 'add' && c.commit > 0 && !msg) {
     vcErr('提交说明不能为空：写清这次提交了什么再点确认。');
     $('#vcMsg').focus();
@@ -15394,15 +15516,21 @@ async function vcRun(action) {
   $('#vcErr').hidden = true;
   const doing = { add: '正在把勾选里还没纳入版本管理的文件登记进 git / svn…',
     commit: '正在提交，git / svn 可能要等几秒…',
-    push: '正在提交，提交成功后再推送，可能要等十几秒…' }[action];
+    push: pushOnly ? '正在推送已经提交、还没推送的提交（不撤销、不重提），可能要等十几秒…'
+      : '正在提交，提交成功后再推送，可能要等十几秒…' }[action];
   $('#vcOut').innerHTML = '<div class="muted small" style="padding:6px 2px">' + doing + '</div>';
   let res = null, pushRes = null;
   try {
     if (action === 'add') res = await jpost('/api/vcs/add', { paths });
-    else {
+    else if (action === 'commit') res = await jpost('/api/vcs/commit', { message: msg, paths });
+    else if (pushOnly) {
+      // 这一轮没有要提交的：不要再拿空文件去 commit，直接把已经提交的提交推上去。
+      pushRes = await jpost('/api/vcs/push', { paths, repos });
+      if (!current()) return;
+    } else {
       res = await jpost('/api/vcs/commit', { message: msg, paths });
       if (!current()) return;
-      if (action === 'push' && res && !res.error) {
+      if (res && !res.error) {
         // 有一组「本该提交」却没提交成功 → 不推。判据来自请求发起时的计划快照，
         // 不能读当前 vcCtx.plan——await 期间用户可能已经换了另一批文件。
         const expect = new Set(((plan || {}).groups || []).filter(g => g.kind === 'git'
@@ -15412,7 +15540,7 @@ async function vcRun(action) {
           pushRes = { error: '有 ' + failed.length + ' 个仓库这次没提交成功，推送这一步没有执行：'
             + failed.map(x => x.repoName || x.repo).join('、') + '。把提交修好再点一次。' };
         } else {
-          pushRes = await jpost('/api/vcs/push', { paths });
+          pushRes = await jpost('/api/vcs/push', { paths, repos });
           if (!current()) return;
         }
       }
@@ -15421,29 +15549,38 @@ async function vcRun(action) {
     if (!current()) return;
     vcBusy(false);
     $('#vcOut').innerHTML = '';
-    vcErr((action === 'add' ? '加入' : action === 'commit' ? '提交' : '提交或推送') + '请求失败：' + (e && e.message || e));
+    vcErr((action === 'add' ? '加入' : action === 'commit' ? '提交' : (pushOnly ? '推送' : '提交或推送'))
+      + '请求失败：' + (e && e.message || e));
     return;
   }
   if (!current()) return;
-  if (!res || res.error) {
+  // 只推送这一路没有 commit 回包，不能拿「res 为空」当失败。
+  if (!pushOnly && (!res || res.error)) {
     vcBusy(false);
     $('#vcOut').innerHTML = '';
     vcErr((res && res.error) || '后端没给原因（这一步可能没执行，先看服务日志）');
     return;
   }
-  const out = (res.groups || []).map(x => vcGroupCard(x, action === 'add' ? '加入版本管理' : '提交'));
-  if ((res.skipped || []).length) {
-    out.push('<div class="box warn"><b>这些路径没进这一步</b><div class="muted small">'
-      + res.skipped.map(s => esc((s.path || '') + '：' + (s.reason || ''))).join('<br>') + '</div></div>');
+  const out = [];
+  if (!pushOnly) {
+    (res.groups || []).forEach(x => out.push(vcGroupCard(x, action === 'add' ? '加入版本管理' : '提交')));
+    if ((res.skipped || []).length) {
+      out.push('<div class="box warn"><b>这些路径没进这一步</b><div class="muted small">'
+        + res.skipped.map(s => esc((s.path || '') + '：' + (s.reason || ''))).join('<br>') + '</div></div>');
+    }
+  } else {
+    out.push('<div class="box info"><b>这一轮没有要提交的文件</b>'
+      + '<div class="muted small">没有撤销提交、也没有重新提交——只把已经提交、还没推送的提交推到各仓库自己的上游。</div></div>');
   }
   if (action === 'push') {
     if (pushRes && pushRes.error) out.push('<div class="box err"><b>没有推送</b><div class="muted small">'
       + esc(pushRes.error) + '</div></div>');
     else if (pushRes) (pushRes.groups || []).forEach(x => out.push(vcGroupCard(x, '推送')));
-    else out.push('<div class="box warn"><b>没有推送</b><div class="muted small">提交这一步就没成功，推送没有执行。</div></div>');
+    else out.push('<div class="box warn"><b>没有推送</b><div class="muted small">'
+      + (pushOnly ? '推送这一步没拿到回包，先看服务日志。' : '提交这一步就没成功，推送没有执行。') + '</div></div>');
   }
   // 真提交进去的那些当场从<b>请求所属的那一份</b>勾选里摘掉；失败的与「轮不到」的原样留着。
-  if (action !== 'add') {
+  if (!pushOnly && action !== 'add') {
     const doneKeys = new Set();
     (res.groups || []).forEach(g => (g.done || []).forEach(p => doneKeys.add(normAbs(String(p)))));
     if (doneKeys.size) {
@@ -15465,12 +15602,13 @@ async function vcRun(action) {
       + esc((e && e.message) || e) + '</div></div>');
   }
   if (!current()) return;
-  // 勾选已经空了就别再发预检：后端只会回一句「没有勾选任何文件」，白等一个来回还像出错了。
-  if (vcCtx.paths.length) await vcPlan();
+  // 勾选摘光了也照样重问：仓库根还记着，要看到「提交完留下的那些没推送的提交」——
+  // 这一问正是让 ③ 在提交后仍然能推的关键，不再出现「只能撤销提交再重提」。
+  if (vcCtx.paths.length || (vcCtx.repos || []).length) await vcPlan();
   else {
     vcCtx.plan = null; vcBusy(false);
-    $('#vcGroups').innerHTML = '<div class="box ok"><b>这一批勾选已全部提交完</b>'
-      + '<div class="muted small">勾选清掉了，下一次打开这一层不会再把它们带进预检。要再动别的文件，回清单重新勾。</div></div>';
+    $('#vcGroups').innerHTML = '<div class="box ok"><b>这一步没有留下可再看的内容</b>'
+      + '<div class="muted small">勾选与仓库都清空了；要再动别的文件，回清单重新勾。</div></div>';
   }
 }
 $('#vcGo').onclick = () => vcRun('commit');

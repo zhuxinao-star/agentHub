@@ -396,6 +396,10 @@ public final class FsBrowser {
         ri.put("kind", r.kind() == Git.Kind.GIT ? "git" : "svn");
         ri.put("display", r.display());
         ri.put("branch", sl.branch());
+        // 领先/落后直接取 status 头记录里的 [ahead N]/[behind N]（零额外进程）；读不到就不放这两个键，
+        // 界面念「未上报」，不填 0 冒充「没有未推送的提交」。
+        if (sl.ahead() != null) ri.put("ahead", sl.ahead());
+        if (sl.behind() != null) ri.put("behind", sl.behind());
         ri.put("note", groupNote(r, sl));
         List<Map<String, Object>> files = new ArrayList<>();
         Path bdir = Path.of(base);

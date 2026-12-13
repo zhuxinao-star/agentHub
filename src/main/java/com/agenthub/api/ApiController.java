@@ -3492,11 +3492,21 @@ public class ApiController {
     @PostMapping("/api/vcs/plan")
     Map<String, Object> vcsPlan(@RequestBody(required = false) Map<String, Object> body) {
         Object rawPaths = body == null ? null : body.get("paths");
-        Map<String, Object> bad = pathsError(rawPaths);
-        if (bad != null) return bad;
-        Grouped g = groupByRepo((List<?>) rawPaths);
+        Object rawRepos = body == null ? null : body.get("repos");
+        List<?> paths = rawPaths instanceof List<?> l ? l : List.of();
+        List<?> reps = rawRepos instanceof List<?> l ? l : List.of();
+        if (paths.isEmpty() && reps.isEmpty()) {
+            return Map.of("ok", false, "error", "没有勾选任何文件，也没有给出仓库。");
+        }
+        if (paths.size() > 500) return Map.of("ok", false, "error", "一次最多 500 个文件，请分批。");
+        Grouped g = paths.isEmpty()
+            ? new Grouped(new LinkedHashMap<>(), new ArrayList<>()) : groupByRepo(paths);
+        Map<String, LinkedHashSet<String>> byRepo = new LinkedHashMap<>(g.byRepo());
+        List<Map<String, Object>> skipped = new ArrayList<>(g.skipped());
+        // 仓库也可以单独给（「只提交了没推送」那条路）：没有文件可勾时仍然要能看到哪个仓库领先几个提交。
+        for (Object o : reps) addRepoRoot(byRepo, skipped, o);
         List<Map<String, Object>> groups = new ArrayList<>();
-        for (Map.Entry<String, LinkedHashSet<String>> e : g.byRepo().entrySet()) {
+        for (Map.Entry<String, LinkedHashSet<String>> e : byRepo.entrySet()) {
             List<String> rels = new ArrayList<>(e.getValue());
             Map<String, Object> one = new LinkedHashMap<>();
             one.put("repo", e.getKey());
@@ -3505,17 +3515,42 @@ public class ApiController {
             one.put("kind", i.kind() == null ? null : (i.kind() == Git.Kind.SVN ? "svn" : "git"));
             one.put("info", infoJson(i));
             List<Map<String, Object>> files = new ArrayList<>();
-            for (Git.PathState p : Git.inspectPaths(e.getKey(), rels)) files.add(stateJson(p));
+            if (!rels.isEmpty()) for (Git.PathState p : Git.inspectPaths(e.getKey(), rels)) files.add(stateJson(p));
             one.put("files", files);
             groups.add(one);
         }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("ok", !groups.isEmpty());
         m.put("groups", groups);
-        m.put("skipped", g.skipped());
-        if (groups.isEmpty() && g.skipped().isEmpty()) m.put("error", "没有勾选任何文件。");
-        log.info("提交预检：{} 个仓库、{} 个轮不到的路径", groups.size(), g.skipped().size());
+        m.put("skipped", skipped);
+        if (groups.isEmpty() && skipped.isEmpty()) m.put("error", "没有勾选任何文件，也没有给出仓库。");
+        log.info("提交预检：{} 个仓库（其中 {} 个只按仓库问）、{} 个轮不到的路径",
+            groups.size(), reps.size(), skipped.size());
         return m;
+    }
+
+    /**
+     * 把「仓库根」这一种入参收进分组表：只认真的落在 git / svn 仓库根上的目录。
+     * 这一条给「只提交了、还没推送」补推用——那条路没有文件可勾，不能再拿相对路径套一遍。
+     */
+    private void addRepoRoot(Map<String, LinkedHashSet<String>> byRepo, List<Map<String, Object>> skipped,
+                             Object raw) {
+        String p = raw == null ? "" : String.valueOf(raw).trim();
+        if (p.isEmpty()) return;
+        Path abs;
+        try { abs = Path.of(p).toAbsolutePath().normalize(); }
+        catch (Exception e) { skipped.add(Map.of("path", p, "reason", "路径不合法")); return; }
+        if (!Files.isDirectory(abs)) {
+            skipped.add(Map.of("path", p, "reason", "目录不存在或不是目录"));
+            return;
+        }
+        if (Git.kindOf(abs.toString()) == null) {
+            skipped.add(Map.of("path", p, "reason", "不是 git / svn 仓库根（子目录不算，请输入仓库根）"));
+            return;
+        }
+        String secret = secretInRepo(abs);
+        if (secret != null) { skipped.add(Map.of("path", p, "reason", secret)); return; }
+        byRepo.computeIfAbsent(abs.toString(), x -> new LinkedHashSet<>());
     }
 
     /**
@@ -3591,19 +3626,29 @@ public class ApiController {
     @PostMapping("/api/vcs/push")
     Map<String, Object> vcsPush(@RequestBody(required = false) Map<String, Object> body) {
         Object rawPaths = body == null ? null : body.get("paths");
-        Map<String, Object> bad = pathsError(rawPaths);
-        if (bad != null) return bad;
-        Grouped g = groupByRepo((List<?>) rawPaths);
-        if (g.byRepo().isEmpty()) {
+        Object rawRepos = body == null ? null : body.get("repos");
+        List<?> paths = rawPaths instanceof List<?> l ? l : List.of();
+        List<?> reps = rawRepos instanceof List<?> l ? l : List.of();
+        if (paths.isEmpty() && reps.isEmpty()) {
+            return Map.of("ok", false, "error", "没有勾选任何文件，也没有给出仓库，没有可推送的。");
+        }
+        if (paths.size() > 500) return Map.of("ok", false, "error", "一次最多 500 个文件，请分批。");
+        Grouped g = paths.isEmpty()
+            ? new Grouped(new LinkedHashMap<>(), new ArrayList<>()) : groupByRepo(paths);
+        Map<String, LinkedHashSet<String>> byRepo = new LinkedHashMap<>(g.byRepo());
+        List<Map<String, Object>> skipped = new ArrayList<>(g.skipped());
+        // 「只提交了没推送」：没有文件可勾时按仓库直接推，不必撤销提交再重来。
+        for (Object o : reps) addRepoRoot(byRepo, skipped, o);
+        if (byRepo.isEmpty()) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("ok", false);
-            m.put("error", "勾选的文件没有一个落在 git / svn 仓库里，没有可推送的仓库。");
-            m.put("skipped", g.skipped());
+            m.put("error", "没有可推送的 git / svn 仓库（勾选的文件与给出的仓库都没落在仓库根上）。");
+            m.put("skipped", skipped);
             return m;
         }
         List<Map<String, Object>> pushes = new ArrayList<>();
         int pushed = 0;
-        for (String repo : g.byRepo().keySet()) {
+        for (String repo : byRepo.keySet()) {
             Git.PushResult r = Git.push(repo);
             Map<String, Object> c = new LinkedHashMap<>();
             c.put("repo", repo);
@@ -3619,13 +3664,18 @@ public class ApiController {
             c.put("err", clip(r.err(), 4000));
             c.put("info", infoJson(Git.info(repo)));
             pushes.add(c);
-            if (r.ok()) pushed++;
+            if (r.ok()) {
+                pushed++;
+                // 推成功后本地跟踪引用跟着前进，状态头里的 [ahead N] 已经不是旧值：
+                // 只作废这一个仓库的展示快照，改动清单下次就能把「未推送」收掉。
+                Git.dropStatusCacheFor(Path.of(repo));
+            }
         }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("ok", pushed == pushes.size());
         m.put("groups", pushes);
         m.put("done", pushed);
-        m.put("skipped", g.skipped());
+        m.put("skipped", skipped);
         log.info("推送请求：{} 个仓库（成功 {} 个）", pushes.size(), pushed);
         return m;
     }
@@ -4151,6 +4201,19 @@ public class ApiController {
         m.put("url", i.url());
         m.put("revision", i.revision());
         m.put("note", i.note());
+        // 已提交、还没推送的提交逐条给界面（最多 20 条）。空表不代表「没有」，见 pendingMore + ahead。
+        List<Map<String, Object>> pending = new ArrayList<>();
+        for (Git.LogEntry e : i.pending()) {
+            Map<String, Object> c = new LinkedHashMap<>();
+            c.put("rev", e.rev());
+            c.put("author", e.author());
+            c.put("when", e.when());
+            c.put("subject", e.subject());
+            pending.add(c);
+        }
+        m.put("pending", pending);
+        // 领先数比列出来的多，界面要写「还有 N 个没列」而不是假装全在这儿。
+        m.put("pendingMore", i.ahead() == null || i.ahead() <= pending.size() ? 0 : i.ahead() - pending.size());
         return m;
     }
 
