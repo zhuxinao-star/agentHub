@@ -231,12 +231,24 @@ const st = {
   detail: null, hex: false, seq: 0, loadSeq: 0,
 };
 
+/** 整页铺满可视区：高度量 .main 的真实可视高度写进 --fill-h（工具栏 + 三栏一起撑开）。 */
+function fitPage() {
+  if (typeof window.fitMainView === "function") window.fitMainView("#v-redis");
+}
 function enter() {
   const host = document.getElementById("v-redis");
   if (!host) return;
   if (!st.built) { host.innerHTML = shellHtml(); bindShell(); st.built = true; }
+  fitPage();
   boot();
 }
+let fitTimer = null;
+window.addEventListener("resize", () => {
+  const host = document.getElementById("v-redis");
+  if (!host || host.hidden) return;
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(fitPage, 120);
+});
 
 function shellHtml() {
   return `

@@ -20,6 +20,7 @@ import com.agenthub.store.Db;
 import com.agenthub.workspace.FsBrowser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -914,8 +915,12 @@ public class ApiController {
      */
     @PostMapping("/api/tasks/{id}/apply")
     Map<String, Object> applyPatch(@PathVariable String id,
-                                   @RequestBody(required = false) Map<String, Object> body) {
+                                   @RequestBody(required = false) Map<String, Object> body,
+                                   HttpServletRequest req) {
         boolean confirm = body != null && Boolean.TRUE.equals(body.get("confirm"));
+        if (confirm && !HighRiskAudit.confirmed(req, "tasks.apply"))
+            return HighRiskAudit.confirmRequired("tasks.apply", "落地交付物");
+        if (confirm) HighRiskAudit.recordConfirmed(cfg, req, "tasks.apply", "落地交付物");
         Map<String, Object> m = tasks.applyPatch(id, confirm);
         log.info("交付物{} 任务 {}：stage={} ok={}",
             confirm ? "落地" : "预检", id, m.getOrDefault("stage", "-"), m.getOrDefault("ok", false));
@@ -930,8 +935,12 @@ public class ApiController {
      */
     @PostMapping("/api/tasks/{id}/revert")
     Map<String, Object> revertPatch(@PathVariable String id,
-                                    @RequestBody(required = false) Map<String, Object> body) {
+                                    @RequestBody(required = false) Map<String, Object> body,
+                                    HttpServletRequest req) {
         boolean confirm = body != null && Boolean.TRUE.equals(body.get("confirm"));
+        if (confirm && !HighRiskAudit.confirmed(req, "tasks.revert"))
+            return HighRiskAudit.confirmRequired("tasks.revert", "整轮回退交付物");
+        if (confirm) HighRiskAudit.recordConfirmed(cfg, req, "tasks.revert", "整轮回退交付物");
         Map<String, Object> m = tasks.revertPatch(id, confirm);
         log.info("交付物{}（整轮回退）任务 {}：stage={} ok={}",
             confirm ? "回退" : "预演", id, m.getOrDefault("stage", "-"), m.getOrDefault("ok", false));
@@ -1120,12 +1129,16 @@ public class ApiController {
 
     /** 批量清理：只删终态任务（成功/失败/已取消）；执行中与待审批的一条都不碰。 */
     @PostMapping("/api/tasks/purge")
-    Map<String, Object> purgeTasks(@RequestBody(required = false) Map<String, Object> body) {
+    Map<String, Object> purgeTasks(@RequestBody(required = false) Map<String, Object> body,
+                                   HttpServletRequest req) {
         if (body == null || !Boolean.TRUE.equals(body.get("confirm"))) {
             return Map.of("error", "需要 confirm:true 才会真的删除（这是不可恢复的操作）",
                 "willDelete", db.taskIdsByState(java.util.EnumSet.of(
                     Models.TaskState.succeeded, Models.TaskState.failed, Models.TaskState.cancelled)).size());
         }
+        if (!HighRiskAudit.confirmed(req, "tasks.purge"))
+            return HighRiskAudit.confirmRequired("tasks.purge", "批量清理已结束任务");
+        HighRiskAudit.recordConfirmed(cfg, req, "tasks.purge", "批量清理已结束任务");
         int n = tasks.purgeFinished();
         log.info("批量清理任务 {} 条（界面请求）", n);
         return Map.of("ok", true, "deleted", n);
@@ -2195,7 +2208,7 @@ public class ApiController {
      * {@code exclude} 是「编辑器里开着且有未保存改动」的页签路径：界面端着新草稿的文件，盘上这版不能碰。
      */
     @PostMapping("/api/fs/replace")
-    Map<String, Object> fsReplace(@RequestBody Map<String, Object> body) {
+    Map<String, Object> fsReplace(@RequestBody Map<String, Object> body, HttpServletRequest req) {
         String dir = strOrNull(body.get("dir"));
         String find = strOrNull(body.get("find"));
         if (dir == null) return Map.of("error", "dir 不能为空（替换范围＝选定的工作区目录）");
@@ -2206,6 +2219,11 @@ public class ApiController {
         boolean apply = "apply".equalsIgnoreCase(String.valueOf(body.getOrDefault("mode", "scan")));
         List<String> excl = body.get("exclude") instanceof List<?> l
             ? l.stream().filter(java.util.Objects::nonNull).map(String::valueOf).toList() : List.of();
+        if (apply) {
+            if (!HighRiskAudit.confirmed(req, "fs.replace"))
+                return HighRiskAudit.confirmRequired("fs.replace", "跨文件批量替换");
+            HighRiskAudit.recordConfirmed(cfg, req, "fs.replace", "跨文件批量替换");
+        }
         Map<String, Object> r = com.agenthub.workspace.FsSearch.replaceAll(dir, find, repl, cs, apply, excl,
             readFences(), fs, cfg.dataDir.resolve("backups"));
         if (r.containsKey("error")) log.warn("fs/replace {} [{}] {} → {}", dir, find, apply ? "apply" : "scan", r.get("error"));
@@ -3677,6 +3695,62 @@ public class ApiController {
         m.put("done", pushed);
         m.put("skipped", skipped);
         log.info("推送请求：{} 个仓库（成功 {} 个）", pushes.size(), pushed);
+        return m;
+    }
+
+    /**
+     * 取消本地「已提交、还没推送」的提交：对每个仓库跑 {@code git reset --soft <上游>}。
+     *
+     * <p>只碰 {@code upstream..HEAD} 这一段——已经推上去的提交不在范围内，也不会动别人的提交。
+     * {@code --soft} 不改工作区：撤下来的改动全部留在暂存区，文件一个都不丢，改说明可以重提。
+     * 没有上游、领先数读不出来、领先 0 个的仓库不跑命令，原话回原因（不当成「撤销成功」）。
+     * 这一步是写本地历史，界面必须先让用户确认；接口本身不替调用方做二次确认。
+     */
+    @PostMapping("/api/vcs/undo-commit")
+    Map<String, Object> vcsUndoCommit(@RequestBody(required = false) Map<String, Object> body) {
+        Object rawRepos = body == null ? null : body.get("repos");
+        List<?> reps = rawRepos instanceof List<?> l ? l : List.of();
+        if (reps.isEmpty()) return Map.of("ok", false, "error", "要取消哪个仓库的提交？缺 repos。");
+        List<Map<String, Object>> skipped = new ArrayList<>();
+        Map<String, LinkedHashSet<String>> byRepo = new LinkedHashMap<>();
+        for (Object o : reps) addRepoRoot(byRepo, skipped, o);
+        if (byRepo.isEmpty()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("ok", false);
+            m.put("error", "给出的路径都不在 git / svn 仓库根上，没有可取消的提交。");
+            m.put("skipped", skipped);
+            return m;
+        }
+        List<Map<String, Object>> ops = new ArrayList<>();
+        int done = 0;
+        for (String repo : byRepo.keySet()) {
+            Git.UndoResult r = Git.undoCommit(repo);
+            Map<String, Object> c = new LinkedHashMap<>();
+            c.put("repo", repo);
+            c.put("repoName", repoName(repo));
+            c.put("kind", r.kind() == null ? null : (r.kind() == Git.Kind.SVN ? "svn" : "git"));
+            c.put("branch", r.branch());
+            c.put("upstream", r.upstream());
+            c.put("commits", r.commits());
+            c.put("command", r.command());
+            c.put("ok", r.ok());
+            c.put("exit", r.exit());
+            c.put("out", clip(r.out(), 4000));
+            c.put("err", clip(r.err(), 4000));
+            c.put("info", infoJson(Git.info(repo)));
+            ops.add(c);
+            if (r.ok()) {
+                done++;
+                // 提交没了、改动退回暂存区：这个仓库的展示快照必须作废，清单才会从「未推送」变成「有改动」。
+                Git.dropStatusCacheFor(Path.of(repo));
+            }
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", done == ops.size());
+        m.put("groups", ops);
+        m.put("done", done);
+        m.put("skipped", skipped);
+        log.info("取消提交请求：{} 个仓库（成功 {} 个）", ops.size(), done);
         return m;
     }
 

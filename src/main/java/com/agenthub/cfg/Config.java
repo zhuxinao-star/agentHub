@@ -156,6 +156,30 @@ public final class Config {
      */
     public int buildTimeoutSec = 600;
 
+    // ===== agent.*：平台自研 Agent 工具循环的上限（默认值与旧常量一致，配了就以配置为准）=====
+    /** 一轮任务最多几轮模型请求（撞上限时按同样一档自动续期一次）。 */
+    public int agentMaxRounds = 48;
+    /** 一轮任务最多几次工具调用（同上，撞上限自动续期一次）。 */
+    public int agentMaxToolCalls = 160;
+    /** 单条工具回执回灌给模型的最大字符数，超出截断。 */
+    public int agentMaxToolResultChars = 12_000;
+    /** 累计上下文超过此字符数触发折叠压缩。 */
+    public int agentMaxContextChars = 400_000;
+    /** 压缩时把上下文折叠到上限的这个比例为止。 */
+    public double agentCompactRatio = 0.6;
+    /** 同工具同参数重复调用撞到第几次后拦住（第 limit+1 次起不再执行）。 */
+    public int agentRepeatLimit = 3;
+    /** run_command 默认超时（秒）。 */
+    public int agentCommandTimeoutSec = 120;
+    /** run_command 单次允许申请的最大超时（秒），模型传 timeout_sec 超出按此封顶。 */
+    public int agentCommandMaxTimeoutSec = 900;
+    /** 一轮任务里最多同时保留几个后台命令（run_command background:true）。 */
+    public int agentBackgroundMax = 4;
+    /** grep 上下文最多带几行（before/after/context 统一封顶）。 */
+    public int agentGrepContextMax = 8;
+    /** 每次压缩注入 system 的结构化摘要最大字符数。 */
+    public int agentSummaryMaxChars = 2400;
+
     /**
      * models.cache-ttl-seconds：模型候选名单算"还新"的时限（默认 900＝15 分钟）。
      * 过期的名单照样先给界面用，只是同时排一次后台重读——点下拉干等十秒的体验就是这么来的：
@@ -489,6 +513,52 @@ public final class Config {
         if (buildTimeoutSec < 30 || buildTimeoutSec > 7200) {
             throw new IllegalStateException("config/agenthub.yaml 的 build.timeout-seconds 要在 30 ~ 7200 秒之间"
                 + "（点 pom.xml 跑 mvn 的硬上限，太短会把正常构建当成超时收掉），当前是：" + buildTimeoutSec);
+        }
+
+        agentMaxRounds = Integer.parseInt(str(main, "agent.max-rounds", "48"));
+        agentMaxToolCalls = Integer.parseInt(str(main, "agent.max-tool-calls", "160"));
+        agentMaxToolResultChars = Integer.parseInt(str(main, "agent.max-tool-result-chars", "12000"));
+        agentMaxContextChars = Integer.parseInt(str(main, "agent.max-context-chars", "400000"));
+        agentCompactRatio = Double.parseDouble(str(main, "agent.compact-ratio", "0.6"));
+        agentRepeatLimit = Integer.parseInt(str(main, "agent.repeat-limit", "3"));
+        agentCommandTimeoutSec = Integer.parseInt(str(main, "agent.command-timeout-seconds", "120"));
+        agentCommandMaxTimeoutSec = Integer.parseInt(str(main, "agent.command-max-timeout-seconds", "900"));
+        agentBackgroundMax = Integer.parseInt(str(main, "agent.background-max", "4"));
+        agentGrepContextMax = Integer.parseInt(str(main, "agent.grep-context-max", "8"));
+        agentSummaryMaxChars = Integer.parseInt(str(main, "agent.summary-max-chars", "2400"));
+        if (agentMaxRounds < 1 || agentMaxRounds > 500) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.max-rounds 要在 1 ~ 500 之间，当前是：" + agentMaxRounds);
+        }
+        if (agentMaxToolCalls < 1 || agentMaxToolCalls > 5000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.max-tool-calls 要在 1 ~ 5000 之间，当前是：" + agentMaxToolCalls);
+        }
+        if (agentMaxToolResultChars < 500 || agentMaxToolResultChars > 200_000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.max-tool-result-chars 要在 500 ~ 200000 之间，当前是：" + agentMaxToolResultChars);
+        }
+        if (agentMaxContextChars < 4000 || agentMaxContextChars > 5_000_000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.max-context-chars 要在 4000 ~ 5000000 之间，当前是：" + agentMaxContextChars);
+        }
+        if (!(agentCompactRatio > 0.2 && agentCompactRatio < 0.95)) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.compact-ratio 要在 0.2 ~ 0.95 之间（不含端点），当前是：" + agentCompactRatio);
+        }
+        if (agentRepeatLimit < 1 || agentRepeatLimit > 20) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.repeat-limit 要在 1 ~ 20 之间，当前是：" + agentRepeatLimit);
+        }
+        if (agentCommandTimeoutSec < 1 || agentCommandTimeoutSec > 3600) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.command-timeout-seconds 要在 1 ~ 3600 之间，当前是：" + agentCommandTimeoutSec);
+        }
+        if (agentCommandMaxTimeoutSec < agentCommandTimeoutSec || agentCommandMaxTimeoutSec > 7200) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.command-max-timeout-seconds 要在 command-timeout-seconds("
+                + agentCommandTimeoutSec + ") ~ 7200 之间，当前是：" + agentCommandMaxTimeoutSec);
+        }
+        if (agentBackgroundMax < 1 || agentBackgroundMax > 16) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.background-max 要在 1 ~ 16 之间，当前是：" + agentBackgroundMax);
+        }
+        if (agentGrepContextMax < 0 || agentGrepContextMax > 20) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.grep-context-max 要在 0 ~ 20 之间，当前是：" + agentGrepContextMax);
+        }
+        if (agentSummaryMaxChars < 500 || agentSummaryMaxChars > 20_000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 agent.summary-max-chars 要在 500 ~ 20000 之间，当前是：" + agentSummaryMaxChars);
         }
 
         updateCheckEnabled = Boolean.parseBoolean(str(main, "update-check.enabled", "true"));

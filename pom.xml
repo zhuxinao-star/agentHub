@@ -63,6 +63,29 @@
       <artifactId>sshd-sftp</artifactId>
       <version>2.9.2</version>
     </dependency>
+    <!-- 需求台上传文档：PDF 抽文字用 PDFBox 2.0.31（Apache-2.0）。
+         2.x 而不是 3.x：API 稳定，且中文 PDF 的 ToUnicode 处理成熟。 -->
+    <dependency>
+      <groupId>org.apache.pdfbox</groupId>
+      <artifactId>pdfbox</artifactId>
+      <version>2.0.31</version>
+    </dependency>
+    <!-- Word：docx 走 XWPF，老 doc 走 HWPF（都在 Apache POI 5.2.5，Apache-2.0） -->
+    <dependency>
+      <groupId>org.apache.poi</groupId>
+      <artifactId>poi</artifactId>
+      <version>5.2.5</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.poi</groupId>
+      <artifactId>poi-ooxml</artifactId>
+      <version>5.2.5</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.poi</groupId>
+      <artifactId>poi-scratchpad</artifactId>
+      <version>5.2.5</version>
+    </dependency>
   </dependencies>
 
   <build>

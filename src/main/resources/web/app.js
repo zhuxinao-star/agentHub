@@ -41,7 +41,7 @@ const EV_ZH = { run_started:'开始', status:'状态', message:'回复', thought
   attachments:'本次带的图',
   channel_ready:'通道就绪', progress:'执行心跳', workspace_context:'目录上下文',
   model_set:'模型已点名', metric:'指标落库', acp_session:'agent 会话',
-  permission_denied:'权限被拒' };
+  permission_denied:'权限被拒', background:'后台命令' };
 // SSE 订阅名单由上面的中文表推导：新事件类型只要有中文名就会实时出现在时间线上，
 // 不必再到第二处补名单（曾经漏了 worktree / chain，只能刷页面才看得到）。
 const EV_LIVE = [...new Set([...Object.keys(EV_ZH), 'done'])];
@@ -121,6 +121,8 @@ Object.keys(window.AgentHubViews || {}).forEach(k => { if (!VIEWS.includes(k)) V
 let view = 'console';
 let currentTask = null, es = null, selId = null, openTab = 'tl', liveSt = null;
 let taskSeq = 0, taskListSeq = 0;
+// 列表轮询的「没变就不重画」签名：数据没动就不换 innerHTML，连输入草稿/焦点/选中态都不会被打扰。
+let lastTaskListHtml = '', lastTaskCountText = '';
 let cfg = { approvalTimeoutSec: 30, verbose: true, fanoutSummary: true,
   fanoutAllowWrite: false, fanoutDefaults: [], maxRunning: 3, defaultModel: '',
   worktreeMode: '—', worktreeKeep: false, worktreeDir: '',
@@ -142,6 +144,8 @@ const apReq = new Map();
  *  审批列表每 2 秒整屏重画一次（refreshApprovals 直接换 innerHTML），不把这层存下来，
  *  人打到一半的字会被下一次重画收走——这不是体验优化，是这条输入框能不能用的前提。 */
 const apFree = new Map();
+/** 上一次真正写进 DOM 的审批区签名：待审批列表、最近处置、通知状态都没变时跳过一次整屏重画。 */
+let apRenderSig = '';
 function waitingAp(t) { return t.state === 'running' && pendingAp.has(t.id); }
 
 /* 平台模式（统一端口 /hub）下所有接口与静态资源带前缀；独立运行（根路径）保持原样。 */
@@ -149,23 +153,71 @@ const HUB_BASE = (location.pathname === '/hub' || location.pathname.startsWith('
 const WEB_BASE = HUB_BASE + '/web';
 const hubUrl = u => (HUB_BASE && typeof u === 'string' && u.startsWith('/api/')) ? HUB_BASE + u : u;
 
-async function jget(u) { const r = await fetch(hubUrl(u)); return r.json(); }
-async function jpost(u, body) {
-  const r = await fetch(hubUrl(u), { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}) });
-  return r.json();
+/* 请求层统一出口：所有 /api 调用都走这里，三件事只做一遍——
+   ① 超时（AbortController）：默认 30 秒，构建/远程 git 这类慢接口单独放宽，不让界面无限转圈；
+   ② 检查 r.ok：HTTP 非 2xx 时若后端回的是 JSON 错误体照旧返回（老调用点读 r.error 不变），
+      不是 JSON 就包成 {ok:false,error:'HTTP …'}，响应不是 JSON 也明确报错而不是把 HTML 当数据；
+   ③ 只对 GET 的网络失败重试一次；POST/PUT/DELETE/PATCH 绝不盲目重试（改数据接口可能已经落盘，重发会写两次）。 */
+const REQ_TIMEOUT_MS = 30000;
+const REQ_LONG = [
+  [/\/api\/mvn\/run(\/|$)/, 600000],
+  [/\/api\/git\/(push|pull|fetch|clone|commit)(\/|$)/, 120000]
+];
+function reqTimeoutFor(u, opts) {
+  if (opts && opts.timeoutMs > 0) return opts.timeoutMs;
+  const p = String(u || '').split('?')[0];
+  for (const [re, ms] of REQ_LONG) if (re.test(p)) return ms;
+  return REQ_TIMEOUT_MS;
 }
-async function jdel(u) { const r = await fetch(hubUrl(u), { method: 'DELETE' }); return r.json(); }
-async function jput(u, body) {
-  const r = await fetch(hubUrl(u), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}) });
-  return r.json();
+async function jreq(u, method, body, opts) {
+  const url = hubUrl(u);
+  const timeoutMs = reqTimeoutFor(url, opts);
+  const idempotent = method === 'GET' || method === 'HEAD';
+  const attempts = idempotent && !(opts && opts.retry === false) ? 2 : 1;
+  for (let i = 0; i < attempts; i++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    let r, text;
+    try {
+      const init = { method, signal: ctl.signal };
+      if (body !== undefined) { init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(body || {}); }
+      if (opts && opts.headers) init.headers = Object.assign(init.headers || {}, opts.headers);
+      r = await fetch(url, init);
+      text = await r.text();
+    } catch (e) {
+      clearTimeout(timer);
+      const timedOut = e && e.name === 'AbortError';
+      if (i + 1 < attempts && !timedOut) continue;
+      const sec = Math.max(1, Math.round(timeoutMs / 1000));
+      const err = new Error(timedOut
+        ? `请求超时（${sec} 秒没回话）：${method} ${u}`
+        : `请求没发出去（网络断开或服务没启动）：${method} ${u}`);
+      err.cause = e; err.timedOut = timedOut;
+      throw err;
+    }
+    clearTimeout(timer);
+    let data = null;
+    if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+    if (r.ok) {
+      if (data !== null) return data;
+      if (!text) return {};
+      return { ok: false, error: `服务返回的不是 JSON（HTTP ${r.status}）：` + text.slice(0, 200) };
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      if (!('error' in data) && !('ok' in data)) data.error = `HTTP ${r.status} ${r.statusText || ''}`.trim();
+      data.httpStatus = r.status;
+      return data;
+    }
+    return { ok: false, error: `HTTP ${r.status} ${r.statusText || ''}`.trim() + (text ? '：' + text.slice(0, 200) : ''), httpStatus: r.status };
+  }
 }
-async function jpatch(u, body) {
-  const r = await fetch(hubUrl(u), { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}) });
-  return r.json();
-}
+/** 高危写操作确认头：只有用户在某层确认弹窗里点过「确定」的那一发才带上这个头。 */
+function riskHdr(scope) { return { headers: { 'X-AH-Confirm': scope } }; }
+async function jget(u, opts) { return jreq(u, 'GET', undefined, opts); }
+async function jpost(u, body, opts) { return jreq(u, 'POST', body === undefined ? {} : body, opts); }
+async function jdel(u, opts) { return jreq(u, 'DELETE', undefined, opts); }
+async function jput(u, body, opts) { return jreq(u, 'PUT', body === undefined ? {} : body, opts); }
+async function jpatch(u, body, opts) { return jreq(u, 'PATCH', body === undefined ? {} : body, opts); }
 /** 全站唯一的转义出口。引号也在这一层转，不再只交给"属性专用"的那一层：
  *  以前 esc 只挡 & < >，于是凡是被它包过再拼进 `attr="…"` 的外部文本（模型回复里的锚点、路径、命令）
  *  都能用一个裸引号逃出属性、带出事 handler；补在调用点等于让 80 个拼接点各自记得挡一次。
@@ -673,6 +725,32 @@ Object.keys(window.AgentHubViews || {}).forEach(k => {
   const p = window.AgentHubViews[k];
   if (p && typeof p.enter === "function") ENTER[k] = () => p.enter();
 });
+/** 独立页面（SSH / Redis）按可视区实测高度撑满。
+ *  固定写 calc(100vh - 200px) 是按某一版顶栏高度估的：顶栏换行、审批横幅出现后，
+ *  页面就短一截，底下留一条白带。这里减掉的是 .main 自己的上下内边距，量多少铺多少。 */
+const _fillViews = new Set();
+window.fitMainView = function (viewSel) {
+  _fillViews.add(viewSel);
+  const v = document.querySelector(viewSel);
+  if (!v || v.hidden) return 0;
+  const main = v.closest('.main');
+  if (!main) return 0;
+  const cs = getComputedStyle(main);
+  const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const h = Math.max(320, Math.round(main.clientHeight - pad));
+  v.style.setProperty('--fill-h', h + 'px');
+  return h;
+};
+// .main 的高度不只在窗口 resize 时变：审批横幅（.apbar）出现/收起、顶栏换行都会把它挤矮或放高。
+// 盯住 .main 自己的尺寸，凡是挂过 fitMainView 的页面都跟着重算，不用等用户拖窗口。
+if (typeof ResizeObserver !== 'undefined') {
+  const _mainEl = document.querySelector('.main');
+  if (_mainEl) new ResizeObserver(() => {
+    _fillViews.forEach(s => window.fitMainView(s));
+    // 审批横幅出现/收起、菜单条换行会改变 .main 的顶边与高度：分屏窗口要跟着重新贴齐主页面区域
+    if (document.documentElement.classList.contains('ed-dock-r') || document.documentElement.classList.contains('ed-dock-l')) edDockSync();
+  }).observe(_mainEl);
+}
 function showView(v) {
   v = VIEW_ALIAS[v] || v;
   if (!VIEWS.includes(v)) v = 'console';
@@ -681,6 +759,8 @@ function showView(v) {
   // 只认带 data-view 的菜单：栏底那枚「收起菜单」也是 .nav，混进来会被当成某一页高亮
   $$('.nav[data-view]').forEach(el => el.classList.toggle('on', el.dataset.view === v));
   $('.main').scrollTop = 0;
+  // 当前页可能正被收在 ≫ 里：换页后重排一次，保证选中的那一项永远摆在外面。
+  if (typeof navApply === 'function') navApply();
   ENTER[v]();
 }
 function goto(v) { const h = '#/' + v; if (location.hash === h) showView(v); else location.hash = h; }
@@ -700,6 +780,71 @@ function route() {
   showView(h.split('/')[0] || 'console');
 }
 $$('.nav[data-view]').forEach(b => b.onclick = () => goto(b.dataset.view));
+
+/* ================= 菜单条摆不下 → ≫ =================
+   硬收进横向滚动条的代价是「后面的页签要拖才看得见」，用户点不到就等于没有。
+   做法：宽度够就全摆；不够就把尾部若干项收进 ≫ 弹层，当前页永远留在外面（被收走时与最后一个可见项对调）。
+   弹层里的入口是同一批按钮的克隆语义（同名 data-view），点一下照常 goto。 */
+function navApply() {
+  const rail = $('#rail'), more = $('#navMoreBtn'), pop = $('#navPop');
+  if (!rail || !more || !pop) return;
+  const items = $$('#rail .nav[data-view]');
+  const theme = $('#themeBtn');
+  const GAP = 2;
+  items.forEach(b => { b.hidden = false; });
+  more.hidden = true; pop.hidden = true;
+  const w = b => b.getBoundingClientRect().width;
+  const avail = rail.clientWidth - 20;   // 左右各 padding 10
+  const themeW = theme ? w(theme) + GAP : 0;
+  const total = items.reduce((a, b) => a + w(b) + GAP, 0);
+  if (total + themeW <= avail) return;   // 摆得下：什么都不收
+  more.hidden = false;
+  const moreW = w(more) + GAP;
+  const budget = avail - themeW - moreW;
+  const shown = [];
+  let acc = 0;
+  for (const b of items) {
+    const bw = w(b) + GAP;
+    if (acc + bw <= budget) { shown.push(b); acc += bw; }
+    else b.hidden = true;
+  }
+  // 当前页被收走：与最后一个可见项对调，保证「你在哪一页」永远看得见。
+  const act = items.find(b => b.classList.contains('on'));
+  if (act && act.hidden && shown.length) {
+    const swap = shown.pop();
+    swap.hidden = true;
+    act.hidden = false;
+    shown.push(act);
+  }
+  const hiddenItems = items.filter(b => b.hidden);
+  if (!hiddenItems.length) { more.hidden = true; return; }
+  pop.innerHTML = hiddenItems.map(b => {
+    const ic = b.querySelector('.ic');
+    const label = b.querySelector('span:not(.ic):not(.badge)');
+    const badge = b.querySelector('.badge');
+    return '<button class="navpopitem' + (b.classList.contains('on') ? ' on' : '') + '" data-view="'
+      + b.dataset.view + '"><span class="ic">' + esc(ic ? ic.textContent : '·') + '</span><span>'
+      + esc(label ? label.textContent : b.dataset.view) + '</span>'
+      + (badge && !badge.hidden ? '<span class="badge">' + esc(badge.textContent) + '</span>' : '')
+      + '</button>';
+  }).join('');
+  $$('#navPop .navpopitem').forEach(b => b.onclick = () => { navPopClose(); goto(b.dataset.view); });
+  const r = more.getBoundingClientRect();
+  pop.style.top = (r.bottom + 2) + 'px';
+  pop.style.right = Math.max(8, innerWidth - r.right) + 'px';
+}
+function navPopClose() { const p = $('#navPop'); if (p) p.hidden = true; }
+$('#navMoreBtn').onclick = e => {
+  e.stopPropagation();
+  const p = $('#navPop');
+  p.hidden ? (navApply(), p.hidden = !p.children.length) : (p.hidden = true);
+};
+document.addEventListener('click', e => {
+  if (!e.target.closest('#navPop') && !e.target.closest('#navMoreBtn')) navPopClose();
+});
+window.addEventListener('resize', () => { navPopClose(); navApply(); });
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(navApply);
+navApply();
 
 /* 左侧菜单整组收缩已随导航改横排（第六十一批，方案 A）下线：菜单条在顶栏下一行，
    窄窗横向滚动不折行，不再有「收成图标条」的模式（railApply/RAIL_KEY 一并退役）。 */
@@ -1002,7 +1147,7 @@ async function toggleAgentEnabled(b) {
   if (!ok) { b.disabled = false; return; }
   b.textContent = '写入中…';
   let w;
-  try { w = await jpost(`/api/agents/${encodeURIComponent(id)}/enabled?on=${on}&confirm=true`, {}); }
+  try { w = await jpost(`/api/agents/${encodeURIComponent(id)}/enabled?on=${on}&confirm=true`, {}, riskHdr('agents.enabled')); }
   catch (e) { w = { error: '请求失败：' + e.message }; }
   if (w.error) {
     b.textContent = on ? '启用' : '停用'; b.disabled = false;
@@ -1053,7 +1198,7 @@ $('#adGo').onclick = async () => {
   const b = $('#adGo');
   b.disabled = true; b.textContent = '写入中…';
   let r;
-  try { r = await jdel('/api/agents/' + encodeURIComponent(adCtx.id) + '?confirm=true'); }
+  try { r = await jdel('/api/agents/' + encodeURIComponent(adCtx.id) + '?confirm=true', riskHdr('agents.remove')); }
   catch (e) { r = { error: '移除请求失败：' + e.message }; }
   if (r.error) {
     b.textContent = '确认移除这一家'; b.disabled = false;
@@ -1283,8 +1428,9 @@ async function pvProbe(id) {
 /* 设为默认平台：POST 根键 default:，当场热加载；不点名模型、未绑通道的对话从此默认打向这家。 */
 async function pvSetDefault(id) {
   const p = (pvData.providers || []).find(x => x.id === id);
-  if (!confirm(`把「${p ? p.name : id}」设为默认平台？\n不点名模型、没绑通道的对话都默认打向这家（providers.yaml 根键 default:，当场热加载）。`)) return;
-  const r = await jpost('/api/providers/default', { id });
+  if (!await ahConfirm(`把「${p ? p.name : id}」设为默认平台？\n\n不点名模型、没绑通道的对话都默认打向这家（providers.yaml 根键 default:，当场热加载）。`,
+    { title: '设为默认模型平台' })) return;
+  const r = await jpost('/api/providers/default', { id }, riskHdr('providers.default'));
   if (r.error) { alert('设置失败：' + r.error); return; }
   pvLoad();
 }
@@ -1301,8 +1447,9 @@ async function pvChannel(id) {
 
 async function pvDelete(id) {
   const p = (pvData.providers || []).find(x => x.id === id);
-  if (!confirm(`删除平台「${p ? p.name : id}」（${id}）？\n绑着通道时删不掉；配置文件会先备份。`)) return;
-  const r = await jdel('/api/providers/' + encodeURIComponent(id));
+  if (!await ahConfirm(`删除平台「${p ? p.name : id}」（${id}）？\n\n绑着通道时删不掉；配置文件会先备份。`,
+    { title: '删除模型平台', danger: true, ok: '删除' })) return;
+  const r = await jdel('/api/providers/' + encodeURIComponent(id), riskHdr('providers.delete'));
   if (r.error) { alert('删除失败：' + r.error); return; }
   pvLoad();
 }
@@ -3285,7 +3432,7 @@ function hideModal(el) {
   // 编辑器那一层藏起来时，挂在它头上的「带代码发任务」面板跟着收（草稿留着，回来接着写）；
   // 查找替换弹层同样静默带上（第七十一批）——编辑器都没了，弹层悬在主页面上没意义；
   // 右下角那条胶囊要不要露出来，交给 edDockPaint 一个入口判，别在四个关闭出口各写一遍。
-  if (el.id === 'fileModal') { edAskHide(); edRepQuietHide(); edDockPaint(); }
+  if (el.id === 'fileModal') { edAskHide(); edRepQuietHide(); edDockSync(); edDockPaint(); }
 }
 /* ---------- 右键菜单（通用的一层） ----------
    给一组 {label, title, disabled, run} 和落点坐标就出菜单，别处要挂右键直接调这一枚，
@@ -3636,7 +3783,7 @@ async function ctxBranchSub(path) {
 async function ctxCheckoutRun(path, branch, fromRemote) {
   ahSay('正在切分支：' + branch + '…');
   let r = null;
-  try { r = await jpost('/api/vcs/checkout', { path, branch, fromRemote }); }
+  try { r = await jpost('/api/vcs/checkout', { path, branch, fromRemote }, riskHdr('vcs.checkout')); }
   catch (e) { ahSay('切分支失败：' + (e && e.message ? e.message : e)); return; }
   BR_SUB.delete(path);   // 清单必已过期（head 换了）：下一次悬停重新读
   if (r && r.ok) { ahSay('已从 ' + (r.from || '?') + ' 切到 ' + (r.to || branch) + '。'); vcsTreesReload(); return; }
@@ -3801,7 +3948,7 @@ async function fsPasteConflictRun(mode) {
   $('#fsPasteOut').innerHTML = '<div class="muted small" style="padding:6px 2px">正在粘贴，文件多的话要等几秒…</div>';
   let r;
   try { r = await jpost('/api/fs/paste-many',
-    { paths: FSPS.paths, to: FSPS.to, onExists: mode, renames: renames || undefined }); }
+    { paths: FSPS.paths, to: FSPS.to, onExists: mode, renames: renames || undefined }, riskHdr('fs.paste')); }
   catch (e) {
     FSPS.busy = false; over.disabled = false; ren.disabled = false; cl.disabled = false;
     $('#fsPasteOut').innerHTML = '';
@@ -3837,7 +3984,7 @@ async function fsPasteRequest(toDir, where, paths, onExists) {
   const list = (paths || []).filter(Boolean);
   if (!list.length) { ahSay('剪贴板里没有可粘贴的文件。'); return; }
   let r;
-  try { r = await jpost('/api/fs/paste-many', { paths: list, to: toDir, onExists: onExists || 'ask' }); }
+  try { r = await jpost('/api/fs/paste-many', { paths: list, to: toDir, onExists: onExists || 'ask' }, riskHdr('fs.paste')); }
   catch (e) { ahSay('粘贴请求没发出去：' + ((e && e.message) || e)); return; }
   if (r && r.pending && (r.conflicts || []).length) { fsPasteConflictOpen(toDir, where, list, r.conflicts); return; }
   if (!r || r.error) { ahSay('没粘上：' + ((r && r.error) || '后端没给原因')); return; }
@@ -4086,7 +4233,7 @@ async function encApply() {
   $('#encErr').hidden = true;
   let r;
   try {
-    r = await jpost('/api/fs/encoding/apply', { items, target, source, workspace: ENC.ws });
+    r = await jpost('/api/fs/encoding/apply', { items, target, source, workspace: ENC.ws }, riskHdr('fs.encoding'));
   } catch (e) {
     r = { error: '转换请求没发出去：' + ((e && e.message) || e) };
   } finally {
@@ -4130,7 +4277,7 @@ async function ctxRename(abs, cur, dir) {
   if (!t) { ahSay('新名字是空的，没有改名。'); return; }
   if (t === cur) { ahSay('新名字和原来一样，没有改名。'); return; }
   let r;
-  try { r = await jpost('/api/fs/rename', { path: abs, to: t }); }
+  try { r = await jpost('/api/fs/rename', { path: abs, to: t }, riskHdr('fs.rename')); }
   catch (e) { ahSay('改名请求没发出去：' + ((e && e.message) || e)); return; }
   if (!r || r.error) { ahSay('没改成：' + ((r && r.error) || '后端没给原因')); return; }
   // 旧名字那一页要是还开在编辑器里，标签页上的路径就成了死链：明说一句，不悄悄留着骗人。
@@ -4275,7 +4422,8 @@ $('#delGo').onclick = async () => {
       ? '/api/workspaces/by-path' + q
       : '/api/workspaces/' + encodeURIComponent(id) + q;
   let r;
-  try { r = await jdel(u); } catch (e) { r = { error: '删除请求失败：' + e.message }; }
+  const delScope = kind === 'session' ? 'sessions.delete' : 'workspaces.delete';
+  try { r = await jdel(u, riskHdr(delScope)); } catch (e) { r = { error: '删除请求失败：' + e.message }; }
   if (my !== delCtx.seq || $('#delModal').hidden) return;
   delCtx.busy = false;
   const err = $('#delErr');
@@ -6092,7 +6240,7 @@ $('#brFix').addEventListener('click', async (e) => {
     }
     dis.disabled = true;
     let r;
-    try { r = await jpost('/api/vcs/discard', { paths: [dis.dataset.brDiscard] }); }
+    try { r = await jpost('/api/vcs/discard', { paths: [dis.dataset.brDiscard] }, riskHdr('vcs.discard')); }
     catch (err) {
       dis.disabled = false;
       $('#brSt').textContent = '放弃本地改动失败：' + ((err && err.message) || err);
@@ -6132,7 +6280,7 @@ $('#brGo').onclick = async () => {
   if (BR.done) { hideModal($('#brModal')); return; }   // 带过去改动的那一档：按钮已变成「完成」
   $('#brGo').disabled = true; $('#brErr').hidden = true;
   let r;
-  try { r = await jpost('/api/vcs/checkout', { path: BR.dir, branch: BR.to, fromRemote: BR.fromRemote }); }
+  try { r = await jpost('/api/vcs/checkout', { path: BR.dir, branch: BR.to, fromRemote: BR.fromRemote }, riskHdr('vcs.checkout')); }
   catch (e) {
     $('#brErr').hidden = false; $('#brErr').textContent = '请求失败：' + ((e && e.message) || e);
     $('#brGo').disabled = false; return;
@@ -6277,7 +6425,7 @@ $('#upGo').onclick = async () => {
     + (UP.kind === 'svn' ? '正在问服务器要最新版本（svn update），网络慢的话要等十几秒…'
       : '正在问远端要新提交（git pull --ff-only），网络慢的话要等十几秒…') + '</div>';
   let r;
-  try { r = await jpost('/api/vcs/update', { paths: [UP.dir] }); }
+  try { r = await jpost('/api/vcs/update', { paths: [UP.dir] }, riskHdr('vcs.update')); }
   catch (e) {
     UP.busy = false; go.disabled = false; cl.disabled = false;
     $('#upOut').innerHTML = '';
@@ -6647,7 +6795,7 @@ async function fsVcsAdd(paths, btn) {
   if (!list.length) { ahSay('这一组没列出任何文件，没有可加入版本管理的。'); return; }
   if (btn) btn.disabled = true;      // 挡住双击重复登记；重画后这枚按钮整个换新，不用管解禁
   let r;
-  try { r = await jpost('/api/vcs/add', { paths: list }); }
+  try { r = await jpost('/api/vcs/add', { paths: list }, riskHdr('vcs.add')); }
   catch (e) { r = { error: '请求失败：' + (e && e.message || e) }; }
   if (r && r.error) { if (btn) btn.disabled = false; ahSay('没加入版本管理：' + r.error); return; }
   const groups = (r && r.groups) || [];
@@ -6753,9 +6901,12 @@ function fsPendingBoxHtml(repos) {
     <b>${esc(ri.display && ri.display !== '.' ? ri.display : baseName(ri.repo))}</b>
     <span class="muted small">${esc(ri.branch || '分支未上报')} · ${Number(ri.ahead)} 个提交已提交、还没推送</span>
     <button type="button" class="ghost mini vcpush" data-vcs-act="push-repo" data-repo="${escA(ri.repo)}"
-      title="${escA('打开提交层，把这个仓库已提交、还没推送的提交推到它自己的上游（不用撤销提交）：' + ri.repo)}">推送…</button></div>`).join('');
+      title="${escA('打开提交层，把这个仓库已提交、还没推送的提交推到它自己的上游（不用撤销提交）：' + ri.repo)}">推送…</button>
+    <button type="button" class="ghost mini" data-vcs-act="undo-commit-repo" data-repo="${escA(ri.repo)}"
+      data-ahead="${Number(ri.ahead) || 0}"
+      title="${escA('撤销这个仓库还没推送的本地提交（git reset --soft 上游）：改动全部留在暂存区，文件不会丢；已推上去的提交不受影响。点之前会再确认一次')}">取消 commit</button></div>`).join('');
   return `<div class="box warn fsPending"><b>还有 ${total} 个提交已经提交、但还没推送</b>
-    <div class="muted small">不用撤销提交再重来：点「推送…」把已经提交、还没推送的提交推到各仓库自己的上游。</div>
+    <div class="muted small">不用撤销提交再重来：点「推送…」推上游；推送失败或想改提交说明，点「取消 commit」把还没推送的提交退回暂存区（改动不丢）。</div>
     <div class="vclist">${rows}</div></div>`;
 }
 function fsFlatHtml(r) {
@@ -6947,8 +7098,8 @@ async function fsDelRun() {
   let r;
   try {
     r = any
-      ? await jpost('/api/fs/delete', { paths })
-      : await jpost('/api/vcs/delete-untracked', { paths });
+      ? await jpost('/api/fs/delete', { paths }, riskHdr('fs.delete'))
+      : await jpost('/api/vcs/delete-untracked', { paths }, riskHdr('vcs.delete-untracked'));
   }
   catch (e) {
     if (!current()) return;
@@ -7059,7 +7210,7 @@ async function vcsRvRun() {
   $('#vcsRvErr').hidden = true;
   $('#vcsRvOut').innerHTML = '<div class="muted small" style="padding:6px 2px">正在按仓库逐个还原（git checkout HEAD -- / svn revert），可能要等几秒…</div>';
   let r;
-  try { r = await jpost('/api/vcs/discard', { paths: VCSRV.paths }); }
+  try { r = await jpost('/api/vcs/discard', { paths: VCSRV.paths }, riskHdr('vcs.discard')); }
   catch (e2) {
     VCSRV.busy = false; go.disabled = false; cl.disabled = false;
     $('#vcsRvOut').innerHTML = '';
@@ -8666,10 +8817,10 @@ async function edOpen(p, line) {
   // 在重画完成后把弹层贴回新树里同一路径的那一行（找不到那一层才收起）。
   showModal($('#fileModal'));
   edResSessPaint();   // 打开文件时把「按会话号看结果」定位到当前会话，会话号直接写出来
-  // 浮窗：回到用户上次拖到／拽成的那一档（没拖过就仍由 flex 居中），并把右下角胶囊收掉
-  // ——从搜索或树里点开文件＝点名要看它，胶囊那个「还开着」的提示就不该再挂着。
+  // 浮窗/分屏：按用户选的摆放方式套用（悬浮还原上次拖到的位置大小；分屏贴侧边并让主页面让位），
+  // 同时把收起竖条收掉——从搜索或树里点开文件＝点名要看它，那条「还开着」的竖条就不该再挂着。
   EDOCK.min = false;
-  edFloatApply();
+  edModeApply();
   edDockPaint();
   // 内核只在第一次打开编辑器时取（预热没完成就等这一下）；取不到就按旧文本框画，原因写进提示条
   if (edEngineWant() === 'cm') await cmEnsure();
@@ -9492,7 +9643,7 @@ async function edRepBatGo() {
     r = await jpost('/api/fs/replace', {
       mode: 'apply', dir: EDR.bat.dir, find: EDR.bat.find, replace: $('#repR').value,
       caseSensitive: EDR.bat.cs, exclude: edRepBatDirty(),
-    });
+    }, riskHdr('fs.replace'));
   } catch (e) {
     if (seq === EDR.batSeq) $('#repBatOut').innerHTML = '<span class="sttxt err">执行失败：' + esc(e.message || e) + '</span>';
     EDR.busy = false; $('#repBatScan').disabled = false;
@@ -10503,6 +10654,8 @@ document.addEventListener('click', (e) => {
     else if (what === 'fs-add-group') fsVcsAddGroup(act);
     else if (what === 'fs-del-group') fsDelGroupChecked(act);
     else if (what === 'push-repo') openCommit('fs', '', [act.dataset.repo || '']);
+    else if (what === 'push-now-repo') vcPushRepo(act.dataset.repo || '');
+    else if (what === 'undo-commit-repo') vcUndoCommit(act.dataset.repo || '', act.dataset.ahead || 0);
     else if (what === 'use-msg') vcUseMsg(act.dataset.msg || '');
     else if (what === 'ws-diff') openWsDiff(act.dataset.path || '');
     else if (what === 'mvn-open') openMvn(act.dataset.path || '');
@@ -10661,7 +10814,10 @@ async function edCopyPath(btn, pick, say, restore) {
 $('#fileCopy').onclick = () => edCopyPath($('#fileCopy'), t => t.path, '完整路径已复制',
   () => { $('#fileCopy').textContent = '复制完整路径'; });
 // 路径这一行本身也能点：头部只显示文件名，这一颗就只复制文件名（要整条路径点右边那颗按钮）
-$('#filePath').onclick = () => edCopyPath($('#filePath'), t => baseName(t.path), '文件名已复制', () => edPathPaint(edCur()));
+$('#filePath').onclick = () => {
+  if (edJustDragged) { edJustDragged = false; return; }   // 这一下是拖窗口松手，不是点文件名
+  edCopyPath($('#filePath'), t => baseName(t.path), '文件名已复制', () => edPathPaint(edCur()));
+};
 // 在左栏树里定位当前文件：展开它的所有父目录、滚到那一行并短暂高亮（不是按文件名另搜一遍）
 $('#fileLocate').onclick = () => { edLocateCurrent(); };
 /* 一键折方法／展开全部：调内核里的 foldMethods / unfoldAll，和 Ctrl+Alt-[ 、Ctrl+Alt+] 是同一条命令，
@@ -10713,9 +10869,122 @@ for (const name of ['wrap', 'ws']) {
    不靠 !important 顶内联样式——那样退出后用户自己拖的那一档就永久丢了。
    浮窗那一份（拖到哪儿＝left/top，以及 .pos 这个定位档）同理一起存、一起还：
    全屏不是「把窗口挪回中心」，退出后用户还是该看见自己刚才摆好的那一屏。 */
+/* ---------- 编辑器摆放方式：分屏靠左/靠右 + 悬浮 + 一键显隐（用户拍板：方案 A 改造 + 保留弹屏 + B 方案） ----------
+   三档共用同一个 #fileModal：
+   - 分屏（left/right）：窗口 fixed 贴侧边，.main 加同宽 margin 真·变窄重排、不再被盖住；
+     中间 #edDockSplit 拖动改宽窄，宽窄与左右选择记在 localStorage。
+   - 悬浮（float）：沿用原来的非模态浮窗（可拖、可拽大小、记住位置），没盖住的主页面照常点。
+   - 一键显隐：收起后贴右边缘出一条竖条（#edEdge），点它或按 Alt+E 原位展开/收起。
+   状态只有 EDDK.side / EDDK.w 一份；所有显隐、全屏、收起、窗口缩放出口最后都调 edDockSync。 */
+const ED_DOCK_KEY = 'agenthub.edDock';
+const EDDK = { side: 'right', w: 0 };
+function edDbDefaultW() { return Math.min(700, Math.max(420, Math.round(innerWidth * 0.42))); }
+function edDbWidthMax() { return Math.min(1100, Math.max(320, Math.round(innerWidth * 0.72))); }
+function edDbWidthClamp(w) {
+  const n = Number(w) || edDbDefaultW();
+  return Math.round(Math.max(280, Math.min(n, edDbWidthMax())));
+}
+function edDbPrefsLoad() {
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(ED_DOCK_KEY) || 'null'); } catch (e) { s = null; }
+  if (s && (s.side === 'left' || s.side === 'right' || s.side === 'float')) EDDK.side = s.side;
+  const n = s && Number(s.w);
+  EDDK.w = edDbWidthClamp(n > 0 ? n : edDbDefaultW());
+}
+function edDbPrefsSave() {
+  try { localStorage.setItem(ED_DOCK_KEY, JSON.stringify({ side: EDDK.side, w: Math.round(EDDK.w) })); } catch (e) { /* 隐私模式：本次会话内有效 */ }
+}
+function edDockActive() {
+  const m = $('#fileModal');
+  return !!m && !m.hidden && (EDDK.side === 'left' || EDDK.side === 'right') && !edFullIsOn();
+}
+/** 把当前摆放状态同步到 DOM：html 上的让位类、弹层的固定定位类、分隔条、CSS 变量。
+    返回此刻是否处于分屏态。收起/关闭/全屏/切回悬浮时自动把主页面边距与分隔条收回。 */
+function edDockSync() {
+  const html = document.documentElement;
+  const m = $('#fileModal'), box = edBoxEl(), split = $('#edDockSplit');
+  const on = edDockActive();
+  const isR = on && EDDK.side === 'right', isL = on && EDDK.side === 'left';
+  html.classList.toggle('ed-dock-r', isR);
+  html.classList.toggle('ed-dock-l', isL);
+  if (m) {
+    m.classList.toggle('ed-docked', on);
+    m.classList.toggle('ed-dock-right', isR);
+    m.classList.toggle('ed-dock-left', isL);
+  }
+  if (on) {
+    EDDK.w = edDbWidthClamp(EDDK.w);
+    const main = document.querySelector('.main');
+    const r = main ? main.getBoundingClientRect() : { top: 0, height: innerHeight };
+    html.style.setProperty('--ed-dock-w', EDDK.w + 'px');
+    html.style.setProperty('--ed-dock-top', Math.max(0, Math.round(r.top)) + 'px');
+    html.style.setProperty('--ed-dock-h', Math.max(120, Math.round(r.height)) + 'px');
+    // 分屏用固定定位接管窗口：摘掉浮窗留下的 left/top/宽高与 .pos；浮窗摆位仍在 localStorage 里，切回悬浮原样还原
+    if (box && (box.classList.contains('pos') || box.style.left || box.style.top || box.style.width
+      || box.style.height || box.style.right || box.style.bottom)) {
+      box.classList.remove('pos');
+      box.style.left = box.style.top = box.style.width = box.style.height = box.style.right = box.style.bottom = '';
+    }
+    if (split) split.hidden = false;
+    if (typeof edSideApply === 'function' && document.querySelector('#fileModal .edside')) edSideApply(EDSIDE.w, false);
+  } else {
+    html.style.removeProperty('--ed-dock-w');
+    html.style.removeProperty('--ed-dock-top');
+    html.style.removeProperty('--ed-dock-h');
+    if (split) split.hidden = true;
+  }
+  edModePaint();
+  return on;
+}
+function edModePaint() {
+  for (const [k, sel] of [['left', '#edModeLeft'], ['right', '#edModeRight'], ['float', '#edModeFloat']]) {
+    const b = $(sel); if (!b) continue;
+    const on = EDDK.side === k;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  const grab = $('#edHead > b');
+  if (grab) grab.title = EDDK.side === 'float'
+    ? '按住这一块（或按文件名）拖动窗口；右下角能拽宽拽高；双击回到居中。全屏时不能拖，先点右上角 ⛶ 退出全屏。'
+    : '当前为分屏模式：窗口贴在侧边；拖中间分隔条改宽窄，或点这一排「靠左 / 靠右 / 悬浮」随时切换。全屏时不能拖，先点右上角 ⛶ 退出全屏。';
+}
+/** 套用当前摆放：分屏走 edDockSync；悬浮额外还原记住的位置/大小。 */
+function edModeApply() {
+  edDockSync();
+  if (EDDK.side === 'float') {
+    const box = edBoxEl();
+    if (box && !edFullIsOn()) edFloatApply();
+  }
+}
+function edSetMode(side) {
+  if (side !== 'left' && side !== 'right' && side !== 'float') return;
+  // 从悬浮切去分屏前，把当前浮窗摆位再量一次存好（拖拽/缩放时已存，这里兜底）
+  if (EDDK.side === 'float' && side !== 'float') {
+    const box = edBoxEl();
+    if (box && box.classList.contains('pos') && !box.classList.contains('edfull')) {
+      const r = edFloatRead(); if (r) edfltSave(r);
+    }
+  }
+  EDDK.side = side;
+  if (side !== 'float') EDDK.w = edDbWidthClamp(EDDK.w);
+  edDbPrefsSave();
+  if (edFullIsOn()) edFullSet(false);   // 全屏里点摆放按钮：先退出全屏，再套用新的摆放
+  edModeApply();
+}
+/** 从「收起」还原：收起只是藏起来，标签页、光标、滚动位置都在；按当前摆放方式原样还原。 */
+function edRestore() {
+  if (!ED.tabs.length) return false;
+  EDOCK.min = false;
+  showModal($('#fileModal'));
+  edModeApply();
+  edDockPaint();
+  if (edCMOn() && EDCM.view) { try { EDCM.view.focus(); } catch (e) { /* 抢不到焦点不算坏 */ } }
+  return true;
+}
+
 const ED_FULL_KEY = 'agenthub.edFull';
 let edFullSaved = null;
-function edFullIsOn() { return document.querySelector('#fileModal .edbox').classList.contains('edfull'); }
+function edFullIsOn() { const b = document.querySelector('#fileModal .edbox'); return !!b && b.classList.contains('edfull'); }
 function edFullSet(on) {
   const box = document.querySelector('#fileModal .edbox'), b = $('#edFull');
   if (on) {
@@ -10735,6 +11004,9 @@ function edFullSet(on) {
     edFullSaved = null;
   }
   box.classList.toggle('edfull', on);
+  // 全屏铺满整屏时不再分屏让边距：进场摘掉、退出按当前摆放（分屏/悬浮）还原；
+  // 显隐类与分隔条全由 edDockSync 这一个出口同步。
+  edDockSync();
   // 图标化（第六十六批）：icon 恒 ⛶，全屏态描边强调（.on），当前态在 title
   b.classList.toggle('on', !!on);
   b.title = on ? '⛶ 退出全屏，回到进全屏之前那一档宽高与位置（包括你自己拖出来的大小、拖到哪儿）'
@@ -10742,7 +11014,9 @@ function edFullSet(on) {
   try { localStorage.setItem(ED_FULL_KEY, on ? '1' : '0'); } catch (e) { /* 隐私模式：本次会话内有效 */ }
 }
 $('#edFull').onclick = () => edFullSet(!edFullIsOn());
+edDbPrefsLoad();
 try { if (localStorage.getItem(ED_FULL_KEY) === '1') edFullSet(true); } catch (e) { }
+edModePaint();
 
 /* ================= 编辑器浮窗：非模态、可拖、可收到角落（第三十二批，方案 A+C） =================
    用户提的那件事：弹层和主页面只能同时操作一个，要回主页面就得先把弹层关掉。根因不在编辑器，
@@ -10755,6 +11029,7 @@ try { if (localStorage.getItem(ED_FULL_KEY) === '1') edFullSet(true); } catch (e
    长说明留在悬停话与 aria-label 里；头部那一行连大小和字符数也不显示了，收进悬停话。） */
 const EDFLT_KEY = 'agenthub.edFloatBox';
 const EDOCK = { min: false };
+let edJustDragged = false;   // 拖完松手那一下的 click 别当成点文件名（否则一拖就弹「文件名已复制」）；下一次按下即清
 function edBoxEl() { return document.querySelector('#fileModal .edbox'); }
 function edfltLoad() {
   try { return JSON.parse(localStorage.getItem(EDFLT_KEY) || 'null'); } catch (e) { return null; }
@@ -10810,11 +11085,12 @@ function edFloatRead() {
      头部里任何不是 button 却自己带点击行为的行（路径那一行）就永远点不动——
      用户看见的是「点了没反应」。监听挂在 window 上，不需要指针捕获。 */
   head.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || skip(e)) return;   // 头部那一排控件各有自己的用途，只在空白处/标题上按下来才拖
+    if (e.button !== 0 || skip(e)) return;   // 头部那一排控件各有自己的用途，只在空白处/标题/文件名上按下来才拖
+    edJustDragged = false;                   // 新的一次按下：上一次拖动留下的 suppress 立刻作废
     const box = edBoxEl();
-    if (!box || box.classList.contains('edfull')) return;   // 全屏没有「拖到哪儿」可言，退出全屏再摆
+    if (!box || box.classList.contains('edfull') || $('#fileModal').classList.contains('ed-docked')) return;   // 全屏/分屏没有「拖到哪儿」可言
     const r = box.getBoundingClientRect();
-    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, x0: e.clientX, y0: e.clientY, on: false, box };
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, x0: e.clientX, y0: e.clientY, on: false, box, pid: e.pointerId };
   });
   const move = (e) => {
     if (!drag) return;
@@ -10824,6 +11100,9 @@ function edFloatRead() {
       if (box.classList.contains('edfull')) { drop(); return; }
       drag.on = true;
       e.preventDefault();
+      // 真拖起来之后才捕获指针：拖出浏览器窗口/拖到屏幕边缘也继续跟手，
+      // 且 click 不会落回文件名那一行（按下那一刻不捕获，正常点击照旧能复制文件名）。
+      try { head.setPointerCapture(drag.pid); } catch (err) { /* 合成事件/老浏览器没有指针捕获也能拖 */ }
       try { const s = window.getSelection && getSelection(); if (s && s.rangeCount) s.removeAllRanges(); } catch (err) { /* 没有选区可清 */ }
       if (!box.classList.contains('pos')) edFloatBox({ x: box.getBoundingClientRect().left, y: box.getBoundingClientRect().top, w, h: box.offsetHeight });
       box.classList.add('dragging');
@@ -10833,10 +11112,12 @@ function edFloatRead() {
   };
   const drop = () => {
     if (!drag) return;
-    const wasOn = drag.on, box = drag.box;
+    const wasOn = drag.on, box = drag.box, pid = drag.pid;
     drag = null;
+    if (wasOn) { try { if (head.hasPointerCapture(pid)) head.releasePointerCapture(pid); } catch (err) { /* 已释放 */ } }
     if (!wasOn) return;                     // 没拖起来＝一次点击，什么都不写、什么都不改
     box.classList.remove('dragging');
+    edJustDragged = true;
     edfltSave(edFloatRead());      // 松手才写本地，拖动过程不刷 localStorage
   };
   window.addEventListener('pointermove', move);
@@ -10847,64 +11128,145 @@ function edFloatRead() {
   // 不补这一笔的话「拽宽拽高」白拽——一刷新宽高就没了。
   const box0 = edBoxEl();
   if (box0) box0.addEventListener('mouseup', () => {
+    if ($('#fileModal').classList.contains('ed-docked')) return;   // 分屏没有浮窗那套可拖宽高
     if (box0.classList.contains('pos') && !box0.classList.contains('dragging')) edfltSave(edFloatRead());
   });
   // 双击头部＝回到默认那一档（居中、宽高由内容定）。拖乱了想复原，不必手动把角拽回去。
   head.addEventListener('dblclick', (e) => {
     if (skip(e)) return;
     const box = edBoxEl();
-    if (!box || box.classList.contains('edfull')) return;
+    if (!box || box.classList.contains('edfull') || $('#fileModal').classList.contains('ed-docked')) return;
     edFloatBox(null);
     box.style.width = box.style.height = box.style.right = box.style.bottom = '';
     edfltSave(null);
   });
 })();
-// 视口变小了不能让窗口挂在屏外：拖回来（只改位置，不动用户自己拽的宽高）
+// 视口变了：分屏时重夹宽度并重算侧边尺寸；悬浮时把窗口夹回屏内（只改位置，不动用户自己拽的宽高）
 addEventListener('resize', () => {
+  const fm = $('#fileModal');
+  if (fm && !fm.hidden && EDDK.side !== 'float' && !edFullIsOn()) {
+    const w = edDbWidthClamp(EDDK.w);
+    if (w !== EDDK.w) { EDDK.w = w; edDbPrefsSave(); }
+    edDockSync();
+  }
   const box = edBoxEl();
-  if (!box || $('#fileModal').hidden || !box.classList.contains('pos') || box.classList.contains('edfull')) return;
+  if (!box || fm.hidden || !box.classList.contains('pos') || box.classList.contains('edfull')
+    || fm.classList.contains('ed-docked')) return;
   edFloatBox(edFloatClamp(edFloatRead()));
 });
 
-/** 右下角那条胶囊：只在「用户主动收起来、且这批标签页还在、且窗口确实藏着」时露出来。
-   三档计数全恒显（还开着几页、当前哪一个、有没有没保存的），没保存的用状态色。 */
+/** 收起后的入口：贴在右边缘的竖条（B 方案一键显隐）。只在「用户主动收起、且这批标签页还在、
+    且窗口确实藏着」时露出来。三档信息全恒显（还开着几页、有没有没保存的用状态色），
+    点竖条或按 Alt+E 原位展开，× 才是真放下这一批（有没保存的先问一句）。 */
 function edDockPaint() {
-  const d = $('#edDock');
-  if (!d) return;
+  const d = $('#edDock'), edge = $('#edEdge');
   const show = EDOCK.min && ED.tabs.length > 0 && $('#fileModal').hidden;
-  d.hidden = !show;
-  // 编辑器开/关这一下也要重画那一轮：开着写代码框底栏、收起或关掉换回右下角胶囊。
+  // 收起后的入口统一收到右边缘竖条：旧右下角胶囊不再同时显示，避免两个入口各报一套状态。
+  // （DOM 与字段照旧保留并同步，还原/关闭/计数能力一条没少，只是搬到了竖条上。）
+  if (d) d.hidden = true;
+  if (edge) edge.hidden = !show;
+  // 编辑器开/关这一下也要重画那一轮：开着写代码框底栏、收起或关掉换回竖条。
   // 放在这里是因为「编辑器这一层露没露」的所有出口最后都会走到 edDockPaint。
   resPaintDock();
   if (!show) return;
-  const t = edCur();
-  $('#edDockName').textContent = t ? t.name : '编辑器';
-  $('#edDockName').title = t ? t.path : '';
-  $('#edDockTabs').textContent = ED.tabs.length + ' 页';
-  const n = edDirtyCount(), dd = $('#edDockDirty');
-  dd.className = 'pill' + (n ? ' write' : ' readonly');
-  dd.textContent = n ? `有 ${n} 页没保存` : '未改动';
+  const t = edCur(), n = edDirtyCount();
+  if ($('#edDockName')) { $('#edDockName').textContent = t ? t.name : '编辑器'; $('#edDockName').title = t ? t.path : ''; }
+  if ($('#edDockTabs')) $('#edDockTabs').textContent = ED.tabs.length + ' 页';
+  const oldD = $('#edDockDirty');
+  if (oldD) { oldD.className = 'pill' + (n ? ' write' : ' readonly'); oldD.textContent = n ? `有 ${n} 页没保存` : '未改动'; }
+  const en = $('#edEdgeN'), edd = $('#edEdgeD'), back = $('#edEdgeBack');
+  if (en) en.textContent = ED.tabs.length + ' 页';
+  if (edd) { edd.className = 'ededge-d' + (n ? ' dirty' : ''); edd.textContent = n ? `有 ${n} 页没保存` : '未改动'; }
+  if (back) back.title = (t ? t.name + ' · ' : '')
+    + `编辑器已收起（共 ${ED.tabs.length} 页${n ? '，有 ' + n + ' 页没保存' : '，未改动'}）。点这里或按 Alt+E 原位展开；标签页、光标、滚动位置都还在。`;
 }
 /** 收进角落：只藏这一层，标签页／正文／光标／折叠／滚到哪儿一律不动（也不写盘）。 */
 function edMinimize() {
   if (!ED.tabs.length) { hideModal($('#fileModal')); return; }
   EDOCK.min = true;
-  hideModal($('#fileModal'));   // 里面那句钩子会顺手把「带代码发任务」面板一起收掉
+  hideModal($('#fileModal'));   // 里面那句钩子会顺手把「带代码发任务」面板一起收掉、摘掉分屏边距
 }
 $('#edMin').onclick = edMinimize;
-$('#edDockBack').onclick = () => {
-  EDOCK.min = false;
-  showModal($('#fileModal'));
-  edFloatApply();
-  edDockPaint();
-  if (edCMOn() && EDCM.view) { try { EDCM.view.focus(); } catch (e) { /* 抢不到焦点不算坏 */ } }
-};
-// 胶囊上那枚 × 才是「真放下这一批」：和底部「关闭」同一条 edDropAll，没保存的照样先问一句
-$('#edDockClose').onclick = () => {
+$('#edDockBack').onclick = () => { edRestore(); };
+$('#edEdgeBack').onclick = () => { edRestore(); };
+// 竖条 / 胶囊上那枚 × 才是「真放下这一批」：和底部「关闭」同一条 edDropAll，没保存的照样先问一句
+const edDockCloseAll = () => {
   if (!edDropAll(true)) return;
   EDOCK.min = false;
   edDockPaint();
 };
+$('#edDockClose').onclick = edDockCloseAll;
+$('#edEdgeClose').onclick = edDockCloseAll;
+
+/* ---------- 摆放按钮、分隔条拖动、Alt+E 一键显隐 ---------- */
+$('#edModeLeft').onclick = () => edSetMode('left');
+$('#edModeRight').onclick = () => edSetMode('right');
+$('#edModeFloat').onclick = () => edSetMode('float');
+(function edDockBind() {
+  const split = $('#edDockSplit');
+  if (!split) return;
+  let drag = null;
+  const applyW = (clientX, side) => {
+    const w = side === 'right' ? innerWidth - clientX : clientX;
+    EDDK.w = edDbWidthClamp(w);
+    edDockSync();
+  };
+  split.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || (EDDK.side !== 'left' && EDDK.side !== 'right')) return;
+    e.preventDefault();
+    drag = { pid: e.pointerId, side: EDDK.side };
+    try { split.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件没有指针捕获也能拖 */ }
+    split.classList.add('on');
+    document.documentElement.classList.add('ed-dock-resizing');
+    try { const s = window.getSelection && getSelection(); if (s && s.rangeCount) s.removeAllRanges(); } catch (err) { /* 无选区可清 */ }
+  });
+  split.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    e.preventDefault();
+    applyW(e.clientX, drag.side);
+  });
+  const end = (e) => {
+    if (!drag) return;
+    drag = null;
+    split.classList.remove('on');
+    document.documentElement.classList.remove('ed-dock-resizing');
+    try { if (split.hasPointerCapture(e.pointerId)) split.releasePointerCapture(e.pointerId); } catch (err) { /* 已释放 */ }
+    edDbPrefsSave();               // 松手才写本地，拖动过程不刷 localStorage
+  };
+  split.addEventListener('pointerup', end);
+  split.addEventListener('pointercancel', end);
+  split.addEventListener('dblclick', () => {
+    EDDK.w = edDbWidthClamp(edDbDefaultW());
+    edDbPrefsSave();
+    edDockSync();
+  });
+  split.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    if (EDDK.side !== 'left' && EDDK.side !== 'right') return;
+    e.preventDefault();
+    // 方向键移动分隔条：靠右时 ← 变宽、→ 变窄；靠左时相反
+    const grow = (EDDK.side === 'right') ? (e.key === 'ArrowLeft' ? 1 : -1) : (e.key === 'ArrowRight' ? 1 : -1);
+    EDDK.w = edDbWidthClamp(EDDK.w + grow * 24);
+    edDbPrefsSave();
+    edDockSync();
+  });
+})();
+// Alt+E 一键显隐：开着就收起（成右边缘竖条），收起就原位展开；别抢 Ctrl+Alt+E（带代码发任务）等组合键。
+window.addEventListener('keydown', (e) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const k = String(e.key || '').toLowerCase();
+  if (e.code !== 'KeyE' && k !== 'e' && k !== 'é') return;   // macOS 上 Alt+E 可能出组合符，code 兜底
+  const m = $('#fileModal');
+  if (!m) return;
+  if (!m.hidden) {
+    if (!ED.tabs.length) return;
+    e.preventDefault();
+    edMinimize();
+  } else if (ED.tabs.length) {
+    e.preventDefault();
+    edRestore();
+  }
+});
 
 /* ---------- 带着这段代码发任务 ----------
    浮窗解决的只是「手能不能同时点两边」，用户点名的另一半是：看到一段代码想让它改／解释，
@@ -12999,6 +13361,37 @@ function ahPrompt(msg, val) {
   });
 }
 
+function ahConfirm(msg, opts) {
+  opts = opts || {};
+  return new Promise((resolve) => {
+    const m = $('#ahConfirmModal');
+    if (!m) { resolve(window.confirm(msg)); return; }
+    $('#ahConfirmTitle').textContent = opts.title || '确认操作';
+    $('#ahConfirmMsg').textContent = msg || '';
+    const okBtn = $('#ahConfirmOk'), cancelBtn = $('#ahConfirmCancel');
+    okBtn.textContent = opts.ok || opts.okText || '确定';
+    cancelBtn.textContent = opts.cancel || opts.cancelText || '取消';
+    const danger = opts.danger !== false;
+    okBtn.style.background = danger ? 'var(--err)' : '';
+    okBtn.style.borderColor = danger ? 'var(--err)' : '';
+    okBtn.style.color = danger ? '#fff' : '';
+    let settled = false;
+    const obs = new MutationObserver(() => {
+      if (m.hidden) { obs.disconnect(); if (!settled) { settled = true; resolve(false); } }
+    });
+    obs.observe(m, { attributes: true, attributeFilter: ['hidden'] });
+    showModal(m);
+    setTimeout(() => okBtn.focus(), 60);
+    const done = (ok) => { if (settled) return; settled = true; obs.disconnect(); hideModal(m); resolve(ok); };
+    okBtn.onclick = () => done(true);
+    cancelBtn.onclick = () => done(false);
+    m.onkeydown = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    m.onclick = (e) => { if (e.target === m) done(false); };
+  });
+}
+
 /* ================= 指令模板库（第六十五批，借鉴清单） =================
    常跑的同类任务（补注释、评审、改配置…）把指令存成模板：工作台下发框上方一排 chips，
    点一下填入；「存为模板」收输入框当前内容（名字用弹层问）；「管理」弹层逐条看/删。
@@ -13166,10 +13559,11 @@ function wireRevert(id) {
   const mine = () => { const o = document.querySelector('#applyOut'); return o && o.dataset.tid === id ? o : null; };
   const out = (html) => { const o = mine(); if (o) o.innerHTML = html; };
   btn.onclick = async () => {
-    if (!confirm('整轮回退：把这一轮交付物 diff 反向应用，撤回这一轮落在盘上的全部改动。\n'
+    if (!await ahConfirm('整轮回退：把这一轮交付物 diff 反向应用，撤回这一轮落在盘上的全部改动。\n'
       + '· git 管的文件恢复到改动前\n· 这一轮新建的未纳管文件会被删除\n'
       + '· 已提交过的 commit 不碰；这一轮之后又被改过的文件会让预演失败（整仓不动）\n\n'
-      + '先跑预演（一个字节都不写），预演过了再点「确认回退」。继续？')) return;
+      + '先跑预演（一个字节都不写），预演过了再点「确认回退」。继续？',
+      { title: '整轮回退', danger: true, ok: '先跑预演' })) return;
     btn.disabled = true; btn.textContent = '预演中…';
     let r;
     try { r = await jpost('/api/tasks/' + id + '/revert', {}); }
@@ -13182,7 +13576,7 @@ function wireRevert(id) {
   go.onclick = async () => {
     go.disabled = true; go.textContent = '回退中…';
     let r;
-    try { r = await jpost('/api/tasks/' + id + '/revert', { confirm: true }); }
+    try { r = await jpost('/api/tasks/' + id + '/revert', { confirm: true }, riskHdr('tasks.revert')); }
     catch (e) { r = { error: '请求失败：' + ((e && e.message) || e) }; }
     finally { go.disabled = false; go.textContent = '确认回退这一轮'; }
     const o = mine(); if (!o) return;
@@ -13844,7 +14238,7 @@ async function refreshTasks() {
   const qShown = rows.reduce((n, r) => n + (r.seg ? 0 : 1), 0);
   const segShown = rows.length - qShown;
   const segFold = src.filter(t => t.parentId && inList.has(t.parentId) && !shownIds.has(t.id)).length;
-  $('#taskCount').textContent = (perSession
+  const countText = (perSession
       ? `这条会话共 ${qAll} 问（库里这一条 ${src.length} 行，其中 ${src.length - qAll} 行是分段）`
       : `共 ${qAll} 问（最近 ${src.length} 行，其中 ${src.length - qAll} 行是分段）`)
     + ` · 现在列出 ${qShown} 问` + (segShown ? `＋${segShown} 个摊开的分段` : '')
@@ -13852,13 +14246,17 @@ async function refreshTasks() {
     + (perSession ? ` · 只这一条会话 ${sessionKey}（整条会话的轮次都问过了，不受「最近 60 行」限制）`
       : scoped && wsIds ? ` · 只这个工作区的 ${wsIds.size} 条会话（仍按最近 ${src.length} 行取，老会话的轮次可能不在里面）`
       : ' · 全部会话（不勾「只看当前会话」＝跨工作区都搜得到）');
-  $('#taskList').innerHTML = rows.map(r => taskRowHtml(r.t, kidsOf(r.t.id), splitFlat, r.seg ? 'seg' : '')).join('')
+  const listHtml = rows.map(r => taskRowHtml(r.t, kidsOf(r.t.id), splitFlat, r.seg ? 'seg' : '')).join('')
     || `<div class="muted">${perSession
       ? (src.length ? `这条会话有 ${qAll} 问，只是都不匹配当前的搜索/筛选——清掉关键字或换回「全部状态」就列出来。`
           : '这条会话在库里一轮都没跑过（上面那些问答是消息，不算轮次）。')
       : scoped && wsIds ? '这个工作区的会话在最近 ' + src.length + ' 行里没有轮次（不勾「只看当前会话」可以看全部）。'
       : allTasks.length ? '没有匹配当前搜索/筛选的轮次。'
       : '还没有任何轮次。去「工作台」下发第一条——那就是在你选的工作区里开一条新会话。'}</div>`;
+  if (countText !== lastTaskCountText) { $('#taskCount').textContent = countText; lastTaskCountText = countText; }
+  if (listHtml === lastTaskListHtml) return;   // 轮询数据没变：DOM 不动，保留焦点/选中/滚动
+  lastTaskListHtml = listHtml;
+  $('#taskList').innerHTML = listHtml;
   $$('#taskList .taskrow').forEach(el => el.onclick = () => gotoTask(el.dataset.id));
   $$('#taskList [data-seg]').forEach(b => b.onclick = (ev) => {
     ev.stopPropagation();                        // 展开/收起不是"点开那一轮"，别把详情顶掉
@@ -13875,12 +14273,14 @@ async function refreshTasks() {
     const id = b.dataset.del;
     const t = allTasks.find(x => x.id === id) || sessTaskCache.rows.find(x => x.id === id);
     const live = t && !isTerminal(t.state);
-    if (!confirm(`删除这一轮（任务号 ${id}）？\n${live ? '它还没跑完，会先被取消。' : ''}`
-      + '\n连同事件/指标/审批记录与 runtime/data/tasks/' + id + '/ 档案目录一起删除，不可恢复。\n工作区里的代码不会被回滚。')) return;
+    if (!await ahConfirm(`删除这一轮（任务号 ${id}）？\n${live ? '它还没跑完，会先被取消。\n' : ''}`
+      + '连同事件/指标/审批记录与 runtime/data/tasks/' + id + '/ 档案目录一起删除，不可恢复。\n工作区里的代码不会被回滚。',
+      { title: '删除任务记录', danger: true, ok: '删除' })) return;
     b.disabled = true;
-    const r = await jdel('/api/tasks/' + id);
+    const r = await jdel('/api/tasks/' + id, riskHdr('tasks.delete'));
     if (r.error) { b.disabled = false; b.textContent = '删除失败'; alert('删除失败：' + r.error + '\n' + (r.errorAdvice || '')); return; }
     if (selId === id) { selId = null; $('#detail').innerHTML = '<div class="muted">这一轮已删除</div>'; $('#detailTitle').textContent = '这一轮的过程'; if (es) { es.close(); es = null; } }
+    lastTaskListHtml = '';
     await refreshTasks(); refreshHeader();
   });
 }
@@ -14122,10 +14522,11 @@ async function openTask(id, fresh) {
   const db2 = $('#delBtn');
   if (db2) db2.onclick = async () => {
     const live = t.state === 'running' || t.state === 'queued' || t.state === 'awaiting_approval';
-    if (!confirm(`删除这一轮（任务号 ${t.id}）的记录？\n${live ? '它还没结束，会先被取消。\n' : ''}`
-      + '事件 / 指标 / 审批记录与运行档案目录会一起删除，不可恢复。\n工作区里 Agent 已经改过的代码不会被回滚（要撤销请用 git）。')) return;
+    if (!await ahConfirm(`删除这一轮（任务号 ${t.id}）的记录？\n${live ? '它还没结束，会先被取消。\n' : ''}`
+      + '事件 / 指标 / 审批记录与运行档案目录会一起删除，不可恢复。\n工作区里 Agent 已经改过的代码不会被回滚（要撤销请用 git）。',
+      { title: '删除任务记录', danger: true, ok: '删除' })) return;
     db2.disabled = true;
-    const r = await jdel('/api/tasks/' + t.id);
+    const r = await jdel('/api/tasks/' + t.id, riskHdr('tasks.delete'));
     if (!isCurrent()) return;
     if (r.error) { db2.disabled = false; db2.textContent = '删除失败：' + r.error; return; }
     if (es) { es.close(); es = null; }
@@ -14358,7 +14759,7 @@ function taskOpNoteHtml(taskId) {
 async function addOneFile(taskId, abs) {
   if (!abs) return;
   let r;
-  try { r = await jpost('/api/vcs/add', { paths: [abs] }); }
+  try { r = await jpost('/api/vcs/add', { paths: [abs] }, riskHdr('vcs.add')); }
   catch (e) { r = { error: '请求失败：' + (e && e.message || e) }; }
   const groups = (r && r.groups) || [];
   let text, ok = false;
@@ -14942,7 +15343,7 @@ async function fdWrite(lo, hi, btn) {
     + '文件：' + abs + '\n'
     + (fdCtx.mode === 'task' ? '这是往你的工作目录里写这条任务的改动；基线 ' + scope + '。\n' : '')
     + '编码、BOM、行尾都按盘上那份原样写回；不在 git/svn 仓库里的文件写之前会先备份一份原样。\n\n确定写这一段？';
-  if (!confirm(msg)) return;
+  if (!await ahConfirm(msg, { title: '按段写盘', danger: true, ok: '写入这一段' })) return;
   const body = { path: abs, from: rng.from, to: rng.to, oldLines, newLines };
   // 这一发要写给谁，按<b>这份对比自己报的落点</b>取，不按此刻界面选中的工作区取：
   // 未提交对比可以从任何一栏打开（清单、编辑器、会话里那颗钮），而 gsDir() 是「会话正在哪一个目录」，
@@ -14953,7 +15354,7 @@ async function fdWrite(lo, hi, btn) {
   if (ws) body.workspace = ws;
   btn.disabled = true;
   let r;
-  try { r = await jpost('/api/fs/diff/apply', body); }
+  try { r = await jpost('/api/fs/diff/apply', body, riskHdr('fs.diff-apply')); }
   catch (e) { r = { error: '这一段的写盘请求没走通：' + ((e && e.message) || e) }; }
   btn.disabled = false;
   if (!r || r.error) {
@@ -15276,7 +15677,14 @@ async function vcPlan() {
         <b>${esc(e.rev || '?')}</b> <span class="muted small">${esc((e.when || '') + ' · ' + (e.author || ''))}</span>
         ${esc(e.subject || '（没有说明）')}</div>`).join('')
         || '<div class="vcline muted">提交清单没读出来（git log 没跑成），但领先数说确实有没推送的提交。</div>'}</div>
-      ${more > 0 ? `<div class="muted small">另有 ${more} 个更早的提交没列在这儿；③ 会一起推。</div>` : ''}</div>`;
+      ${more > 0 ? `<div class="muted small">另有 ${more} 个更早的提交没列在这儿；③ 会一起推。</div>` : ''}
+      <div class="row" style="padding-top:6px">
+        <button type="button" class="ghost mini" data-vcs-act="push-now-repo" data-repo="${escA(g.repo || '')}"
+          title="再推一次这个仓库的上游（推送失败了也在这里继续）">继续推送</button>
+        <button type="button" class="ghost mini" data-vcs-act="undo-commit-repo" data-repo="${escA(g.repo || '')}"
+          data-ahead="${Number(i.ahead) || 0}"
+          title="撤销这个仓库还没推送的本地提交（git reset --soft 上游）：改动全部留在暂存区，文件不会丢；已推上去的提交不受影响。点之前会再确认一次">取消 commit…</button>
+      </div></div>`;
   };
   const out = [];
   let shownCount = 0, shownGroups = 0, pendingAll = 0, pendingRepoN = 0, unknownRepos = 0;
@@ -15442,7 +15850,7 @@ async function vcUpdate() {
   $('#vcOut').innerHTML = '<div class="muted small" style="padding:6px 2px">'
     + '正在按仓库把服务器最新的文件拿下来（git 只跑 pull --ff-only，svn 跑 update），网络慢的话要等十几秒…</div>';
   let r;
-  try { r = await jpost('/api/vcs/update', { paths }); }
+  try { r = await jpost('/api/vcs/update', { paths }, riskHdr('vcs.update')); }
   catch (e) {
     if (!current()) return;
     vcBusy(false); $('#vcOut').innerHTML = '';
@@ -15486,7 +15894,14 @@ function vcGroupCard(c, action) {
         + esc(blocked.map(b => (b.rel || '') + '（' + (b.reason || '没给原因') + '）').join('；')) + '</div>' : ''}
     <div class="muted small" style="white-space:pre-wrap">${esc(c.ok ? (c.out || '（命令没有输出）')
         : (c.err || c.out || '（命令没有输出，也没有报错）'))}</div>
-    ${c.info ? '<div class="vcinfo">' + esc(vcInfoLine(c.info)) + '</div>' : ''}</div>`;
+    ${c.info ? '<div class="vcinfo">' + esc(vcInfoLine(c.info)) + '</div>' : ''}
+    ${isPush && !c.ok ? `<div class="row" style="padding-top:6px">
+        <button type="button" class="ghost mini" data-vcs-act="push-now-repo" data-repo="${escA(c.repo || '')}"
+          title="只把这一条仓库再推一次；不要关掉这一层重来">继续推送</button>
+        ${Number(c.info && c.info.ahead) > 0 ? `<button type="button" class="ghost mini"
+          data-vcs-act="undo-commit-repo" data-repo="${escA(c.repo || '')}" data-ahead="${Number(c.info.ahead)}"
+          title="撤销这个仓库还没推送的本地提交（git reset --soft 上游）：改动全部留在暂存区，文件不会丢；已推上去的提交不受影响">取消 commit…</button>` : ''}
+      </div>` : ''}</div>`;
 }
 /** ①②③ 共用的执行入口：action='add'|'commit'|'push'。
  *  ③ 分两种口径：这一轮有能提交的文件 → 先提交再推送（老口径）；
@@ -15521,14 +15936,14 @@ async function vcRun(action) {
   $('#vcOut').innerHTML = '<div class="muted small" style="padding:6px 2px">' + doing + '</div>';
   let res = null, pushRes = null;
   try {
-    if (action === 'add') res = await jpost('/api/vcs/add', { paths });
-    else if (action === 'commit') res = await jpost('/api/vcs/commit', { message: msg, paths });
+    if (action === 'add') res = await jpost('/api/vcs/add', { paths }, riskHdr('vcs.add'));
+    else if (action === 'commit') res = await jpost('/api/vcs/commit', { message: msg, paths }, riskHdr('vcs.commit'));
     else if (pushOnly) {
       // 这一轮没有要提交的：不要再拿空文件去 commit，直接把已经提交的提交推上去。
-      pushRes = await jpost('/api/vcs/push', { paths, repos });
+      pushRes = await jpost('/api/vcs/push', { paths, repos }, riskHdr('vcs.push'));
       if (!current()) return;
     } else {
-      res = await jpost('/api/vcs/commit', { message: msg, paths });
+      res = await jpost('/api/vcs/commit', { message: msg, paths }, riskHdr('vcs.commit'));
       if (!current()) return;
       if (res && !res.error) {
         // 有一组「本该提交」却没提交成功 → 不推。判据来自请求发起时的计划快照，
@@ -15540,7 +15955,7 @@ async function vcRun(action) {
           pushRes = { error: '有 ' + failed.length + ' 个仓库这次没提交成功，推送这一步没有执行：'
             + failed.map(x => x.repoName || x.repo).join('、') + '。把提交修好再点一次。' };
         } else {
-          pushRes = await jpost('/api/vcs/push', { paths, repos });
+          pushRes = await jpost('/api/vcs/push', { paths, repos }, riskHdr('vcs.push'));
           if (!current()) return;
         }
       }
@@ -15610,6 +16025,85 @@ async function vcRun(action) {
     $('#vcGroups').innerHTML = '<div class="box ok"><b>这一步没有留下可再看的内容</b>'
       + '<div class="muted small">勾选与仓库都清空了；要再动别的文件，回清单重新勾。</div></div>';
   }
+}
+/** 「继续推送」：只推点名的那一个仓库。推送失败卡片、未推送清单上都是这一条，
+ *  不用关掉提交层、也不用把别的仓库一起重推。 */
+async function vcPushRepo(repo) {
+  if (vcCtx.busy || !repo) return;
+  const seq = vcCtx.seq, runSeq = ++vcCtx.runSeq;
+  const current = () => vcCurrent(seq, runSeq);
+  vcBusy(true);
+  $('#vcErr').hidden = true;
+  $('#vcOut').innerHTML = '<div class="muted small" style="padding:6px 2px">正在推送 '
+    + esc(baseName(repo)) + ' 到它自己配置的上游，可能要等十几秒…</div>';
+  let r;
+  try { r = await jpost('/api/vcs/push', { repos: [repo] }, riskHdr('vcs.push')); }
+  catch (e) {
+    if (!current()) return;
+    vcBusy(false); $('#vcOut').innerHTML = '';
+    vcErr('推送请求失败：' + (e && e.message || e));
+    return;
+  }
+  if (!current()) return;
+  vcBusy(false);
+  if (!r || r.error) {
+    $('#vcOut').innerHTML = '';
+    vcErr((r && r.error) || '推送没拿到回包（先看服务日志）');
+    return;
+  }
+  const out = ['<div class="box info"><b>只推了这一个仓库</b><div class="muted small">'
+    + esc(baseName(repo)) + ' · 其余仓库这一步没动</div></div>'];
+  (r.groups || []).forEach(x => out.push(vcGroupCard(x, '推送')));
+  $('#vcOut').innerHTML = out.join('');
+  // 推成功后领先数变了：预检重问一次，未推送清单与 ③ 的按钮跟着收口。
+  if (vcCtx.plan) await vcPlan();
+}
+/** 「取消 commit」：只撤还没推送的本地提交（git reset --soft 上游），改动全留在暂存区。
+ *  这是写本地历史，必须先让用户确认；从改动清单或提交层点都走这一条。 */
+async function vcUndoCommit(repo, ahead) {
+  if (vcCtx.busy || !repo) return;
+  const n = Number(ahead) || 0;
+  if (!n) { ahSay('这个仓库没读清「还有几个提交没推送」，先刷新一次再取消'); return; }
+  const name = baseName(repo);
+  const ok = window.confirm('取消 ' + name + ' 上 ' + n + ' 个还没推送的提交？\n\n'
+    + '执行：git reset --soft <上游>\n'
+    + '改动不会丢：提交撤销后，文件改动全部留在暂存区，可以改说明重新提交。\n'
+    + '已经推上去的提交不受影响，也不会碰别人的提交。');
+  if (!ok) return;
+  const modalOpen = !$('#vcModal').hidden;
+  vcBusy(true);
+  if (modalOpen) $('#vcErr').hidden = true;
+  let r;
+  try { r = await jpost('/api/vcs/undo-commit', { repos: [repo] }, riskHdr('vcs.undo-commit')); }
+  catch (e) {
+    vcBusy(false);
+    const msg = '取消提交请求失败：' + (e && e.message || e);
+    if (!$('#vcModal').hidden) vcErr(msg); else ahSay(msg);
+    return;
+  }
+  vcBusy(false);
+  if (!$('#vcModal').hidden) {
+    if (!r || r.error) { vcErr((r && r.error) || '取消提交没拿到回包'); return; }
+    const out = [`<div class="box ${r.ok ? 'ok' : 'warn'}"><b>${r.ok ? '已取消提交' : '有仓库没取消'}</b>
+      <div class="muted small">git reset --soft 把还没推送的提交退回暂存区；改动不丢，改说明可以重新提交。</div></div>`];
+    (r.groups || []).forEach(c => out.push(`<div class="box ${c.ok ? 'ok' : 'err'}">
+      <b>${c.ok ? '✓ 已取消' : '× 没取消'} · ${esc(c.repoName || c.repo || '?')}</b>
+      <div class="muted small">撤下 ${Number(c.commits) || 0} 个提交 · 上游 ${esc(c.upstream || '未上报')}</div>
+      <div class="muted small">跑的命令：${c.command ? '<code>' + esc(c.command) + '</code>' : '（没有执行命令，所以没有命令）'}</div>
+      <div class="muted small" style="white-space:pre-wrap">${esc(c.ok ? (c.out || '（命令没有输出）')
+        : (c.err || c.out || '（命令没有输出，也没有报错）'))}</div>
+      ${c.info ? '<div class="vcinfo">' + esc(vcInfoLine(c.info)) + '</div>' : ''}</div>`));
+    $('#vcOut').innerHTML = out.join('');
+    if (vcCtx.paths.length || (vcCtx.repos || []).length) await vcPlan();
+  } else {
+    if (!r || r.error) { ahSay('取消失败：' + ((r && r.error) || '接口没回话')); return; }
+    const g = (r.groups || [])[0] || {};
+    if (g.ok) ahSay('已取消 ' + (Number(g.commits) || n) + ' 个还没推送的提交，改动留在暂存区（文件没丢）', true);
+    else ahSay('没取消：' + (g.err || '仓库没给原因'));
+  }
+  // 提交没了 → 文件回到「有改动」：清单、文件树、编辑器左栏一起重问。
+  try { await fsInvalidate(); }
+  catch (e) { ahSay('提交已取消，但改动状态刷新失败：' + (e && e.message || e)); }
 }
 $('#vcGo').onclick = () => vcRun('commit');
 $('#vcAdd').onclick = () => vcRun('add');
@@ -15695,7 +16189,7 @@ function wireApply(id) {
   go.onclick = async () => {
     go.disabled = true; go.textContent = '写入中…';
     let r;
-    try { r = await jpost('/api/tasks/' + id + '/apply', { confirm: true }); }
+    try { r = await jpost('/api/tasks/' + id + '/apply', { confirm: true }, riskHdr('tasks.apply')); }
     catch (e) { r = { error: '请求失败：' + ((e && e.message) || e) }; }
     finally { go.disabled = false; go.textContent = '确认写入工作区'; }
     const o = mine(); if (!o) return;
@@ -15969,6 +16463,17 @@ function evNode(e, tid) {  const d = document.createElement('div');
             no_workdir: '没选工作区，退化成裸提问', missing: '工作目录不存在' }[j.state] || j.state);
       fold = rawFold(e.data);
     } catch {}
+  } else if (e.type === 'background' && e.data) {
+    try { const j = JSON.parse(e.data);
+      // 先用事件 text 会重复念一遍「后台命令」，左侧类型列已经写了；正文只留结构化字段
+      v = '编号：' + (j.job_id || '—')
+        + ' · 命令：' + (j.command || '—')
+        + ' · 状态：' + ({ done: '已完成', stopped: '已停止', timeout: '超时被终止' }[j.state] || j.state || '—')
+        + (j.exit_code == null ? '' : ' · 退出码：' + j.exit_code)
+        + (j.elapsed_ms == null ? '' : ' · 用时：' + (Number(j.elapsed_ms) / 1000).toFixed(1) + ' 秒')
+        + (j.output_chars == null ? '' : ' · 输出 ' + j.output_chars + ' 字符（全文用 job_status 查）');
+      fold = rawFold(e.data);
+    } catch {}
   }
   // 全站统一口径：只要内容像 Markdown 就按 MD 渲染，不再按事件类型挑（原来只放行 message/result/summary，
   // 于是「开始」那行带的【全局规范】正文、项目说明这类长文被当纯文字摊出来，标题列表全成了井号和星号）。
@@ -16122,6 +16627,12 @@ async function refreshApprovals(withHistory) {
     badge.hidden = pending.length === 0;
     badge.textContent = pending.length;
   }
+  // 增量刷新：数据/通知/草稿外错误都没变化时，不重画整块 DOM（保住滚动位置和未提交的输入状态）。
+  const doneForSig = withHistory ? list.filter(a => a.state !== 'pending').slice(0, 20) : '';
+  const sig = JSON.stringify(pending) + '|' + JSON.stringify(doneForSig) + '|'
+    + JSON.stringify(cfg.notify || null) + '|' + apTestMsg + '|' + (typeof apBarErr === 'string' ? apBarErr : '');
+  if (sig === apRenderSig) { tickApCountdown(); return; }
+  apRenderSig = sig;
   // 整屏重画之前记下「人正在哪一格打字、光标在第几个字符」，重画完原样还回去（正文靠 apFree 草稿，位置靠这里）。
   // 同一条审批在页面上最多有三份输入框（横幅 / 审批中心 / 工作台侧栏），它们 data-ap-free 是同一个 id，
   // 所以只按 id 找会还到文档里排第一的那份（＝横幅），人明明在审批中心打字、焦点却被搬到顶上。
@@ -16238,16 +16749,25 @@ async function renderGrants() {
           title="清空整张授权表：立刻回到每一条敏感操作都要人工审批。已跑过的任务不受影响。">全部撤销</button></div>`;
   box.querySelectorAll('button[data-grant]').forEach(b => {
     b.onclick = async () => {
+      if (!await ahConfirm('撤销这条「始终允许」授权？\n\n之后的同类敏感操作会重新弹出来等你逐条确认。',
+        { title: '撤销授权', danger: true, ok: '撤销' })) return;
       b.disabled = true;
-      try { await jdel('/api/grants/' + b.dataset.grant); } catch (e) { b.disabled = false; b.title = '撤销没成功：' + e.message; return; }
+      let r;
+      try { r = await jdel('/api/grants/' + b.dataset.grant, riskHdr('grants.revoke')); }
+      catch (e) { b.disabled = false; b.title = '撤销没成功：' + e.message; return; }
+      if (r && r.error) { b.disabled = false; b.title = '撤销没成功：' + r.error; return; }
       renderGrants();
     };
   });
   const cb = box.querySelector('#grantsClear');
   if (cb) cb.onclick = async () => {
-    if (!confirm(`撤销全部 ${gs.length} 条「始终允许」？\n之后每一条敏感操作都会重新弹出来等你点，已跑完的任务不受影响。`)) return;
+    if (!await ahConfirm(`撤销全部 ${gs.length} 条「始终允许」？\n\n之后每一条敏感操作都会重新弹出来等你点，已跑完的任务不受影响。`,
+      { title: '清空授权', danger: true, ok: '全部撤销' })) return;
     cb.disabled = true;
-    try { await jdel('/api/grants'); } catch (e) { cb.disabled = false; cb.title = '清空没成功：' + e.message; return; }
+    let r;
+    try { r = await jdel('/api/grants', riskHdr('grants.clear')); }
+    catch (e) { cb.disabled = false; cb.title = '清空没成功：' + e.message; return; }
+    if (r && r.error) { cb.disabled = false; cb.title = '清空没成功：' + r.error; return; }
     renderGrants();
   };
 }
@@ -16633,11 +17153,12 @@ $('#fanDef').onclick = () => { PACK_WS.sel = new Set(defaultFan()); renderFanout
 $('#purgeBtn').onclick = async () => {
   const probe = await jpost('/api/tasks/purge', {});          // 先问「会删多少」，不真删
   const n = probe.willDelete == null ? '—' : probe.willDelete;
-  if (!confirm(`批量清理：将删除 ${n} 条已结束任务（成功/失败/已取消）\n`
+  if (!await ahConfirm(`批量清理：将删除 ${n} 条已结束任务（成功/失败/已取消）\n`
     + '连同它们的事件、指标、审批记录与 runtime/data/tasks/任务id/ 档案目录，不可恢复。\n'
-    + '执行中、排队中、等待审批的任务一条都不碰；工作区里已写下的代码不会被回滚。')) return;
+    + '执行中、排队中、等待审批的任务一条都不碰；工作区里已写下的代码不会被回滚。',
+    { title: '批量清理已结束任务', danger: true, ok: '清理' })) return;
   const btn = $('#purgeBtn'); btn.disabled = true; btn.textContent = '清理中…';
-  const r = await jpost('/api/tasks/purge', { confirm: true });
+  const r = await jpost('/api/tasks/purge', { confirm: true }, riskHdr('tasks.purge'));
   btn.disabled = false; btn.textContent = '清理已结束';
   if (r.error) { alert('清理失败：' + r.error); return; }
   selId = null; if (es) { es.close(); es = null; }
@@ -16741,17 +17262,27 @@ $('#model').onchange = () => {
 // 直接打开 #/tools（刷新、手机上存的书签、分享出去的地址）时 toolsEnter() 撞上 TDZ，
 // 抛 "Cannot access 'toolsBound' before initialization"，整页数据加载就断在这一句，
 // 手机访问卡永远停在「读取中…」。首屏路由必须等全部顶层声明都跑完，所以挪到文件最末尾。
-setInterval(() => { if (view === 'sessions' || view === 'console') refreshTasks(); }, 3000);
-setInterval(() => refreshApprovals(view === 'approvals'), 2000);
-setInterval(tickApCountdown, 1000);
-setInterval(tickLiveBar, 1000);
-setInterval(refreshHeader, 10000);
-setInterval(() => { if (view === 'metrics') refreshMetrics(); }, 20000);
-setInterval(tickSessionAsk, 2500);
+setInterval(() => { if (!document.hidden && (view === 'sessions' || view === 'console')) refreshTasks(); }, 3000);
+setInterval(() => { if (!document.hidden) refreshApprovals(view === 'approvals'); }, 2000);
+setInterval(() => { if (!document.hidden) tickApCountdown(); }, 1000);
+setInterval(() => { if (!document.hidden) tickLiveBar(); }, 1000);
+setInterval(() => { if (!document.hidden) refreshHeader(); }, 10000);
+setInterval(() => { if (!document.hidden && view === 'metrics') refreshMetrics(); }, 20000);
+setInterval(() => { if (!document.hidden) tickSessionAsk(); }, 2500);
+// 页面切到后台就停掉这些轮询；切回来立刻补一轮，不用等下一个周期。
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (view === 'sessions' || view === 'console') refreshTasks();
+  refreshApprovals(view === 'approvals');
+  refreshHeader();
+  tickApCountdown();
+  tickSessionAsk();
+  if (view === 'metrics') refreshMetrics();
+});
 // 左侧「集成」格子上的新版徽标不该要人先点进那一页才亮：界面起来后静默拉一次，之后每 5 分钟一次。
 // 贵的不是这一句而是后端那一轮 GET——问过的包按 TTL（默认 12 小时）复用，所以这里多跑几次不会把镜像源问烦。
 setTimeout(() => { if (view !== 'integrations') loadIntegrations(false, true); }, 2000);
-setInterval(() => { if (view !== 'integrations') loadIntegrations(false, true); }, 300000);
+setInterval(() => { if (!document.hidden && view !== 'integrations') loadIntegrations(false, true); }, 300000);
 
 /* ================= 工具箱（第五十九批） =================
    JSON 格式化/校验、正则测试、SQL 格式化、HTTP 接口自测（限本机/内网，后端代理）、
@@ -17060,7 +17591,7 @@ async function tlSvcRefresh() {
     }
   }
 }
-setInterval(() => { if (view === 'tools') tlSvcRefresh(); }, 5000);   // 工具箱页上的服务运行态 5 秒一刷
+setInterval(() => { if (!document.hidden && view === 'tools') tlSvcRefresh(); }, 5000);   // 工具箱页上的服务运行态 5 秒一刷
 // 启动完整性标记（第六十批自愈）：这行是 app.js 的最后一行——顶层全部执行完才会置位。
 // index.html 的 inline 自愈检查靠它判「脚本是否半路死掉」（内嵌 webview 偶发的解析执行中断，
 // 表现为 let 绑定 TDZ、整页无响应）；真实中断发生时 load 后 2 秒整页重载一次（防循环见 index.html）。
@@ -17129,7 +17660,7 @@ function boardDur(s, f) {
   if (d < 3600000) return Math.floor(d / 60000) + ' 分 ' + Math.round((d % 60000) / 1000) + ' 秒' + (f ? '' : '（进行中）');
   return Math.floor(d / 3600000) + ' 时 ' + Math.floor((d % 3600000) / 60000) + ' 分' + (f ? '' : '（进行中）');
 }
-setInterval(() => { if (view === 'board') boardRefresh(); }, 15000);   // 看板页 15 秒一刷
+setInterval(() => { if (!document.hidden && view === 'board') boardRefresh(); }, 15000);   // 看板页 15 秒一刷
 
 /* ---------- 工具箱的两文件对比卡与 MCP 卡（第六十批） ----------
    两文件对比：右键两步流之外永远找得到的常驻入口（两个路径输入框）；
@@ -17307,9 +17838,10 @@ async function tlMcOp(op, name, targetId) {
   }
   if (op === 'deploy') { tlMcDeployFor = name; tlMcDeployPanel(name); return; }
   if (op === 'del') {
-    if (!confirm('删除登记「' + name + '」？\n\n只删平台这份登记，不改 CLI 配置；已部署项请用「从配置移除」。')) return;
+    if (!await ahConfirm('删除登记「' + name + '」？\n\n只删平台这份登记，不改 CLI 配置；已部署项请用「从配置移除」。',
+      { title: '移除 MCP 登记', danger: true, ok: '删除' })) return;
     try {
-      const r = await jpost('/api/mcp/remove', { name });
+      const r = await jpost('/api/mcp/remove', { name }, riskHdr('mcp.remove'));
       if (r && r.error) { msg().textContent = '删除失败：' + r.error; return; }
       msg().textContent = '已删除平台登记：' + name;
       tlMcLoad();
@@ -17323,14 +17855,14 @@ async function tlMcOp(op, name, targetId) {
       tlMcLoad();
       return;
     }
-    if (!confirm('从 CLI 配置移除 MCP「' + name + '」？\n\n目标：' + t.label + '\n文件：' + t.path
-      + '\n\n写入前会自动备份；只移除此项，不删除平台登记。确认移除？')) return;
+    if (!await ahConfirm('从 CLI 配置移除 MCP「' + name + '」？\n\n目标：' + t.label + '\n文件：' + t.path
+      + '\n\n写入前会自动备份；只移除此项，不删除平台登记。', { title: '从 CLI 配置移除 MCP', danger: true, ok: '移除' })) return;
     msg().textContent = '正在从 ' + t.label + ' 的配置移除 ' + name + '…';
     const button = [...$('#tlMcList').querySelectorAll('[data-mc="undeploy"]')]
       .find(b => b.dataset.n === name && b.dataset.tid === targetId);
     if (button) button.disabled = true;
     try {
-      const r = await jpost('/api/mcp/deploy', { name, targets: [targetId], remove: true });
+      const r = await jpost('/api/mcp/deploy', { name, targets: [targetId], remove: true }, riskHdr('mcp.deploy'));
       if (r && r.error) { msg().textContent = '移除失败：' + r.error; return; }
       const results = (r && r.results) || [];
       const failed = results.filter(x => x.error);
@@ -17385,9 +17917,11 @@ function tlMcOpWire() {
     const targets = [...document.querySelectorAll('.tlMcTg:checked')].map(c => c.value);
     if (!targets.length) { $('#tlMcDeployMsg').textContent = '至少勾一家'; return; }
     const labels = targets.map(id => { const t = (tlMcReg.targets || []).find(x => x.id === id); return t ? t.label : id; });
-    if (!confirm('要把「' + tlMcDeployFor + '」写入：\n  ' + labels.join('、') + '\n\n这些 CLI 的配置文件会被改动（写入前自动备份到 runtime\\data\\mcp\\）。确认？')) return;
+    if (!await ahConfirm('要把「' + tlMcDeployFor + '」写入：\n  ' + labels.join('、')
+      + '\n\n这些 CLI 的配置文件会被改动（写入前自动备份到 runtime\\data\\mcp\\）。',
+      { title: '写入 CLI 的 MCP 配置', ok: '写入' })) return;
     $('#tlMcDeployMsg').textContent = '下发中…';
-    const r = await jpost('/api/mcp/deploy', { name: tlMcDeployFor, targets });
+    const r = await jpost('/api/mcp/deploy', { name: tlMcDeployFor, targets }, riskHdr('mcp.deploy'));
     if (r && r.error) { $('#tlMcDeployMsg').textContent = '✗ ' + r.error; return; }
     const results = (r && r.results) || [];
     const ok = results.filter(x => x.ok).length;

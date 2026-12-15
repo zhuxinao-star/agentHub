@@ -49,8 +49,17 @@ public final class TaskService {
      * 构造期成环会直接起不来）。未注入时＝没启用会话能力，任务链路照旧。
      */
     private SessionService sessionService;
+    /**
+     * 需求台的收尾钩子：按 task_id 认领，把调研/查证结果落成落地卡。
+     * 与会话写回一样走终态统一出口，不另挂执行线程——加一个模块不该多一种收尾路径。
+     */
+    private java.util.function.Consumer<String> requirementHook;
     /** 本次启动清扫掉的遗留任务 id，等 {@link #setSessionService} 被调到时补写回会话（写完清空）。 */
     private List<String> orphanIds = List.of();
+
+    public void setRequirementHook(java.util.function.Consumer<String> hook) {
+        this.requirementHook = hook;
+    }
     /** 装配顺序决定的 setter：`api/Beans` 先建任务服务、后建会话服务，所以启动清扫只能把孤儿 id 先攒着，等这里被调到再补写回会话。 */
     public void setSessionService(SessionService s) {
         this.sessionService = s;
@@ -1746,6 +1755,11 @@ public final class TaskService {
         Task t = db.getTask(taskId);
         if (t != null) notifier.taskFinished(t);
         if (sessionService != null) sessionService.onTaskDone(taskId);
+        if (requirementHook != null) {
+            // 旁路组件：需求台坏了不许影响任务收尾，和通知同一个口径。
+            try { requirementHook.accept(taskId); }
+            catch (Exception e) { log.warn("需求台收尾失败 {}：{}", taskId, e.toString()); }
+        }
     }
 
     /**
@@ -2533,8 +2547,8 @@ public final class TaskService {
         if (t == null || t.state.terminal()) return false;
         Sink s = liveSinks.get(taskId);
         if (s != null) s.cancelled.set(true);
-        String reaped = AgentAdapter.killTree(taskId);
-        if (reaped != null) log.info("[{}] 取消：进程树回收——{}", taskId, reaped);
+        String reaped = AgentAdapter.cancelAll(taskId);
+        if (reaped != null) log.info("[{}] 取消：进程/后台任务回收——{}", taskId, reaped);
         boolean notStarted = t.state == TaskState.queued || t.state == TaskState.routed
             || t.state == TaskState.draft;
         if (notStarted) setStatus(taskId, TaskState.cancelled, null, "用户取消");

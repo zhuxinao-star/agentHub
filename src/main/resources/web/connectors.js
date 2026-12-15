@@ -22,9 +22,10 @@ const $ = (s, root) => (root || document).querySelector(s);
 const $$ = (s, root) => Array.from((root || document).querySelectorAll(s));
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-async function api(url, body, method) {
+async function api(url, body, method, hdr) {
   const hasBody = body !== undefined && body !== null;
   const opt = { method: method || (hasBody ? "POST" : "GET"), headers: {} };
+  if (hdr) Object.assign(opt.headers, hdr);
   if (hasBody) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
   let r;
   try { r = await fetch(cnApi(url), opt); }
@@ -689,11 +690,12 @@ async function doDeploy(remove) {
   const supported = new Set((S.data.targets || []).filter(t => t.supported).map(t => t.id));
   const picked = targets.filter(id => supported.has(id));
   if (!picked.length) { toast("先勾选至少一个支持的目标", "err"); return; }
-  if (remove) {
-    const ok = await confirmDlg("从勾选目标移除", "会从 " + picked.join("、") + " 的 mcpServers 里移除 agenthub 这一条（改前自动备份）。确定吗？", "移除", true);
-    if (!ok) return;
-  }
-  const r = await api("/api/mcp/deploy", { name: "agenthub", targets: picked, remove: !!remove });
+  const ok = await confirmDlg(remove ? "从勾选目标移除" : "下发到勾选目标",
+    (remove ? "会从 " : "会写入 ") + picked.join("、") + (remove ? " 的 mcpServers 里移除 agenthub 这一条" : " 的 CLI 配置 mcpServers 里写入 agenthub 这一条")
+    + "（改前自动备份）。确定吗？", remove ? "移除" : "下发", true);
+  if (!ok) return;
+  const r = await api("/api/mcp/deploy", { name: "agenthub", targets: picked, remove: !!remove }, "POST",
+    { "X-AH-Confirm": "mcp.deploy" });
   if (r.error) { toast("下发失败：" + r.error, "err"); return; }
   const rows = (r.results || []).map(x => {
     const t = (S.data.targets || []).find(t => t.id === x.target) || { id: x.target };

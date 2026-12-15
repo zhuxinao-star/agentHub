@@ -106,6 +106,8 @@
 <nav class="menurow" id="rail">
     <button class="nav" data-view="console" title="下指令的首页：一条指令 + 选 Agent + 选工作区 + 三个开关">
       <span class="ic">▣</span><span>工作台</span></button>
+    <button class="nav" data-view="req" title="需求台：把客户/产品给的原话落成一张「有证据的落地卡」——逐条对账现有系统（已支持/部分/不支持/冲突，每条带 文件:行 证据）、写可执行验收、把问题分成「只能问客户」和「平台自己能查清」两类。查不到的地方一律标未上报或推断，绝不编。确认后才算可实施">
+      <span class="ic">✎</span><span>需求</span></button>
     <button class="nav" data-view="sessions" title="一个概念：会话。一条会话＝一个连续对话，每次下发或追问就是里面的一轮（老叫法「任务」现在只留在运行档案与日志里，因为磁盘上那份档案确实按任务号存）。这一页走完「工作区 → 会话 → 轮次 → 改动对比」。">
       <span class="ic">✆</span><span>会话</span></button>
     <button class="nav" data-view="workspaces" title="你登记过的工程目录（像 IDE 的项目列表）；下发任务时直接选，不用每次翻文件夹">
@@ -138,8 +140,10 @@
       <span class="ic">?</span><span>帮助</span></button>
     <!-- 主题切换（第六十一批改）：原来在顶栏右端，顶栏下线后搬进菜单条右端 -->
     <span class="mspring"></span>
+    <button id="navMoreBtn" class="nav navmorebtn" hidden title="这一行摆不下了：点开看剩下的菜单（被收起的入口都在这里，点一下照常进入）">≫</button>
     <button id="themeBtn" class="nav" title="切换配色；选择会记住（存在本机浏览器 localStorage），下次打开还是这套">主题：深色</button>
   </nav>
+  <div id="navPop" class="navpop" hidden></div>
 
   <div class="shell">
   <main class="main">
@@ -887,6 +891,9 @@
       </section>
     </section>
 
+    <!-- ---------------- 需求台（由 req.js 自己渲染；菜单注册见 window.AgentHubViews） ---------------- -->
+    <section class="view" id="v-req" hidden></section>
+
     <!-- ---------------- 帮助 ---------------- -->
     <section class="view" id="v-help" hidden>
       <section class="card">
@@ -1017,6 +1024,24 @@
         <button id="ahPromptOk" class="primary mini">确定</button>
         <span class="muted small">回车＝确定 · Esc＝取消 · 多行框里 Ctrl+回车＝确定</span>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- 通用二次确认弹层：替换原生 confirm()（桌面 webview 弹不出原生框、样式也不统一）。
+     返回 Promise<boolean>；确定按钮默认按危险色显示，Esc＝取消，回车＝当前聚焦的按钮。 -->
+<div id="ahConfirmModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <b id="ahConfirmTitle">确认操作</b>
+    </div>
+    <div class="modal-body">
+      <div id="ahConfirmMsg" style="white-space:pre-wrap;line-height:1.6;max-height:52vh;overflow:auto"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="muted">Esc＝取消 · Tab 切换按钮 · 回车＝当前聚焦的按钮</span>
+      <button id="ahConfirmCancel" class="ghost">取消</button>
+      <button id="ahConfirmOk" class="primary">确定</button>
     </div>
   </div>
 </div>
@@ -1409,7 +1434,7 @@
     <div class="modal-head edhead" id="edHead">
       <!-- 这一行是浮窗的「把手」：按住空白处能拖走（按钮/输入框/路径本身照旧点得着）。
            标题上恒显一句「不挡主页面」，是因为这一层已经不是模态遮罩了——看得见才知道能同时操作。 -->
-      <b title="按住「文件」这一行的空白处就能把这个窗口拖走；右下角能拽宽拽高。它不再压住主页面：窗口开着也能点下面的菜单、任务和工作台。">文件 · 可拖动</b>
+      <b title="按住这一块（或按文件名）拖动窗口；右下角能拽宽拽高；双击回到居中。全屏时不能拖，先点右上角 ⛶ 退出全屏。">文件 · 可拖动</b>
       <span class="muted" id="filePath"></span>
       <!-- 编辑器自己的工作区下拉（用户点单）：和顶栏那条是同一个落点，换完左栏目录树立刻跟着换。
            这一行图标多，靠下面 .edhead 的 nowrap＋搜索框可收缩保证始终一排。 -->
@@ -1482,8 +1507,16 @@
         title="自动换行开关：亮＝长行折到下一行显示；暗＝一行到底用横向滚动看。只改显示不动正文，偏好会记住">↩</button>
       <button id="edWsOn" class="ghost mini iconbtn" aria-pressed="false" disabled
         title="显示空格开关：亮＝空格点成小圆点、制表符画箭头、行尾空格淡红底；暗＝原样。只改显示不动正文，偏好会记住">⋯</button>
-      <button id="edMin" class="ghost mini iconbtn" aria-label="收到角落：把窗口收成右下角一条胶囊"
-        title="【收到角落】把这个窗口收进屏幕右下角，收成一条胶囊：主页面整张露出来，窗口里的标签页、光标、折叠、滚到哪儿全都留着，点胶囊（或再按一次 Esc）就原位还原。什么都没丢，也不是关掉。">
+      <span class="edmode" role="group" aria-label="编辑窗口摆放方式：分屏靠左、分屏靠右或悬浮">
+        <button type="button" id="edModeLeft" class="ghost mini edmodebtn" aria-pressed="false"
+          title="分屏靠左：编辑窗口贴在左边，主页面（如 SQL 台）自动让出位置、不再被挡住；左右拖中间那条分隔条改宽窄，宽度会记住">靠左</button>
+        <button type="button" id="edModeRight" class="ghost mini edmodebtn" aria-pressed="false"
+          title="分屏靠右：编辑窗口贴在右边，主页面（如 SQL 台）自动让出位置、不再被挡住；左右拖中间那条分隔条改宽窄，宽度会记住">靠右</button>
+        <button type="button" id="edModeFloat" class="ghost mini edmodebtn" aria-pressed="false"
+          title="悬浮：像以前一样浮在主页面上面；按住标题或文件名可拖到任意位置，右下角能拽宽拽高，没盖住的主页面照常能点">悬浮</button>
+      </span>
+      <button id="edMin" class="ghost mini iconbtn" aria-label="收起编辑器（Alt+E 或点右边缘竖条可原位展开）"
+        title="【收起 / 一键显隐】把窗口收起来，主页面整张露出来；窗口里的标签页、光标、折叠、滚到哪儿全都留着。收起来后右边缘会贴一条竖条，点它（或按 Alt+E）就原位展开，再按 Alt+E 又收起。什么都没丢，也不是关掉。">
         <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
           <rect x="1.7" y="1.7" width="12.6" height="12.6" rx="2" fill="none"
             stroke="currentColor" stroke-width="1.4"></rect>
@@ -1616,6 +1649,30 @@
     </svg>
   </button>
 </div>
+
+<!-- 编辑器收起后贴右边缘的竖条（B 方案一键显隐）：点它或按 Alt+E 原位展开。
+     恒显页数与未保存状态（没保存的用状态色），× 才是「真放下这一批」（有没保存的先问一句）。
+     原来的右下角胶囊 DOM 保留但不再同时显示，入口统一收到这一条，免得两个入口各报一套数。 -->
+<div class="ededge" id="edEdge" hidden role="region" aria-label="已收起的编辑器">
+  <button type="button" class="ededge-main" id="edEdgeBack"
+    title="点一下或按 Alt+E 原位展开：刚才的分屏/悬浮位置、宽窄、标签页、光标、滚到哪儿都还在">
+    <span class="ededge-t">文件编辑</span>
+    <span class="ededge-c" id="edEdgeN" title="收起来的这一批标签页还在（正文、光标、折叠、滚到哪儿都没丢）">0 页</span>
+    <span class="ededge-d" id="edEdgeD" title="这一批里有几页还没保存；展开后照样能改能存">未改动</span>
+  </button>
+  <button type="button" class="ededge-x" id="edEdgeClose" aria-label="关闭这一批标签页（有没保存的先问一句）"
+    title="真放下这一批标签页（有没保存的会先问一句，不会直接丢盘上的东西）。只收起请点竖条或按 Alt+E">
+    <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+    </svg>
+  </button>
+</div>
+
+<!-- 分屏模式（方案 A）下编辑窗口与主页面之间的分隔条：左右拖改宽度、双击恢复默认宽度。
+     只在「编辑器打开且靠左/靠右分屏」时显示，收起/关闭/全屏/悬浮时隐藏并把主页面让出的边距收回。 -->
+<div class="edsplit" id="edDockSplit" hidden role="separator" aria-orientation="vertical" tabindex="0"
+  aria-label="左右拖动调整编辑窗口宽度（左右方向键微调，双击恢复默认）"
+  title="左右拖动改编辑窗口宽窄；双击恢复默认宽度"></div>
 
 <!-- 从「带着这段代码发任务」发出去的那一轮：跑完在右下角亮一枚「看结果」。
      恒显三件事——是哪一条任务、现在什么状态、能不能看（没跑完就写「执行中…」并灰着，不让人点了个寂寞）。
@@ -1802,6 +1859,7 @@
     document.write('<script src="' + b + '/web/vendor/xterm/addon-fit.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
     document.write('<script src="' + b + '/web/sshconsole.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
     document.write('<script src="' + b + '/web/connectors.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
+    document.write('<script src="' + b + '/web/req.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
     document.write('<script src="' + b + '/web/app.js' + (window.__HUB_ASSET_TS || ('?t=' + Date.now())) + '"><\/script>');
   })();
 </script>

@@ -1046,11 +1046,22 @@ function openEditor(rec) {
 }
 
 /* ==================================================================== 注册页面 */
+/** 让整页铺满当前可视区（量的是 .main 的真实高度），再按新高度重排终端。 */
+function fitPage() {
+  if (typeof window.fitMainView === "function") window.fitMainView("#v-sshconsole");
+}
 function enter() {
   mount();
   loadConns(false);
-  requestAnimationFrame(() => { fitActive(); });
+  requestAnimationFrame(() => { fitPage(); setTimeout(fitActive, 0); });
 }
+/* 窗口尺寸/顶栏变化后重新量一次：不重排的话 xterm 还按旧高度切行，底部会留空。 */
+let fitTimer = null;
+window.addEventListener("resize", () => {
+  if (!S.mounted || $("#v-sshconsole").hidden) return;
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(() => { fitPage(); fitActive(); }, 120);
+});
 
 window.AgentHubViews = window.AgentHubViews || {};
 window.AgentHubViews.sshconsole = { enter: enter };

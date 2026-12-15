@@ -2249,6 +2249,58 @@ public final class Git {
             p.ok() ? "" : (p.err().isBlank() ? "git push 没有输出原因（退出码 " + p.exit() + "）" : maskUrl(p.err()).trim()));
     }
 
+    /**
+     * 「取消 commit」的结果：只处理<b>已提交、还没推送</b>的本地提交（{@code upstream..HEAD}）。
+     * {@code commits} 是撤下来的提交数；{@code command} 是实际执行的那条（没执行成功时为 null），
+     * 让用户看得见「退回到哪儿」。
+     */
+    public record UndoResult(String repo, Kind kind, String branch, String upstream, int commits,
+                             String command, boolean ok, int exit, String out, String err) {}
+
+    /**
+     * 取消本地还没推送的提交：{@code git reset --soft <上游>}。
+     *
+     * <p>只碰领先上游的那几个提交——已经推上去的提交不在范围内，也不会动别人的提交。
+     * {@code --soft} 表示改动不丢：提交撤销后，文件改动全部留在暂存区，可以改说明重新提交，
+     * 也可以继续改。没有上游、领先数读不出来、领先 0 个，都明确回原因而不是跑一条猜的命令。
+     */
+    public static UndoResult undoCommit(String repo) {
+        Kind k = kindOf(repo);
+        if (k == Kind.SVN) {
+            return new UndoResult(repo, k, null, null, 0, null, false, 0, "",
+                "svn 提交即入库，没有「取消提交」这一步；这条只处理 git 还没推送的本地提交");
+        }
+        if (k == null) {
+            return new UndoResult(repo, null, null, null, 0, null, false, -1, "", "不是 git / svn 仓库根: " + repo);
+        }
+        String b = oneLine(run(git(repo, "rev-parse", "--abbrev-ref", "HEAD"), 10));
+        if (b == null || b.isEmpty() || "HEAD".equals(b)) {
+            return new UndoResult(repo, k, b, null, 0, null, false, -1, "",
+                "现在拿不到分支名（游离 HEAD，或这个分支还没有提交），没法取消提交");
+        }
+        String upstream = oneLine(run(git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"), 10));
+        if (upstream == null) {
+            return new UndoResult(repo, k, b, null, 0, null, false, -1, "",
+                "分支 " + b + " 没有配好上游（或本地还没有跟踪引用），不知道要退回到哪一个提交；"
+                    + "平台的「取消 commit」只处理已提交、还没推送的提交");
+        }
+        String cnt = oneLine(run(git(repo, "rev-list", "--count", "@{u}..HEAD"), 15));
+        int n = -1;
+        if (cnt != null && cnt.matches("\\d+")) n = Integer.parseInt(cnt);
+        if (n < 0) {
+            return new UndoResult(repo, k, b, upstream, 0, null, false, -1, "",
+                "领先上游的提交数读不出来（git rev-list 没跑成），不敢猜着退");
+        }
+        if (n == 0) {
+            return new UndoResult(repo, k, b, upstream, 0, null, false, -1, "",
+                "这个仓库没有已提交、还没推送的提交，不需要取消");
+        }
+        ApplyResult r = runProc(git(repo, "reset", "--soft", upstream), 60);
+        return new UndoResult(repo, k, b, upstream, n,
+            "git reset --soft " + upstream, r.ok(), r.exit(), maskUrl(r.out()),
+            r.ok() ? "" : (r.err().isBlank() ? "git reset 没有输出原因（退出码 " + r.exit() + "）" : maskUrl(r.err()).trim()));
+    }
+
     /** 一条最近提交：界面只念 {@code subject}，rev/作者/时间是用来认「是不是我要的那一次」。 */
     public record LogEntry(String rev, String author, String when, String subject) {}
 

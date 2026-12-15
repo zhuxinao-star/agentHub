@@ -124,6 +124,26 @@ public class Beans {
         return s;
     }
 
+    // ---------------------------------------------------------------- 需求台（独立菜单，表名 req_*）
+
+    /**
+     * 需求台复用平台库短事务通道（SqJdbc），不跟任务落盘抢同一条连接；
+     * 调研/查证照旧走会话与任务管线，initMethod 里的 reconcile 只补「服务重启时任务已经跑完」那一段。
+     */
+    @Bean com.agenthub.req.ReqDao reqDao(com.agenthub.sq.SqJdbc jdbc) throws Exception {
+        com.agenthub.req.ReqDao dao = new com.agenthub.req.ReqDao(jdbc);
+        dao.ensureSchema();
+        return dao;
+    }
+
+    @Bean(initMethod = "reconcile")
+    com.agenthub.req.ReqService reqService(Config cfg, com.agenthub.req.ReqDao dao, Db db,
+                                           SessionService sessions, TaskService t) {
+        com.agenthub.req.ReqService s = new com.agenthub.req.ReqService(cfg, dao, db, sessions);
+        t.setRequirementHook(s::onTaskDone);
+        return s;
+    }
+
     /**
      * HTTP 边界（docs/10 §6.1-S1/S5）：Host 与 Origin 只认本机回环，其余一律 403。
      * 打在 Filter 层而不是每个端点里，是因为「哪个端点算写」这件事以后一定会变，而「这条闸该盖住全部」不会变——
@@ -148,6 +168,22 @@ public class Beans {
             "/hub", "/hub/", "/hub/api/*", "/hub/proxy/*", "/hub/manual", "/hub/screenshots/*");
         reg.setOrder(org.springframework.core.Ordered.HIGHEST_PRECEDENCE);
         reg.setName("httpBoundary");
+        return reg;
+    }
+
+    /**
+     * 高危写操作二次确认 ＋ 审计留痕（删文件 / 提交推送 / 撤授权 / 删任务会话工作区等）：
+     * 必须带 X-AH-Confirm 头才放行，每次放行或拦截都追加写 runtime/data/audit.log。
+     * 排在 HTTP 边界之后：先判来源是不是自己人，再判这一发有没有用户明确确认。
+     */
+    @Bean HighRiskAudit highRiskAudit(Config cfg) { return new HighRiskAudit(cfg); }
+
+    @Bean org.springframework.boot.web.servlet.FilterRegistrationBean<HighRiskAudit> highRiskAuditFilter(HighRiskAudit a) {
+        org.springframework.boot.web.servlet.FilterRegistrationBean<HighRiskAudit> reg =
+            new org.springframework.boot.web.servlet.FilterRegistrationBean<>(a);
+        reg.addUrlPatterns("/api/*", "/hub/api/*");
+        reg.setOrder(org.springframework.core.Ordered.HIGHEST_PRECEDENCE + 10);
+        reg.setName("highRiskAudit");
         return reg;
     }
 

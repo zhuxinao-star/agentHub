@@ -269,4 +269,31 @@ public interface AgentAdapter {
         r.proc().destroy();
         return "只杀到包装层（这一条登记时没带进程树）";
     }
+
+    /** 取消时额外的收口钩子（例如平台 Agent 的后台命令登记处）：按任务号登记，随取消/收尾摘掉。 */
+    Map<String, List<Runnable>> CANCEL_HOOKS = new ConcurrentHashMap<>();
+
+    static void addCancelHook(String taskId, Runnable hook) {
+        if (taskId == null || hook == null) return;
+        CANCEL_HOOKS.computeIfAbsent(taskId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(hook);
+    }
+
+    static void removeCancelHook(String taskId, Runnable hook) {
+        if (taskId == null) return;
+        List<Runnable> l = CANCEL_HOOKS.get(taskId);
+        if (l == null) return;
+        l.remove(hook);
+        if (l.isEmpty()) CANCEL_HOOKS.remove(taskId, l);
+    }
+
+    /** 用户取消一整条任务：除前台登记的进程树外，连同后台命令等额外钩子一起收掉。 */
+    static String cancelAll(String taskId) {
+        List<Runnable> hooks = CANCEL_HOOKS.remove(taskId);
+        if (hooks != null) for (Runnable h : hooks) {
+            try { h.run(); } catch (Exception ignore) { }
+        }
+        String k = killTree(taskId);
+        if (k != null) return k;
+        return hooks == null || hooks.isEmpty() ? null : "后台任务已随取消终止";
+    }
 }
