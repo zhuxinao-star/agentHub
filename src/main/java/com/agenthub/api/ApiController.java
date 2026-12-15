@@ -322,7 +322,7 @@ public class ApiController {
                 // 三态：界面没这个字段＝跟随配置；给了 true/false＝这条任务点名
                 body.containsKey("injectBrief") && body.get("injectBrief") != null
                     ? Boolean.TRUE.equals(body.get("injectBrief")) : null,
-                imagesFrom(body.get("attachments")));
+                imagesFrom(body.get("attachments")), strListOrEmpty(body.get("skills")));
             // 没带 sessionId 的下发（工作台、CLI、赛马、串联）一律先落一条会话：任务即会话，
             // 跑得完能回看历史、能接着追问。带着 sessionId 进来的（会话里问的）不重复建。
             Task t = req.sessionId() == null ? sessions.spawnWithSession(req) : tasks.createAndStart(req);
@@ -4628,6 +4628,8 @@ public class ApiController {
         Map<String, Object> m = new LinkedHashMap();
         m.put("skills", com.agenthub.cfg.SkillManager.list(cfg));
         m.put("budget", cfg.skillsMaxChars);
+        // 点名技能的全文预算（第六十三批）：界面「本次必带全文」那一栏据此提示，超了会截断/跳过。
+        m.put("pinnedBudget", cfg.skillsPinnedMaxChars);
         m.put("dir", com.agenthub.cfg.SkillManager.skillsRoot(cfg).toString());
         return m;
     }
@@ -5350,6 +5352,8 @@ public class ApiController {
         m.put("runDir", t.runDir); m.put("isolated", t.runDir != null); m.put("stage", t.stage);
         m.put("reviewAgent", t.reviewAgent);
         m.put("injectBrief", t.injectBrief);
+        // 这条任务点名的技能（第六十三批）：重试/续轮会原样继承，界面也能看出「这一遍按哪几条技能跑」。
+        m.put("skills", t.skills == null ? java.util.List.of() : t.skills);
         m.put("budgetZero", t.budgetZero); m.put("allowWrite", t.allowWrite);
         m.put("result", t.result); m.put("error", t.error);
         m.put("errorKind", t.errorKind);

@@ -222,6 +222,35 @@ public final class Config {
     public int skillsMaxChars = 800;
 
     /**
+     * skills.pinned-max-chars：用户按任务点名技能时，把点名的 SKILL.md 全文注入的预算（第四批技能强制加载）。
+     * 默认 12000 字；只卡点名技能正文本身，超了截断并在正文里写明被截的是哪一条。
+     */
+    public int skillsPinnedMaxChars = 12_000;
+
+    // ===== web.*：平台自研 Agent 的 WebFetch / WebSearch（第四批，默认关闭）=====
+    /** web.fetch-enabled：true 才向模型暴露 web_fetch（默认 false，不主动外发任何请求）。 */
+    public boolean webFetchEnabled = false;
+    /** web.search.enabled：true 且配齐 provider/base-url/key 才暴露 web_search（默认 false）。 */
+    public boolean webSearchEnabled = false;
+    /** web.search.provider：tavily / brave / serper；没配或认不出＝明确不可用，不编造结果。 */
+    public String webSearchProvider = "";
+    /** web.search.base-url：搜索服务基址（必填；空＝明确回不可用，不替你猜地址）。 */
+    public String webSearchBaseUrl = "";
+    /** web.search.api-key / api-key-file / 环境变量 AGENTHUB_WEB_SEARCH_API_KEY 三选一。 */
+    public String webSearchApiKey = "";
+    public String webSearchApiKeyFile = "";
+    /** web.search.engine：可选，透传给搜索服务的引擎/市场参数（空＝服务默认）。 */
+    public String webSearchEngine = "";
+    /** web.max-bytes：单次 WebFetch 读取响应的字节上限（默认 200KB）。 */
+    public int webMaxBytes = 200_000;
+    /** web.timeout-seconds：WebFetch / WebSearch 单次连接与读取超时（秒）。 */
+    public int webTimeoutSec = 20;
+    /** web.max-redirects：WebFetch 最多跟随几次重定向（每一跳都重新做 URL/IP 校验）。 */
+    public int webMaxRedirects = 3;
+    /** web.search.max-results：WebSearch 单次最多返回几条结果。 */
+    public int webSearchMaxResults = 5;
+
+    /**
      * gateway.not-chat-markers（X1）：网关按组名派发时，可能这一发抽中的根本不是对话模型
      * （实测 free-fast 组里有内容安全分类器，回一句「User Safety: safe」就被当成任务成功）。
      * 响应 model 字段命中其中任一片段＝判定"这不是对话模型"，任务直接失败并把原因写进时间线，
@@ -459,6 +488,35 @@ public final class Config {
         if (skillsMaxChars < 200) {
             throw new IllegalStateException("config/agenthub.yaml 的 skills.max-chars 至少 200"
                 + "（再小装不下一行「名字 + 描述 + 路径」，技能目录就名存实亡），当前是：" + skillsMaxChars);
+        }
+
+        skillsPinnedMaxChars = Integer.parseInt(str(main, "skills.pinned-max-chars", "12000"));
+        if (skillsPinnedMaxChars < 500 || skillsPinnedMaxChars > 100_000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 skills.pinned-max-chars 要在 500 ~ 100000 之间，当前是：" + skillsPinnedMaxChars);
+        }
+
+        webFetchEnabled = Boolean.parseBoolean(str(main, "web.fetch-enabled", "false"));
+        webSearchEnabled = Boolean.parseBoolean(str(main, "web.search.enabled", "false"));
+        webSearchProvider = str(main, "web.search.provider", "").trim().toLowerCase(Locale.ROOT);
+        webSearchBaseUrl = str(main, "web.search.base-url", "").trim();
+        webSearchApiKey = str(main, "web.search.api-key", "").trim();
+        webSearchApiKeyFile = str(main, "web.search.api-key-file", "").trim();
+        webSearchEngine = str(main, "web.search.engine", "").trim();
+        webMaxBytes = Integer.parseInt(str(main, "web.max-bytes", "200000"));
+        webTimeoutSec = Integer.parseInt(str(main, "web.timeout-seconds", "20"));
+        webMaxRedirects = Integer.parseInt(str(main, "web.max-redirects", "3"));
+        webSearchMaxResults = Integer.parseInt(str(main, "web.search.max-results", "5"));
+        if (webMaxBytes < 5_000 || webMaxBytes > 2_000_000) {
+            throw new IllegalStateException("config/agenthub.yaml 的 web.max-bytes 要在 5000 ~ 2000000 之间，当前是：" + webMaxBytes);
+        }
+        if (webTimeoutSec < 3 || webTimeoutSec > 120) {
+            throw new IllegalStateException("config/agenthub.yaml 的 web.timeout-seconds 要在 3 ~ 120 之间，当前是：" + webTimeoutSec);
+        }
+        if (webMaxRedirects < 0 || webMaxRedirects > 5) {
+            throw new IllegalStateException("config/agenthub.yaml 的 web.max-redirects 要在 0 ~ 5 之间，当前是：" + webMaxRedirects);
+        }
+        if (webSearchMaxResults < 1 || webSearchMaxResults > 10) {
+            throw new IllegalStateException("config/agenthub.yaml 的 web.search.max-results 要在 1 ~ 10 之间，当前是：" + webSearchMaxResults);
         }
 
         List<String> ncm = listAt(main, "gateway.not-chat-markers");

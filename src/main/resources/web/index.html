@@ -189,6 +189,19 @@
             <!-- 附加可读目录（第四十五批）：控件由 app.js 的 makeReadDirBox 填，与会话那处同源 -->
             <div id="rdW"></div>
 
+            <!-- 点名技能（第六十三批）：勾中的几条把 SKILL.md 全文注入本次任务，不勾＝只带技能目录。
+                 名单与「技能库」页同源；找不到/停用/超预算的每一条都会写进这条任务的时间线。 -->
+            <div class="fanbox" id="taskSkBox">
+              <div class="row" style="justify-content:space-between;align-items:center">
+                <label style="margin:0">点名技能（本次必带全文）</label>
+                <button type="button" id="taskSkClear" class="ghost mini"
+                  title="取消全部勾选，回到「只带技能目录」">全不选</button>
+              </div>
+              <div class="fanlist" id="taskSkList"><div class="muted">读取技能库…</div></div>
+              <div class="hint" id="taskSkStat"
+                title="不勾＝与以前一样：每条任务只带「可用技能目录」，agent 判定适用再自己读 SKILL.md。勾中＝这条任务必须遵守它，平台把全文放在上下文里（预算 skills.pinned-max-chars，超出的截断或跳过并在时间线说明）。"></div>
+            </div>
+
             <div class="fanbox" id="briefBox">
               <div class="row">
                 <label for="briefMode">项目说明注入</label>

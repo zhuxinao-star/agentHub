@@ -177,6 +177,35 @@ public final class HighRiskAudit implements Filter {
         }
     }
 
+    /**
+     * 非 HTTP 过滤器来源的统一审计写入（如平台 Agent 的 WebFetch/WebSearch 外发、连接器写工具调用）。
+     * 与过滤器同一份 audit.log 格式，便于 /api/audit/high-risk 一并读回。
+     */
+    public static void audit(Config cfg, String scope, String label, String result, String detail) {
+        try {
+            ObjectNode n = JSON.createObjectNode();
+            n.put("ts", System.currentTimeMillis());
+            n.put("at", Instant.now().toString());
+            n.put("remote", "local-tool");
+            n.put("method", "TOOL");
+            n.put("path", "agent-tool");
+            n.put("scope", scope);
+            n.put("label", label);
+            n.put("result", result);
+            n.put("detail", detail == null ? "" : (detail.length() > 500 ? detail.substring(0, 500) : detail));
+            String line = JSON.writeValueAsString(n) + "\n";
+            Path file = cfg.dataDir.resolve("audit.log");
+            synchronized (AUDIT_LOCK) {
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, line, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+            log.info("[工具审计] {}（{}）{} {}", label, scope, result, detail == null ? "" : detail);
+        } catch (Exception e) {
+            log.warn("工具审计写盘失败（不拦业务）：{}", e.getMessage());
+        }
+    }
+
     /** 给界面/核对用：读回最近 limit 条审计（新的在前）。文件不存在回空表，不是错误。 */
     public static Map<String, Object> recent(Path dataDir, int limit) {
         Path file = dataDir.resolve("audit.log");

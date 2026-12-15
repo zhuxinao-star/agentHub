@@ -276,7 +276,8 @@ public final class SessionService {
         try {
             Task t = tasks.createAndStart(new TaskService.NewTask(req.prompt(), req.agent(), req.workdir(),
                 req.budgetZero(), req.fanout(), req.fanoutAgents(), req.allowWrite(), req.model(),
-                s.id(), context, req.chain(), req.reviewer(), req.injectBrief(), req.attachments()));
+                s.id(), context, req.chain(), req.reviewer(), req.injectBrief(), req.attachments(),
+                req.skills()));
             log.info("下发即会话 {}（目录={}）← 指令 {} 字符，上下文 {} 字符 → 任务 {}", s.id(),
                 s.workspacePath().isEmpty() ? "(不绑定目录)" : s.workspacePath(),
                 req.prompt().length(), context.length(), t.id);

@@ -71,8 +71,9 @@ public class Beans {
     @Bean(initMethod = "warmAsync", destroyMethod = "stopAll")
     com.agenthub.cfg.ConnectorHub connectorHub(Config cfg) { return new com.agenthub.cfg.ConnectorHub(cfg); }
 
-    @Bean TaskService taskService(Config cfg, Db db, Router r, ApprovalService a, Secrets s, Notifier n) {
-        return new TaskService(cfg, db, r, a, s, n);
+    @Bean TaskService taskService(Config cfg, Db db, Router r, ApprovalService a, Secrets s, Notifier n,
+                                  com.agenthub.cfg.ConnectorHub hub) {
+        return new TaskService(cfg, db, r, a, s, n, hub);
     }
 
     /** 连带删除磁盘档案（预演＋围栏）：TaskService 管单条任务，这里管「一批任务加它们的档案」。 */

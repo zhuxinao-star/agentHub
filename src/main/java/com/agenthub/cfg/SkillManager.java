@@ -509,6 +509,117 @@ public final class SkillManager {
             picked.size(), body.length(), body.length(), cut, block);
     }
 
+    // ---- 点名技能全文注入（第四批）----
+
+    /** 点名技能的注入结果；block 为空串表示没有可注入内容（未知/停用/缺失都会在 block 里写明）。 */
+    public record Pinned(String state, String stateText, String reason,
+                         int requested, int count, int chars, int injected, boolean truncated,
+                         String block, List<Map<String, Object>> items) {
+        public static Pinned none() {
+            return new Pinned("none", "未点名", "本次任务没有点名技能", 0, 0, 0, 0, false, "", List.of());
+        }
+    }
+
+    /**
+     * 按任务点名技能：把被点名且启用着的 SKILL.md 正文（剥 front-matter）按点名顺序全文拼进 block。
+     * 预算 skills.pinned-max-chars；超预算截断、未知/停用/缺文件/读失败都写进正文与 items，不静默丢。
+     * 原有自动技能目录（catalogFor）不受影响：那是目录层，这里是用户本次明确要求「必须按它做」的全文层。
+     */
+    public static Pinned pinnedForTask(Config cfg, List<String> names, int budget) {
+        List<String> wanted = new ArrayList<>();
+        if (names != null) for (String n : names) {
+            String t = n == null ? "" : n.strip();
+            if (!t.isEmpty() && !wanted.contains(t)) wanted.add(t);
+        }
+        if (wanted.isEmpty()) return Pinned.none();
+        int cap = Math.max(500, budget <= 0 ? cfg.skillsPinnedMaxChars : budget);
+        String header = "【点名技能全文】（用户点名要求本次任务必须遵守下面这几条技能，正文如下；"
+            + "原有可用技能目录仍然有效）\n";
+        int contentCap = Math.max(100, cap - header.length() - 200);
+        Map<String, Map<String, Object>> byName = new LinkedHashMap<>();
+        for (Map<String, Object> m : list(cfg)) byName.put(String.valueOf(m.get("name")), m);
+        StringBuilder body = new StringBuilder();
+        StringBuilder notes = new StringBuilder();
+        List<Map<String, Object>> items = new ArrayList<>();
+        int used = 0, injectedCount = 0;
+        boolean truncated = false;
+        for (String name : wanted) {
+            Map<String, Object> info = byName.get(name);
+            String skip = null;
+            String text = null;
+            String state = "missing";
+            if (info == null) {
+                skip = "- 点名技能「" + name + "」：技能库里没有这个名字，未注入\n";
+            } else if (!Boolean.TRUE.equals(info.get("enabled"))) {
+                skip = "- 点名技能「" + name + "」：已停用，未注入（到「技能库」页启用后再发）\n";
+                state = "disabled";
+            } else if (!Boolean.TRUE.equals(info.get("hasFile"))) {
+                skip = "- 点名技能「" + name + "」：登记还在但 SKILL.md 文件不存在，未注入\n";
+                state = "no_file";
+            } else {
+                try {
+                    String raw = Files.readString(java.nio.file.Path.of(String.valueOf(info.get("path"))), StandardCharsets.UTF_8);
+                    String[] fb = splitFront(raw);
+                    text = fb[1] == null ? raw : fb[1];
+                    if (text.isBlank()) {
+                        skip = "- 点名技能「" + name + "」：SKILL.md 正文是空的，未注入\n";
+                        state = "empty";
+                    }
+                } catch (Exception e) {
+                    skip = "- 点名技能「" + name + "」：SKILL.md 读不出来（" + e.getMessage() + "），未注入\n";
+                    state = "error";
+                }
+            }
+            if (skip != null) {
+                notes.append(skip);
+                Map<String, Object> it = new LinkedHashMap<>();
+                it.put("name", name); it.put("state", state); it.put("chars", 0); it.put("injected", 0);
+                items.add(it);
+                continue;
+            }
+            String head = "### 技能：" + name + "\n";
+            int remain = contentCap - used - head.length() - 2;
+            if (remain <= 80) {
+                truncated = true;
+                notes.append("- 点名技能「").append(name).append("」：预算不足，未注入全文\n");
+                Map<String, Object> it = new LinkedHashMap<>();
+                it.put("name", name); it.put("state", "budget_skipped"); it.put("chars", text.length()); it.put("injected", 0);
+                items.add(it);
+                continue;
+            }
+            String piece = text;
+            boolean cut = false;
+            if (piece.length() > remain) {
+                piece = piece.substring(0, remain) + "\n…[技能「" + name + "」正文超预算已截断]";
+                truncated = true;
+                cut = true;
+            }
+            body.append(head).append(piece).append("\n");
+            used += head.length() + piece.length() + 2;
+            injectedCount++;
+            Map<String, Object> it = new LinkedHashMap<>();
+            it.put("name", name);
+            it.put("state", cut ? "truncated" : "injected");
+            it.put("chars", text.length());
+            it.put("injected", piece.length());
+            items.add(it);
+        }
+        if (injectedCount == 0) {
+            String onlyNotes = header + notes;
+            return new Pinned("missing", "没有可注入的点名技能",
+                "点名的 " + wanted.size() + " 条技能都不可用（未知/停用/缺失/超预算），详见正文说明",
+                wanted.size(), 0, 0, 0, false, onlyNotes, items);
+        }
+        String block = header + body + (notes.length() > 0 ? notes.toString() : "")
+            + (truncated ? "（点名技能注入已按 skills.pinned-max-chars=" + cap + " 截断/跳过，详见上面说明）\n" : "");
+        String state = truncated ? "truncated" : "injected";
+        String stateText = truncated ? "已截断" : "已注入全文";
+        String reason = truncated ? "点名技能超过预算 " + cap + " 字，超出的部分已截断或跳过"
+            : "点名的 " + injectedCount + " 条技能全文已注入";
+        return new Pinned(state, stateText, reason, wanted.size(), injectedCount,
+            body.length(), used, truncated, block, items);
+    }
+
     /** 唯一临时文件 + 原子替换（与 McpManager 同一口径）。 */
     private static void atomicWrite(Path f, String content) throws IOException {
         Files.createDirectories(f.getParent());

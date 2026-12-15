@@ -368,6 +368,8 @@ public final class Models {
          * true/false＝这一条任务点名要/不要注入。「没配」和「配成不注入」是两件事，所以用 Boolean 而不是 boolean。
          */
         public Boolean injectBrief;
+        /** 本条任务点名要求全文注入的技能名（第四批）；null/空＝没点名。 */
+        public List<String> skills;
         public String result;
         public String error;
         public String errorKind;         // 错误分类码，见 core/Errors

@@ -36,6 +36,8 @@ const EV_ZH = { run_started:'开始', status:'状态', message:'回复', thought
   worktree:'独立工作树', worktree_released:'工作树回收',
   chain:'串联阶段', retry:'单独重跑', project_brief:'项目说明', global_memory:'全局规范',
   skill_catalog:'技能目录',
+  skill_pinned:'点名技能',
+  subagent:'子 Agent',
   relay_question:'代收问卷',
   prompt_transport_warn:'提示词传输告警',
   attachments:'本次带的图',
@@ -13938,6 +13940,58 @@ function makeReadDirBox(hostSel) {
 const RD_W = makeReadDirBox('#rdW');
 const RD_S = makeReadDirBox('#rdS');
 loadReadDirs();
+
+/* 点名技能（第六十三批）：勾中的几条把 SKILL.md 全文注入本次下发，不勾＝只带技能目录。
+   名单与「技能库」页同源（/api/skills）；这里只列启用且文件在的，停用/缺文件的选了也只会被后端写成说明。 */
+let taskSkCache = null;
+async function loadTaskSkills(force) {
+  const box = $('#taskSkList');
+  if (!box) return;
+  if (force || !taskSkCache) {
+    try { taskSkCache = (skLoaded && skLoaded.skills) ? skLoaded : await jget('/api/skills'); }
+    catch (e) {
+      box.innerHTML = '<div class="muted">技能库读取失败：' + esc(e.message) + '（不影响下发，这次只带技能目录）</div>';
+      return;
+    }
+  }
+  renderTaskSkills();
+}
+function renderTaskSkills() {
+  const box = $('#taskSkList');
+  if (!box) return;
+  const list = ((taskSkCache && taskSkCache.skills) || []).filter(s => s.enabled && s.hasFile);
+  const prev = new Set(taskSkillsPicked());
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">技能库里没有启用中的技能。不勾也能发：每条任务照旧带「可用技能目录」。</div>';
+    paintTaskSkills();
+    return;
+  }
+  box.innerHTML = list.map(s => `<label class="chk" style="display:block;margin:2px 0">`
+    + `<input type="checkbox" class="taskSk" value="${escA(s.name)}"${prev.has(s.name) ? ' checked' : ''}> `
+    + `${esc(s.name)}${s.description ? ' <span class="muted small">' + esc(s.description) + '</span>' : ''}`
+    + `</label>`).join('');
+  box.querySelectorAll('.taskSk').forEach(i => i.onchange = paintTaskSkills);
+  paintTaskSkills();
+}
+function taskSkillsPicked() {
+  return [...document.querySelectorAll('#taskSkList .taskSk:checked')].map(i => i.value);
+}
+function paintTaskSkills() {
+  const st = $('#taskSkStat');
+  if (!st) return;
+  const p = taskSkillsPicked();
+  const budget = taskSkCache && taskSkCache.pinnedBudget;
+  st.textContent = p.length
+    ? '本次把 ' + p.length + ' 条 SKILL.md 全文注入上下文（预算 ' + (budget || '—')
+      + ' 字；超出预算会截断或跳过，并写进这条任务的时间线）：' + p.join('、')
+    : '没点名＝与以前一样，只带「可用技能目录」，agent 判定适用再自己读全文。';
+}
+const taskSkClearBtn = $('#taskSkClear');
+if (taskSkClearBtn) taskSkClearBtn.onclick = () => {
+  document.querySelectorAll('#taskSkList .taskSk').forEach(i => { i.checked = false; });
+  paintTaskSkills();
+};
+loadTaskSkills();
 /* 换通道/换模型时把状态行那句「像不像发得出去」跟着改。另挂监听，不动原来那几条 onchange。 */
 [['#agent', ATT_W], ['#model', ATT_W], ['#sAgent', ATT_S], ['#sModel', ATT_S]].forEach(([sel, box]) => {
   const el = $(sel);
@@ -17080,6 +17134,9 @@ $('#submit').onclick = async () => {
   };
   // 没贴图时这个键压根不传：「没带图」是常态，不该为它编一个空数组摆在请求体里
   if (ATT_W && ATT_W.count()) body.attachments = ATT_W.payload();
+  // 点名技能（第六十三批）：空就不传，后端按「只带技能目录」处理，与旧请求体完全一致。
+  const pickedSk = taskSkillsPicked();
+  if (pickedSk.length) body.skills = pickedSk;
   if (fan && PACK_WS.sel && PACK_WS.sel.size) body.agents = [...PACK_WS.sel];
   const err = $('#createErr'); err.hidden = true;
   // 一次把所有不合规的地方都列出来：逐条点一次才报下一条，等于让人拿界面猜谜

@@ -84,6 +84,17 @@ public final class TaskService {
 
     public TaskService(Config cfg, Db db, Router router, ApprovalService approvals, Secrets secrets,
                        com.agenthub.notify.Notifier notifier) {
+        // 不带 Spring 的调用点（CliRunner / 纯 main 测试）没有连接器宿主 bean：这里自己起一个，
+        // 行为与 Web 端一致（懒启动、跨任务复用），只是不参与 warmAsync 预热。
+        this(cfg, db, router, approvals, secrets, notifier, new com.agenthub.cfg.ConnectorHub(cfg));
+    }
+
+    /**
+     * Web 端用这条：连接器宿主是 {@link Beans} 里的单例（warmAsync/stopAll 生命周期归 Spring），
+     * 平台自研 Agent 的连接器工具与连接器页共用同一个进程池，不再各起一份 stdio 会话。
+     */
+    public TaskService(Config cfg, Db db, Router router, ApprovalService approvals, Secrets secrets,
+                       com.agenthub.notify.Notifier notifier, com.agenthub.cfg.ConnectorHub hub) {
         this.cfg = cfg; this.db = db; this.router = router; this.approvals = approvals;
         this.notifier = notifier;
         this.worktrees = new com.agenthub.artifact.Worktrees(cfg);
@@ -92,7 +103,7 @@ public final class TaskService {
         adapters.put(Kind.CLI_HEADLESS, new CliHeadlessAdapter());
         adapters.put(Kind.ACP, new AcpAdapter(cfg, db));
         writerAdapter = new GatewayWriterAdapter(cfg, secrets);
-        agentAdapter = new GatewayAgentAdapter(cfg, secrets);
+        agentAdapter = new GatewayAgentAdapter(cfg, secrets, hub);
         // 上一代服务留下的「执行中」任务不可能自己结束，启动时一次清扫，界面就不会永久转圈。
         this.orphanIds = db.sweepOrphans(
             "服务在本任务执行期间重启过，子进程随旧服务一起退出了；这条记录是遗留状态，重发一次即可（原始输入见运行档案）。");
@@ -132,7 +143,21 @@ public final class TaskService {
                            *  但每条任务都会把它原样存进自己的运行档案（{@code attachments/}），
                            *  于是重试、赛马子任务、串联两段都能按各自的档案把它读回来——
                            *  第四十四批前"重发一律不带图"就是因为这句注释被当成了事实。 */
-                          List<AgentAdapter.Image> attachments) {}
+                          List<AgentAdapter.Image> attachments,
+                          /** 这条任务点名要带的技能（第六十三批）：技能库里的名字，运行时把 SKILL.md 全文
+                           *  在预算内注入；null/空＝只带技能目录（老行为）。它会随任务落库、随重试/续轮/
+                           *  赛马子任务/串联两段一起传递，所以「重跑一遍」与「当初那一遍」是同一套点名。 */
+                          List<String> skills) {
+
+        /** 老调用点（还没接技能点名的）：skills 一律空表，与第六十二批行为完全一致。 */
+        public NewTask(String prompt, String agent, String workdir, boolean budgetZero,
+                       boolean fanout, List<String> fanoutAgents, boolean allowWrite,
+                       String model, String sessionId, String context, boolean chain,
+                       String reviewer, Boolean injectBrief, List<AgentAdapter.Image> attachments) {
+            this(prompt, agent, workdir, budgetZero, fanout, fanoutAgents, allowWrite, model,
+                sessionId, context, chain, reviewer, injectBrief, attachments, List.of());
+        }
+    }
 
     /** 创建并启动任务；fanout=true 时返回父任务，子任务并行赛马。allowWrite=false 时全链路只读。 */
     public Task createAndStart(NewTask req) {
@@ -159,6 +184,10 @@ public final class TaskService {
         parent.sessionId = blankToNull(req.sessionId());
         parent.createdAt = System.currentTimeMillis();
         parent.injectBrief = req.injectBrief();
+        // 点名技能（第六十三批）：去掉空串/首尾空白并去重，落库的与实际注入的是同一份名单。
+        // 空表＝这一条没点名，跟以前一样只带技能目录。
+        List<String> pinnedSkills = normalizeSkills(req.skills());
+        parent.skills = pinnedSkills;
         db.touchWorkspace(parent.workdir);   // 用过的工作区排到最前（未登记过则什么都不做）
 
         // 项目说明注入（W5）：唯一入口就这一处，单发/赛马/串联开发段共用同一个口径。
@@ -174,13 +203,17 @@ public final class TaskService {
         // 技能目录（第六十二批）：平台技能库的「可用技能」名单，排在全局规范之后、项目说明之前。
         // 只带目录不带全文（agent 按需读 SKILL.md，skills 根目录已并入附加可读目录链路）。
         com.agenthub.cfg.SkillManager.Catalog sk = com.agenthub.cfg.SkillManager.catalogFor(cfg, parent.workdir);
-        final String effective = gm.block() + sk.block() + brief.block() + base;
+        // 点名技能（第六十三批）：日记里点过的几条直接把 SKILL.md 全文放进上下文，紧跟在目录之后；
+        // 找不到/停用/超预算的每一条都会在时间线上说明，不会悄悄当成带上。
+        com.agenthub.cfg.SkillManager.Pinned pinned =
+            com.agenthub.cfg.SkillManager.pinnedForTask(cfg, pinnedSkills, cfg.skillsPinnedMaxChars);
+        final String effective = gm.block() + sk.block() + pinned.block() + brief.block() + base;
 
-        log.info("新任务 {} prompt={}字 agent={} model={} fanout={} workdir={} budgetZero={} allowWrite={} session={} 实发上下文={}字 项目说明={}({}字) 全局规范={}({}字) 技能目录={}({}条,{}字) 带图={}张",
+        log.info("新任务 {} prompt={}字 agent={} model={} fanout={} workdir={} budgetZero={} allowWrite={} session={} 实发上下文={}字 项目说明={}({}字) 全局规范={}({}字) 技能目录={}({}条,{}字) 点名技能={}({}条,{}字) 带图={}张",
             parent.id, prompt.length(), agent == null ? "(自动路由)" : agent,
             parent.model == null ? "(通道默认)" : parent.model, req.fanout(), parent.workdir, budgetZero, allowWrite,
             parent.sessionId, effective.length(), brief.state(), brief.injectedChars(), gm.state(), gm.injected(),
-            sk.state(), sk.count(), sk.injected(), imgs.size());
+            sk.state(), sk.count(), sk.injected(), pinned.state(), pinned.count(), pinned.injected(), imgs.size());
 
         if (req.chain()) {
             if (req.fanout()) {
@@ -221,6 +254,7 @@ public final class TaskService {
             noteBrief(parent.id, brief, pbEnabled);
             noteGlobal(parent.id, gm);
             noteSkills(parent.id, sk);
+            notePinnedSkills(parent.id, pinned);
             // 审查段那家一旦定下来就写进父任务：开发段跑完是在另一个线程里接手的，
             // 不写就只能重新按配置解析一次，界面上说的那家和真正跑的那家可能对不上。
             db.setTaskReviewAgent(parent.id, reviewer);
@@ -250,6 +284,7 @@ public final class TaskService {
             noteBrief(parent.id, brief, pbEnabled);
             noteGlobal(parent.id, gm);
             noteSkills(parent.id, sk);
+            notePinnedSkills(parent.id, pinned);
             db.appendEvent(parent.id, "status", "路由决策[" + d.rule() + "]: → " + d.agentId() + "（" + d.reason() + "）", null);
             boolean iso = isolateFor(allowWrite, false, parent.workdir);
             if (allowWrite && !iso && worktrees.wanted(allowWrite, false)) {
@@ -291,6 +326,7 @@ public final class TaskService {
         noteBrief(parent.id, brief, pbEnabled);
         noteGlobal(parent.id, gm);
         noteSkills(parent.id, sk);
+        notePinnedSkills(parent.id, pinned);
         db.appendEvent(parent.id, "status", "fanout 赛马: " + String.join(" vs ", picked), null);
         if (iso) {
             db.appendEvent(parent.id, "worktree", "并发写已隔离：每家各用一棵 git 工作树（跑完自动回收），"
@@ -312,6 +348,7 @@ public final class TaskService {
             child.prompt = prompt; child.workdir = parent.workdir; child.budgetZero = budgetZero;
             child.allowWrite = allowWrite; child.model = parent.model;
             child.injectBrief = parent.injectBrief;
+            child.skills = parent.skills;   // 点名技能跟着子任务落库：重发/回看都能看出这一遍按哪几条跑
             child.agentId = aid; child.createdAt = System.currentTimeMillis();
             db.insertTask(child);
             // 每家一份自己的档案副本：子任务单独重发时按它自己的 id 回读（attachmentsForRetry），
@@ -357,6 +394,34 @@ public final class TaskService {
     }
 
     /**
+     * 点名技能留痕（第六十三批）：与 {@link #noteSkills} 同一套口径——点了哪几条、哪几条没注入、
+     * 为什么、截没截，全在时间线上。没点名就完全静默（大多数人属于这一档，不该多刷一条空话）。
+     * items 原样带上，界面可以按名字逐条显示「已注入 / 已停用 / 不存在 / 缺文件 / 超预算」。
+     */
+    private void notePinnedSkills(String taskId, com.agenthub.cfg.SkillManager.Pinned p) {
+        if ("none".equals(p.state())) return;
+        db.appendEvent(taskId, "skill_pinned",
+            "点名技能：" + p.stateText() + " · " + p.reason()
+                + "（点名 " + p.requested() + " 条，注入 " + p.count() + " 条，" + p.injected()
+                + " 字，预算 " + cfg.skillsPinnedMaxChars + " 字）",
+            omString(Map.of("state", p.state(), "requested", p.requested(), "count", p.count(),
+                "chars", p.chars(), "injected", p.injected(), "truncated", p.truncated(),
+                "budget", cfg.skillsPinnedMaxChars, "items", p.items())));
+        log.info("[{}] 点名技能 {} 点名{}条 注入{}条 带{}字", taskId, p.state(), p.requested(), p.count(), p.injected());
+    }
+
+    /** 点名技能名单标准化：去空、去首尾空白、去重保序；null/空 → 空表。 */
+    static List<String> normalizeSkills(List<String> raw) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        for (String s : raw) {
+            String t = s == null ? "" : s.strip();
+            if (!t.isEmpty()) out.add(t);
+        }
+        return List.copyOf(out);
+    }
+
+    /**
      * 把这次注入的判定与来源写进时间线（W5「来源可查」），记成一条 project_brief 事件。
      * 五种状态各说各的话：关着 / 没选目录 / 目录不存在 / 目录里确实没文件 / 真的注入了——
      * 尤其是第四种，必须和第一种分清，不然用户会以为是自己把开关关了。
@@ -399,6 +464,7 @@ public final class TaskService {
             c.prompt = parent.prompt; c.workdir = parent.workdir; c.budgetZero = parent.budgetZero;
             c.allowWrite = allowWrite; c.agentId = agentId; c.model = parent.model;
             c.injectBrief = parent.injectBrief;
+            c.skills = parent.skills;   // 分段也带着点名技能：时间线/重跑都按同一份硬要求
             c.createdAt = System.currentTimeMillis();
             db.insertTask(c);
         } else {
@@ -562,7 +628,9 @@ public final class TaskService {
         }
         if (!old.state.terminal()) throw new IllegalStateException("这一段还在执行中，先取消再重跑");
         db.appendEvent(old.id, "retry", "这一段单独重跑（段行原地复用：上一轮的事件与运行档案都保留，"
-            + "本轮会覆盖这一段的产出/用量计数）", omString(Map.of("stage", old.stage, "agentId", old.agentId)));
+            + "本轮会覆盖这一段的产出/用量计数）",
+            omString(Map.of("stage", old.stage, "agentId", old.agentId,
+                "skills", parent.skills == null ? List.of() : parent.skills)));
         db.appendEvent(parent.id, "chain", (old.stage.equals("dev") ? "开发段" : "审查段") + "单独重跑："
             + old.agentId + "（另一段的结果不动）", null);
         // 整条链此前可能已按「取消/失败」收过口；重跑是用户的明确动作，父任务必须回到执行中，
@@ -577,10 +645,23 @@ public final class TaskService {
         if (old.stage.equals("dev")) {
             // 开发段重跑必须把项目说明再算一遍：首轮带了、重跑不带，等于同一条指令两次喂给模型的东西不一样
             return startStage(parent, "dev", old.agentId,
-                briefForRerun(parent, parent.prompt), old.allowWrite);
+                pinnedBlockFor(parent) + briefForRerun(parent, parent.prompt), old.allowWrite);
         }
         // 重跑审查段：用当前开发段的结果重新组简报，评的是最新那份产出而不是历史快照
-        return startStage(parent, "review", old.agentId, reviewBrief(parent.prompt, dev), false);
+        return startStage(parent, "review", old.agentId,
+            pinnedBlockFor(parent) + reviewBrief(parent.prompt, dev), false);
+    }
+
+    /**
+     * 分段重跑时要补回的点名技能全文（第六十三批）：首轮的 effective 里带了，分段重跑走的是
+     * 另一条组上下文的捷径（briefForRerun / reviewBrief），不补这一步「重跑同一段」就悄悄少了一条硬要求。
+     * 没点名就回空串，与改造前一个字节都不差。
+     */
+    private String pinnedBlockFor(Task parent) {
+        List<String> skills = parent.skills == null ? List.of() : parent.skills;
+        if (skills.isEmpty()) return "";
+        return com.agenthub.cfg.SkillManager
+            .pinnedForTask(cfg, skills, cfg.skillsPinnedMaxChars).block();
     }
 
     /** 重试：同指令、同 Agent、同目录、同权限档、同模型，另起一个新任务（旧任务与其档案保持原样）。 */
@@ -624,7 +705,7 @@ public final class TaskService {
             AttachRead chainCarry = attachmentsForRetry(old);
             Task chain = createAndStart(new NewTask(old.prompt, dev, old.workdir, old.budgetZero,
                 false, null, old.allowWrite, model, null, null, true,
-                prevReview == null ? null : prevReview.agentId, old.injectBrief, chainCarry.images()));
+                prevReview == null ? null : prevReview.agentId, old.injectBrief, chainCarry.images(), old.skills));
             if (chainCarry.shortfall() != null) {
                 db.appendEvent(chain.id, "attachments", "图没能全带过来：" + chainCarry.shortfall()
                     + "。这一轮实发 " + chainCarry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -655,7 +736,7 @@ public final class TaskService {
             AttachRead carry = attachmentsForRetry(old);
             Task t = createAndStart(new NewTask(old.prompt, null, old.workdir, old.budgetZero,
                 true, null, old.allowWrite, model, null, null,
-                false, null, old.injectBrief, carry.images()));
+                false, null, old.injectBrief, carry.images(), old.skills));
             if (carry.shortfall() != null) {
                 db.appendEvent(t.id, "attachments", "图没能全带过来：" + carry.shortfall()
                     + "。这一轮实发 " + carry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -671,7 +752,7 @@ public final class TaskService {
         // 上一轮那批图从它的运行档案里读回来再发一次：重发＝同一条指令再来一遍，悄悄少了图等于换了道题。
         AttachRead carry = attachmentsForRetry(old);
         Task t = createAndStart(new NewTask(old.prompt, agent, old.workdir, old.budgetZero,
-            false, null, old.allowWrite, model, old.sessionId, context, false, null, old.injectBrief, carry.images()));
+            false, null, old.allowWrite, model, old.sessionId, context, false, null, old.injectBrief, carry.images(), old.skills));
         if (carry.shortfall() != null) {
             db.appendEvent(t.id, "attachments", "图没能全带过来：" + carry.shortfall()
                 + "。这一轮实发 " + carry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -1106,6 +1187,17 @@ public final class TaskService {
             sink.emit("status", note, null);
             return List.of();
         }
+        if (p.agentLoop()) {
+            // 平台自研 Agent（第六十三批）：读工具由平台代办，extraDirs 直接进 RunContext，
+            // list_dir/read_file/grep/glob/find_definition 会先在工作区找、再到这些目录找；
+            // 写文件/命令仍然只在任务工作区内。这里必须说「已生效」，否则用户会以为只能把文件搬进工作区。
+            String note = "附加可读目录 " + live.size() + " 个已生效：" + String.join("；", live)
+                + "。平台自研 Agent 的读工具会先在工作区找、再到这些目录里找（越界路径与 .git 仍拒绝）；"
+                + "写文件与跑命令仍只在任务工作区内。";
+            log.info("[{}] {}", taskId, note);
+            sink.emit("status", note, null);
+            return live;
+        }
         if (!p.takesExtraDirs()) {
             String note = "这一家通道（" + p.name() + "）没有把工作区外目录并进来的办法：本轮没有带上已登记的 "
                 + live.size() + " 个附加可读目录（" + String.join("；", live) + "）。"
@@ -1352,7 +1444,7 @@ public final class TaskService {
         // 但上一轮确实带过的话必须在时间线上说清，不能让用户以为模型还看着那张图作答。
         AttachRead had = attachmentsForRetry(old);
         Task next = createAndStart(new NewTask(body, old.agentId, old.workdir, old.budgetZero,
-            false, null, old.allowWrite, old.model, old.sessionId, context, false, null, old.injectBrief, List.of()));
+            false, null, old.allowWrite, old.model, old.sessionId, context, false, null, old.injectBrief, List.of(), old.skills));
         sink.emit("relay_question", "问卷收齐（" + answers.size() + " 题），已按你的答案在同一会话自动发出下一轮 "
             + next.id + "（同通道同模型同目录，权限档跟着上一轮）"
             + (had.declared() > 0 ? "。注意：上一轮带过 " + had.declared() + " 张图，这一轮不带图——"

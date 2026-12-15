@@ -4,6 +4,8 @@ import com.agenthub.core.Models;
 import com.agenthub.core.Models.AgentEvent;
 import com.agenthub.core.Models.Task;
 import com.agenthub.core.Models.TaskState;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,6 +18,7 @@ import java.util.concurrent.locks.ReentrantLock;
 /** SQLite 单文件存储（agenthub.db）。WAL + 忙等超时；写路径加锁，虚拟线程下安全。 */
 public final class Db {
     private static final Logger LOG = LoggerFactory.getLogger(Db.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final Connection conn;
     private final ReentrantLock lock = new ReentrantLock();
 
@@ -216,6 +219,7 @@ public final class Db {
             if (!have.contains("stage")) st.execute("ALTER TABLE tasks ADD COLUMN stage TEXT");
             if (!have.contains("review_agent")) st.execute("ALTER TABLE tasks ADD COLUMN review_agent TEXT");
             if (!have.contains("inject_brief")) st.execute("ALTER TABLE tasks ADD COLUMN inject_brief INTEGER");
+            if (!have.contains("skills")) st.execute("ALTER TABLE tasks ADD COLUMN skills TEXT");
             st.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)");
             have.clear();
             try (ResultSet rs = st.executeQuery("PRAGMA table_info(workspaces)")) {
@@ -332,8 +336,8 @@ public final class Db {
     // ---------- tasks ----------
     public void insertTask(Task t) {
         txn(c -> { try (PreparedStatement ps = c.prepareStatement(
-            "INSERT INTO tasks(id,parent_id,session_id,prompt,agent_id,model,workdir,state,budget_zero,allow_write,created_at,stage,inject_brief) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+            "INSERT INTO tasks(id,parent_id,session_id,prompt,agent_id,model,workdir,state,budget_zero,allow_write,created_at,stage,inject_brief,skills) "
+            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, t.id); ps.setString(2, t.parentId); ps.setString(3, t.sessionId);
             ps.setString(4, t.prompt);
             ps.setString(5, t.agentId); ps.setString(6, t.model); ps.setString(7, t.workdir);
@@ -343,7 +347,9 @@ public final class Db {
             // 三态：NULL＝跟随配置，0＝这条点名不注入，1＝点名要注入（别把"没配"写成 0）
             if (t.injectBrief == null) ps.setNull(13, java.sql.Types.INTEGER);
             else ps.setInt(13, t.injectBrief ? 1 : 0);
-            ps.executeUpdate(); } return null; });
+            if (t.skills == null || t.skills.isEmpty()) ps.setNull(14, java.sql.Types.VARCHAR);
+            else ps.setString(14, JSON.writeValueAsString(t.skills));
+            ps.executeUpdate(); } catch (Exception e) { throw new RuntimeException(e); } return null; });
     }
     /**
      * 状态与产出写回。用量用 MAX 累积：状态流转（queued/running/succeeded）常带 0，
@@ -437,6 +443,11 @@ public final class Db {
         t.reviewAgent = rs.getString("review_agent");
         Object ib = rs.getObject("inject_brief");
         t.injectBrief = ib == null ? null : ((Number) ib).intValue() == 1;
+        String sk = rs.getString("skills");
+        if (sk != null && !sk.isBlank()) {
+            try { t.skills = JSON.readValue(sk, new TypeReference<List<String>>() { }); }
+            catch (Exception e) { throw new SQLException("tasks.skills 解析失败: " + sk, e); }
+        }
         t.createdAt = rs.getLong("created_at"); t.startedAt = rs.getLong("started_at"); t.finishedAt = rs.getLong("finished_at");
         return t;
     }
