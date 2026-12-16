@@ -30,10 +30,10 @@ import java.util.regex.Pattern;
  *
  * <p>三条口径是被硬约束逼出来的，改这个类之前先读这段：
  * <ul>
- *   <li><b>只问版本号，不装东西。</b>整个类只发一种请求：{@code GET <更新源>/<包名>/latest}，
- *       只读回包里的 {@code version}（没有就退到 {@code dist-tags.latest}）。平台不下载、不执行任何
- *       第三方安装命令——这是「不分发第三方 Agent 二进制」那条红线的延伸，所以界面给的是一行<b>可复制</b>
- *       的命令，装不装由人在自己的终端里决定。</li>
+ *   <li><b>只问版本号，不自动装东西。</b>整个类只发一种请求：{@code GET <更新源>/<包名>/latest}，
+ *       只读回包里的 {@code version}（没有就退到 {@code dist-tags.latest}）。本类不下载、不自动执行任何
+ *       第三方安装命令；升级只在用户在集成卡片里显式点「执行更新」时，由 {@link Integrations#runUpdate}
+ *       按目录里核对过的 update.cmd 跑一次（输出当场回显，不自动、不静默）。</li>
  *   <li><b>包名必须是核对过的，不猜。</b>只有 {@code catalog/integrations.yaml} 里显式写了
  *       {@code update.pkg} 与 {@code update.cmd} 两条的条目才查。没写的恒显「没登记更新源 · 平台不猜」——
  *       反例是 opencode：npm 上的 opencode-ai 与本机桌面版自带的 CLI 是两条产品线、两套版本号
@@ -269,7 +269,8 @@ public final class UpdateCheck {
         if (cmp < 0) {
             return new Result("behind", latest, local, "有新版：" + disp + " → " + latest,
                 "本机 " + disp + "，" + src + " 是 " + latest
-                    + "。下面那行更新命令可以整行复制，跑不跑由你决定——平台不替你执行安装。", f.at);
+                    + "。有新版时卡片里会出现「执行更新」按钮，点一下才按下面登记过的命令跑一次并回显输出"
+                    + "（也可以整行复制到终端自己跑）；平台不会自动装、不会背着你执行。", f.at);
         }
         if (cmp > 0) {
             return new Result("ahead", latest, local, "本机比更新源还新（" + disp + " > " + latest + "）",

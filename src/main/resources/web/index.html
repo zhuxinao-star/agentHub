@@ -1505,6 +1505,8 @@
             stroke-width="1.8" stroke-linecap="round"></path>
         </svg>
       </button>
+      <button id="edLint" class="ghost mini iconbtn" hidden disabled aria-label="Java 语义检查"
+        title="Java 语义检查（后端 javac，路线 B）：按编辑器里此刻的正文全量分析，错误/警告画波浪线，点开可以看诊断清单并跳行；底栏药丸也能点开清单。">⚠</button>
       <!-- 第六十六批（用户点单）：这一排文字按钮全部换成图标，细节都在悬停话里；
            三个状态开关（内核/换行/空格）的当前态用描边+强调色表示（on 态亮、off 态淡） -->
       <button id="fileMd" class="ghost mini iconbtn" hidden title="Markdown：渲染视图 ↔ 可编辑原文切换。当前在渲染视图，点一下进原文编辑">👁</button>
@@ -1581,10 +1583,31 @@
       <aside class="edside">
         <div class="edsidehd">
           <b>工作区</b><span class="muted" id="edSideStat">—</span>
-          <button type="button" id="edTreeHide" class="ghost mini"
-            title="把这一栏目录树先收起来，正文占满整行；要回来点头部那条「显示目录树」。收展状态记在浏览器本地。">收起</button>
-          <button type="button" id="edTreeReload" class="ghost mini"
-            title="重读这一棵目录树（只读，一个文件都不动）：在 IDE、资源管理器或这一轮任务里改过盘，点一下就按此刻盘上的样子重画；摊开过的目录原样摊回来。不点也会自动重读——超过 30 秒的那一份，下一次打开文件时就在后台重拉。">重读</button>
+          <!-- 一排只放图标（用户点单：中文按钮放不下）：每枚的说明全在 title/aria-label 里 -->
+          <button type="button" id="edTreeHide" class="ghost mini iconbtn edsideic" aria-label="收起目录树"
+            title="收起目录树：把这一栏先收起来，正文占满整行；要回来点头部那条「显示目录树」。收展状态记在浏览器本地。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 3.2v9.6M9.8 3.6 5.4 8l4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </button>
+          <button type="button" id="edTreeReload" class="ghost mini iconbtn edsideic" aria-label="重读目录树或改动清单"
+            title="重读这一栏（只读，一个文件都不动）：在 IDE、资源管理器或这一轮任务里改过盘，点一下就让目录树或改动清单按此刻盘上的样子重画；摊开过的目录原样摊回来。不点也会自动重读——超过 30 秒的那一份，下一次打开文件时就在后台重拉。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.6v3.5h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </button>
+          <button type="button" id="edTreeFlat" class="ghost mini iconbtn edsideic" aria-label="改动清单" aria-pressed="false"
+            title="改动清单：按版本状态列出当前工作区里没提交的改动，勾选文件后就能在左边这排图标里加入 VCS、提交或删未纳管（和右侧「文件」抽屉共用同一份勾选）；再点一下回到目录树。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.6 4.2h7.5M5.6 8h7.5M5.6 11.8h7.5M2.2 4.1l.9.9 1.5-1.7M2.2 7.9l.9.9 1.5-1.7M2.2 11.7l.9.9 1.5-1.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </button>
+          <button type="button" id="edVcsAdd" class="ghost mini iconbtn edsideic" aria-label="加入 VCS" disabled
+            title="加入 VCS：把改动清单里勾选的「还没加入版本管理」文件登记进 git / svn（只在本地登记，不提交、不推送，也不碰别的文件）。先在改动清单里勾选文件。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.5"></rect><path d="M8 5.1v5.8M5.1 8h5.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+          </button>
+          <button type="button" id="edVcsCommit" class="ghost mini iconbtn edsideic" aria-label="提交" disabled
+            title="提交…：把改动清单里勾选的已纳管文件提交到各自的 git / svn 仓库；会先让你填提交说明并确认。还没加入 VCS 的文件不会被偷偷提交。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M5.4 8.1 7.2 9.9l3.4-3.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </button>
+          <button type="button" id="edVcsDel" class="ghost mini iconbtn edsideic" aria-label="删未纳管" disabled
+            title="删未纳管…：只删「还没纳入版本管理」的文件，先列出逐条路径让你确认；删的是本地磁盘文件，不可恢复。目录、已纳管、被忽略规则挡住的一律不动。">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.5"></rect><path d="M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+          </button>
         </div>
         <input id="edTreeQ" class="edtreeq" type="search"
           title="按文件名在这棵工作区里找（走的就是顶栏搜索那套：范围、额外排除都继承）；点一条直接在这里开成标签页。清空回到目录树。"
@@ -1595,6 +1618,8 @@
         </div>
         <div class="edlegend" id="edLegendActs" hidden></div>
         <div id="edTree" class="fsTree edtree"></div>
+        <!-- 左栏的「改动清单」档：与抽屉那份同一套渲染与勾选口径，只是组键带 ed: 前缀，两边同时开也不串组 -->
+        <div id="edFlat" class="fsTree edtree" hidden></div>
       </aside>
       <!-- 左栏与代码区之间的拖拽条：左右拖改左栏宽度，双击回到默认 226px。
            目录层级深、文件名长的时候，往右拖就能把整行名字露出来。 -->
@@ -1612,6 +1637,8 @@
           <div id="edCm" class="edcm" hidden></div>
           <!-- Ctrl+悬停时压住的那个词的高亮框（不接鼠标事件，只负责让你看见选中了谁） -->
           <div id="edLink" class="edlink" hidden></div>
+          <!-- Java 语义检查的波浪线层（javac diagnostics，绝对定位叠在正文上，不接鼠标事件） -->
+          <div id="edDiag" class="eddiag" aria-hidden="true"></div>
         </div>
         <!-- md 分栏预览（第六十五批）：只有「分栏」开着且当前是 md 编辑态才显示；渲染由 mdPrevSync 节流刷 -->
         <div id="mdPrev" aria-label="Markdown 实时预览"></div>
@@ -1641,6 +1668,8 @@
       <button id="edSaveAs" class="ghost" hidden title="不改盘上这一份，把当前正文存成一个新文件（路径得还不存在）">另存为新文件</button>
       <button id="edReload" class="ghost" hidden title="丢掉编辑框里这一版，重新读盘上的那份">重读磁盘版</button>
       <span class="pill" id="edVcsChg" hidden title="这份文件相对仓库已提交版本的未提交改动数；悬停看新增/修改/删除明细"></span>
+      <button type="button" class="pill edlintst" id="edLintSt" hidden
+        title="Java 语义检查状态（后端 javac 按当前正文分析）；点开看诊断清单并跳行">语义检查 · 未检查</button>
       <span class="pill" id="edSaveSt" title="上一次保存的结果，恒显不闪退">还没保存</span>
     </div>
   </div>
@@ -1811,6 +1840,24 @@
   </div>
   <div class="gsbody" id="edDefList"></div>
 </div>
+
+<!-- Java 语义检查诊断清单（路线 B：后端 javac）；宽度位置由 app.js 现算，缺省行为跟 .gsdrop 同一套 -->
+<div class="gsdrop eddef eddark edlintpop" id="edLintPop" hidden>
+  <div class="gshd">
+    <b id="edLintTitle">Java 语义检查</b>
+    <span class="muted" id="edLintStat">还没检查</span>
+    <button id="edLintRe" class="ghost mini" type="button" title="按编辑器里此刻的正文全量重新检查一遍">重新检查</button>
+    <button id="edLintClose" class="ghost mini" type="button" title="收起这一层（Esc 同样收起）">收起</button>
+  </div>
+  <div class="gsbody" id="edLintList"></div>
+  <div class="gsfoot" id="edLintNotes" hidden></div>
+</div>
+
+<!-- 对象.成员补全（javac 真实类型推算，列表由前端本地继续过滤） -->
+<div class="eddark edcmp" id="edCmp" hidden role="listbox" aria-label="Java 成员补全"></div>
+
+<!-- 悬停提示：诊断信息优先，其次是标识符的语义签名/文档 -->
+<div class="eddark edhover" id="edHover" hidden></div>
 
 <!-- 右键菜单（全站通用的一层，目前挂在编辑器标签页上）：内容由 app.js 的 ctxMenuShow 现拼，这里只留壳 -->
 <div class="ctxmenu" id="ctxMenu" hidden></div>

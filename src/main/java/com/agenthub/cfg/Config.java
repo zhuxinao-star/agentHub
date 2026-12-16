@@ -857,7 +857,7 @@ public final class Config {
                 promptVia,
                 Boolean.parseBoolean(s(a, "agent", "false")),
                 imgMode, imgArgs, imgMax, imgUp,
-                extraDirs));
+                extraDirs, strList(a.get("customModels")), strMap(a.get("modelLabels"))));
         }
         return out;
     }
@@ -960,6 +960,16 @@ public final class Config {
     private static List<String> strList(Object o) {
         if (o instanceof List<?> l) { List<String> r = new ArrayList<>(); for (Object x : l) r.add(String.valueOf(x)); return r; }
         return List.of();
+    }
+    /** 映射转字符串映射（models 的显示名用）；不是映射就回空表，不抛。 */
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> strMap(Object o) {
+        if (o instanceof Map<?, ?> m) {
+            Map<String, String> r = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) r.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+            return r;
+        }
+        return Map.of();
     }
     private static String s(Map<String, Object> m, String k) { return String.valueOf(m.get(k)); }
     private static String s(Map<String, Object> m, String k, String d) { Object v = m.get(k); return v == null ? d : String.valueOf(v); }

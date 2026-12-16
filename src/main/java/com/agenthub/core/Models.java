@@ -133,8 +133,25 @@ public final class Models {
          * 不配＝这一家没有「把工作区外的目录并进来」的办法。登记了目录也不会被静默吞掉：
          * 下发时平台会在时间线上说明「这家通道不认附加可读目录」。
          */
-        List<String> extraDirArgs
+        List<String> extraDirArgs,
+        /**
+         * 自定义模型放行名单（A+B 方案）：只登记经实测该 CLI 无头模式 -m 能认的自定义模型名
+         * （例：qoder-cli 的 free-fast、deepseek/deepseek-v4.1-flash-1017-free）。
+         * ModelCatalog 从桌面版配置读到的自定义 provider 只有名字在这里登记过才 usable=true、前端才可选；
+         * 没登记的仍灰着不可选，防止「选了用不了」。
+         */
+        List<String> customModels,
+        /**
+         * 静态名单的显示名映射（可空）：models 里的模型 id → 下拉里给人看的名字
+         * （例：qoder-cli 的 qmodel_latest → Qwen4-Max）。查不到就原样显示 id；
+         * 只影响界面文案，传给 CLI 的仍是 id。
+         */
+        java.util.Map<String, String> modelLabels
     ) {
+        /** 这个名字是不是已在 config/agents.yaml 的 customModels 里登记放行。 */
+        public boolean customModelAllowed(String model) {
+            return model != null && customModels != null && customModels.contains(model.trim());
+        }
         /** 提示词走标准输入（不进命令行参数）。 */
         public boolean promptViaStdin() {
             return "stdin".equalsIgnoreCase(promptVia == null ? "argv" : promptVia.trim());

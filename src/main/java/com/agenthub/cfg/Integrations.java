@@ -12,6 +12,7 @@ import java.nio.file.*;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -20,15 +21,19 @@ import java.util.concurrent.TimeUnit;
  * 三条设计口径，都是被硬约束逼出来的：
  * · 目录是**打进 jar 的静态名单**（catalog/integrations.yaml），运行时不联网抓取——界面显示的每一项都能回到这份文件核对。
  *   要改不动 jar 也能调整，就放一份 config/integrations.yaml，同 id 按字段覆盖。
- * · **只探测、只指路，不下载不安装**。「不分发第三方 Agent 二进制」是平台硬约束，
- *   所以安装文档照官方页写清楚（且只写现场核对过的命令），动手装由人自己执行。
+ * · **只探测、只指路，不自动下载不自动安装**。「不分发第三方 Agent 二进制」是平台硬约束，
+ *   所以安装文档照官方页写清楚（且只写现场核对过的命令），动手装由人自己执行；
+ *   更新时有新版才在卡片里给「执行更新」按钮，用户点一下才按目录里登记过的 update.cmd 跑一次（不自动、不静默）。
  * · 探到之后生成的是 config/agents.yaml 的**一段草稿**，写入前给你看一眼，写完热加载，不用重启服务。
  */
 public final class Integrations {
     private static final Logger log = LoggerFactory.getLogger(Integrations.class);
     private static final String RESOURCE = "/catalog/integrations.yaml";
     private static final int PROBE_TIMEOUT_SEC = 8;
+    private static final int UPDATE_TIMEOUT_SEC = 240;
     private static final long CACHE_MS = 60_000;
+    /** 同一家通道同一时刻只允许一条更新命令在跑（防止连点两次 npm 互相踩文件）。 */
+    private static final Set<String> UPDATING = ConcurrentHashMap.newKeySet();
 
     /**
      * 「怎么打开它 / 怎么登录 / 怎么验证登录成功」这三条命令。
@@ -545,6 +550,124 @@ public final class Integrations {
         int n;
         while (buf.size() < cap && (n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
         return buf.toByteArray();
+    }
+
+    // ---------------------------------------------------------------- 执行更新（用户点击触发）
+
+    /**
+     * 按目录里登记过的 {@code update.cmd} 真跑一次更新命令（集成卡片的「执行更新」按钮）。
+     *
+     * <p>边界（不可让）：
+     * <ol>
+     * <li><b>只跑目录里登记的命令</b>：请求只带 id，命令从 catalog/integrations.yaml（或 config 覆盖）里取，
+     *     绝不接受前端传进来的任意命令行；没登记 pkg+cmd 的条目直接拒；</li>
+     * <li><b>不自动、不静默</b>：只在用户点按钮时执行，同步等结果并把输出原样带回界面，失败连退出码一起说；</li>
+     * <li>同一家同时只跑一条；子进程 PATH 前面补上这家探测到的目录（mcode 这类不在 PATH 上的裸命令也能执行）；</li>
+     * <li>进程走 cmd.exe 时用 {@link ProcTree} 看住整棵进程树，超时/结束统一回收，别把真 CLI 留在后台。</li>
+     * </ol>
+     */
+    public Map<String, Object> runUpdate(Entry e, Probe p, int timeoutSec) {
+        Update up = e.update();
+        if (!up.usable()) throw new IllegalStateException("集成目录里这一条没登记完整的更新命令（update.pkg 与 update.cmd 都要有），平台不猜着跑。");
+        if (!UPDATING.add(e.id())) throw new IllegalStateException("这一家的更新命令正在执行，等它这一次跑完再看。");
+        long t0 = System.currentTimeMillis();
+        Process proc = null;
+        ProcTree tree = null;
+        try {
+            String cmd = up.cmd().trim();
+            boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            List<String> argv = new ArrayList<>();
+            if (windows) { argv.add("cmd.exe"); argv.add("/d"); argv.add("/s"); argv.add("/c"); argv.add(cmd); }
+            else { argv.add("/bin/sh"); argv.add("-c"); argv.add(cmd); }
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            pb.redirectErrorStream(true);
+            String work = System.getProperty("java.io.tmpdir");
+            if (work != null && !work.isBlank()) pb.directory(new File(work));
+            // 探测到的可执行文件目录补到 PATH 前面：catalog 里写的是裸命令名（如 mcode update），
+            // 它不在系统 PATH 上、只靠 extraPaths / 注册表 wired 路径探到，这里补上才找得到。
+            if (p != null && p.found() && p.path() != null && !p.path().isBlank()) {
+                File pf = new File(p.path());
+                File dir = pf.isFile() ? pf.getParentFile() : pf;
+                if (dir != null && dir.isDirectory()) {
+                    String oldKey = null, oldVal = "";
+                    for (String k : new ArrayList<>(pb.environment().keySet())) {
+                        if (k.equalsIgnoreCase("PATH")) { oldKey = k; oldVal = pb.environment().get(k); break; }
+                    }
+                    if (oldKey != null) pb.environment().remove(oldKey);
+                    pb.environment().put("PATH", dir.getAbsolutePath() + File.pathSeparator + (oldVal == null ? "" : oldVal));
+                }
+            }
+            proc = pb.start();
+            tree = ProcTree.watch(proc);
+            final Process fp = proc;
+            final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            Thread reader = new Thread(() -> {
+                try (InputStream in = fp.getInputStream()) {
+                    byte[] b = new byte[4096];
+                    int n;
+                    while ((n = in.read(b)) > 0) {
+                        synchronized (buf) {
+                            int room = 2_000_000 - buf.size();
+                            if (room > 0) buf.write(b, 0, Math.min(n, room));
+                        }
+                    }
+                } catch (IOException ignore) { /* 进程被回收时管道会断，正常 */ }
+            }, "integration-update-reader");
+            reader.setDaemon(true);
+            reader.start();
+            boolean done = proc.waitFor(Math.max(5, timeoutSec), TimeUnit.SECONDS);
+            int code;
+            if (!done) {
+                proc.destroyForcibly();
+                proc.waitFor(3, TimeUnit.SECONDS);
+                code = -1;
+            } else {
+                code = proc.exitValue();
+            }
+            reader.join(2000);
+            byte[] raw;
+            synchronized (buf) { raw = buf.toByteArray(); }
+            String output = com.agenthub.core.ProcOut.decode(raw);
+            boolean truncated = false;
+            if (output.length() > 20_000) {
+                truncated = true;
+                output = "…（前面省略 " + (output.length() - 20_000) + " 字）\n" + output.substring(output.length() - 20_000);
+            }
+            long ms = System.currentTimeMillis() - t0;
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", done && code == 0);
+            out.put("id", e.id());
+            out.put("name", e.name());
+            out.put("command", cmd);
+            out.put("pkg", up.pkg());
+            out.put("exitCode", code);
+            out.put("timedOut", !done);
+            out.put("truncated", truncated);
+            out.put("ms", ms);
+            out.put("output", output);
+            if (!done) out.put("error", "更新命令超时（" + timeoutSec + " 秒）已终止（退出码不可用）");
+            else if (code != 0) out.put("error", "更新命令退出码 " + code + "（看下面输出末尾的原因）");
+            log.info("集成中心执行更新 {}：{}（退出码 {}，{} ms，输出 {} 字）", e.id(), cmd, code, ms, output.length());
+            return out;
+        } catch (Exception ex) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", false);
+            out.put("id", e.id());
+            out.put("name", e.name());
+            out.put("command", up.cmd());
+            out.put("ms", System.currentTimeMillis() - t0);
+            out.put("output", "");
+            out.put("error", "更新命令没跑起来：" + ex.getMessage());
+            return out;
+        } finally {
+            if (tree != null) {
+                String reaped = tree.reap();
+                if (!reaped.startsWith("没有残留")) log.warn("集成更新 {} 进程树回收：{}", e.id(), reaped);
+            } else if (proc != null && proc.isAlive()) {
+                proc.destroyForcibly();
+            }
+            UPDATING.remove(e.id());
+        }
     }
 
     // ---------------------------------------------------------------- 草稿与写入

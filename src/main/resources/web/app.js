@@ -1108,11 +1108,12 @@ function renderAgentsTable(list) {
       <b>代写</b>＝平台执行器：模型（走网关）只输出编辑块，AgentHub 校验路径与原文唯一性后代为写盘，不依赖任何外部 CLI 的登录态——
       执行器一次性出方案（小改动快），平台 Agent 会自己找上下文（大工程、要看一眼才敢改的任务）；
       <b>读写</b>＝CLI 自己读写；<b>对话</b>＝纯对话。悬停里有各自「怎么写」的口径。<br>
-      「模型」列＝下发时能不能在「模型」下拉里点名（Qoder CLI 的名单是它自己 <code>--list-models</code> 现读的，Claude Code 用的是配置里的静态名单，网关读的是它自己的组与免费模型）。
+      「模型」列＝下发时能不能在「模型」下拉里点名（Qoder CLI 用 <code>--list-models</code> 现读，读不到时退回 config/agents.yaml 的 models/modelLabels 原生名单，Claude Code 用的是配置里的静态名单，网关读的是它自己的组与免费模型）。
       灰掉的通道不能按任务换模型——这时界面不会偷偷换个模型跑，只会显示「该通道不能换模型」。
-      你在 <b>Qoder 桌面版</b>里配的自定义模型（<code>~/.qoder/settings.json</code> 的 providers）会出现在 Qoder CLI 的下拉里，但<b>灰着不可选</b>：
-      实测它的 <code>-m</code> 只认自带名单（拿配置里的名字点一次，CLI 回 "Invalid model" 并列出自带的那些）。
-      要用那条自定义模型，走<b>网关 / 平台执行器 / 平台 Agent</b>通道——那边直接按网关自己的模型名点名就行。
+      你在 <b>Qoder 桌面版</b>里配的自定义模型（<code>~/.qoder/settings.json</code> 的 providers）会与 Qoder 原生模型<b>一起</b>出现在 Qoder CLI 的下拉里（两者不冲突）：
+      <b>在 config/agents.yaml 的 customModels 里登记放行过的才可选</b>（free-fast 与 deepseek/deepseek-v4.1-flash-1017-free 都已实测 <code>qodercli 无头模式 -m &lt;名字&gt;</code> 可用，选中后按 modelArgs 真发 <code>-m &lt;名字&gt;</code>）；
+      没登记的仍<b>灰着不可选</b>，因为没实测确认过这个名字，放开只会让任务失败。要用别的自定义模型：先实测它的 <code>-m</code> 可用，再把名字登记到 customModels；
+      也可以走<b>网关 / 平台执行器 / 平台 Agent</b>通道直接按网关模型名点名。
       名单只取模型名和地址的 host:端口，<b>apiKey 一律不读、不显示、不落盘</b>。<br>
       「带图」＝这一家收不收得下截图，读的是 <code>config/agents.yaml</code> 里逐家实测出来的 <code>imageInput</code>：
       <b>吃图</b>＋张数；<b>没实测</b>＝注册表里没写这一项，带图下发会被闸门当场拒掉并说出原因，平台绝不按通道种类猜一个「它应该能吃」。
@@ -1229,6 +1230,8 @@ const igOpenCards = new Set();
 const igDrafts = {};                   // id → 已经生成好的草稿文本（重新展开不必再问一遍）
 /** id → {cmd, args}：界面上手填的覆盖值。整页重渲染会把输入框重建，所以值存在这儿。 */
 const igOv = {};
+/** id → 最近一次「执行更新」的运行状态/输出（整页重渲染也会保留，直到刷新页面）。 */
+const igUpdRun = {};
 
 /** 后台那一轮（只为让左侧「集成」格子上的新版徽标保持新鲜）：正在看这一页时不动列表 DOM，免得冲掉光标与展开态。 */
 let igUpdTimer = null;
@@ -1307,7 +1310,8 @@ function igUpdNote(u) {
   el.innerHTML = `查更新：每 ${u.intervalMinutes || '—'} 分钟自动问一轮 · 单次超时 ${u.timeoutSeconds || '—'} 秒 · `
     + `上一轮 ${u.lastRunAt ? esc(new Date(u.lastRunAt).toLocaleString('zh-CN')) : '还没跑过（打开这一页或点「查更新」就跑）'} · `
     + `${esc(u.registrySource || ('更新源 ' + (u.registry || '（没定出来）')))}。`
-    + `<span class="muted small">对每个登记过的包只有一个 GET，问的是 version 字段——不下载、不安装、不执行。`
+    + `<span class="muted small">查更新只对每个登记过的包发一个 GET 问 version 字段，不下载、不自动安装；`
+    + `有新版时卡片里除了复制命令还会有「执行更新」按钮，点一下才按登记过的命令跑一次，输出直接显示在卡片里。`
     + `卡片默认全部收缩，点标题行（或那颗「展开」）看它的安装、登录、接入步骤；有新版的排在最前面并描橙边，`
     + `名字也直接写上面那一行，点名字就跳过去。</span>`;
 }
@@ -1682,13 +1686,65 @@ function igUpdPill(u) {
  */
 function igUpdateRow(e) {
   const u = e.updateCheck || {}, up = e.update || {};
-  const tip = '复制到终端自己执行——平台不下载、不代跑安装命令，也不会动本机那个 CLI。';
+  const run = igUpdRun[e.id];
+  const behind = u.state === 'behind';
+  const busy = !!(run && run.running);
   if (up.cmd) {
-    return igCmdRow(up.pkg ? `更新命令 · ${up.pkg}` : '更新命令', up.cmd, null, esc(u.reason || ''), tip);
+    const tip = '复制到终端自己执行；有新版时也可以直接点旁边的「执行更新」，按登记命令跑一次并回显输出。平台不自动下载、不自动跑。';
+    const btn = (behind || busy)
+      ? `<button class="primary mini" type="button" data-updrun="${escA(e.id)}"${busy ? ' disabled' : ''}`
+        + ` title="${escA(busy ? '这一家的更新命令正在执行，等它跑完显示输出…' : '点一下直接执行上面这条更新命令（按集成目录登记过的命令跑一次），输出显示在这里')}">`
+        + `${busy ? '更新中…' : '执行更新'}</button>`
+      : '';
+    let html = `<div class="cmdrow"><span class="cmdtag">${esc(up.pkg ? '更新命令 · ' + up.pkg : '更新命令')}</span>`
+      + `<code>${esc(up.cmd)}</code>`
+      + `<button class="ghost mini" data-copy="${escA(up.cmd)}" title="${escA(tip)}">复制</button>${btn}`
+      + (u.reason ? `<div class="muted small" style="flex:1 1 100%">${esc(u.reason)}</div>` : '')
+      + '</div>';
+    if (run) {
+      const status = busy ? '正在执行更新命令，完成后把输出显示在这里…'
+        : (run.ok ? `执行成功（退出码 0 · ${run.ms != null ? run.ms + ' ms' : '已结束'}）`
+          : `执行失败：${run.error || ('退出码 ' + (run.exitCode == null ? '未知' : run.exitCode))}`);
+      html += `<div class="igline igupdrun small ${busy ? 'muted' : (run.ok ? 'ok' : 'err')}">`
+        + `<b>更新结果</b>：${esc(status)}</div>`;
+      if (run.output) html += `<pre class="igpre igupdout" data-mdcopy-host>${esc(run.output)}</pre>`;
+    }
+    return html;
   }
   return `<div class="igline muted small">更新命令：<span class="pill readonly">没登记更新源</span>`
     + `名单里这条没写 <code>update.pkg</code> / <code>update.cmd</code>，所以这里给不出一条可靠的升级命令。`
     + `${u.reason ? esc(u.reason) : ''}</div>`;
+}
+
+/**
+ * 集成卡片里的「执行更新」：命令只由后端按 id 从集成目录里取（前端不传命令行），
+ * 同步等结果并显示输出；跑完重探本机版本、重问更新源（后端已 forceRefresh），按钮随结果更新/消失。
+ */
+async function igRunUpdate(id) {
+  const e = (igData && igData.entries || []).find(x => x.id === id) || {};
+  const up = e.update || {};
+  if (!up.cmd) { alert('这一家没登记更新命令'); return; }
+  if (igUpdRun[id] && igUpdRun[id].running) return;
+  igOpenCards.add(id);
+  igUpdRun[id] = { running: true, command: up.cmd, output: '', ok: false, at: Date.now() };
+  renderIntegrations();
+  let r;
+  try { r = await jpost('/api/integrations/update-run', { id }, { timeoutMs: 300000 }); }
+  catch (err) { r = { ok: false, error: (err && err.message) || String(err) }; }
+  igUpdRun[id] = {
+    running: false,
+    ok: !!(r && r.ok),
+    error: (r && r.error) || '',
+    exitCode: r && r.exitCode,
+    timedOut: !!(r && r.timedOut),
+    ms: r && r.ms,
+    command: (r && r.command) || up.cmd,
+    output: (r && r.output) || '',
+    at: Date.now(),
+  };
+  renderIntegrations();
+  try { await loadIntegrations(true); }   // 本机版本可能已变：整批重探 + 刷新更新结论
+  catch (e2) { /* 重探失败不影响输出展示 */ }
 }
 
 /** 名单里到底给没给这条的登录信息（open/auth/verify/notes 四样全无＝没核实过）。 */
@@ -1995,6 +2051,7 @@ function bindIntegrations() {
     loadIntegrations(true);      // 整批重探（起子进程读版本号），完成后这一条会自动变成"已探到"
   });
   $$('#igList [data-apply]').forEach(b => b.onclick = () => igApply(b.dataset.apply, b));
+  $$('#igList [data-updrun]').forEach(b => b.onclick = () => igRunUpdate(b.dataset.updrun));
 }
 
 /** 开合一张卡：这一页任何一次重渲染都会重建整棵列表，所以开合状态只认 igOpenCards 这一份。 */
@@ -2226,7 +2283,7 @@ async function fillModelSelect(selId, agentId, keep, hintId, force, hardRefresh)
     return;
   }
   const defLabel = c.defaultModel ? '默认：' + c.defaultModel : '通道/网关自己的默认';
-  // usable=false 的那些（你在 Qoder 桌面版里配的自定义模型）照原样列出来，但灰掉不可点：
+  // usable=false 的那些（你在 Qoder 桌面版里配、但没登记到 customModels 放行的自定义模型）照原样列出来，但灰掉不可点：
   // 这一家 CLI 实测不认这个名字，点下去只会让任务失败。灰字的原因挂在悬停上。
   // 价格只在这一家自己报了费率时才有（实测 ACP 握手回包的 description="x0.29 credits"）；
   // 没带数字＝它没上报，不等于免费——这句恒显写在下面的说明里，不只挂悬停。
@@ -3434,7 +3491,7 @@ function hideModal(el) {
   // 编辑器那一层藏起来时，挂在它头上的「带代码发任务」面板跟着收（草稿留着，回来接着写）；
   // 查找替换弹层同样静默带上（第七十一批）——编辑器都没了，弹层悬在主页面上没意义；
   // 右下角那条胶囊要不要露出来，交给 edDockPaint 一个入口判，别在四个关闭出口各写一遍。
-  if (el.id === 'fileModal') { edAskHide(); edRepQuietHide(); edDockSync(); edDockPaint(); }
+  if (el.id === 'fileModal') { edAskHide(); edRepQuietHide(); edSemOnModalHide(); edDockSync(); edDockPaint(); }
 }
 /* ---------- 右键菜单（通用的一层） ----------
    给一组 {label, title, disabled, run} 和落点坐标就出菜单，别处要挂右键直接调这一枚，
@@ -3574,7 +3631,7 @@ document.addEventListener('contextmenu', (e) => {
 
 /** 这一行落在哪一棵树上 ⇒ 它的「相对路径」按哪一根算。#edTree 用编辑器那个工作区，#fsTree 用抽屉的 fsRoot。 */
 function ctxTreeRoot(row) {
-  if (row.closest('#edTree')) return gsDir() || '';
+  if (row.closest('#edTree') || row.closest('#edFlat')) return gsDir() || '';
   if (row.closest('#fsTree')) return fsRoot || '';
   return '';
 }
@@ -4701,6 +4758,9 @@ let filesCacheEpoch = 0, filesRenderSeq = 0;
 let fsView = (() => { try { return localStorage.getItem('agenthub.fsview') === 'flat' ? 'flat' : 'tree'; } catch (e) { return 'tree'; } })();
 const fsFlat = { seq: 0, data: null, at: 0, dir: '' };   // seq：切视图/换工作区时作废晚回来的那一发；at/dir：30 秒内先画这份再后台刷新（第五十四批）
 const fsGroups = new Map();              // 组键 → 这一组包含的绝对路径（每次渲染重建）
+// 编辑器左栏的「改动清单」档：与抽屉共用同一套渲染与 fsSel 勾选，但组键带 'ed:' 前缀隔开——
+// 抽屉与左栏同时画着两份清单时，谁也不许清掉/覆盖对方那一份的组成员表。
+const EDFLAT = { on: false, seq: 0, data: null, dir: '', at: 0 };
 
 function fmtSize(n) {
   if (n == null || n < 0) return '—';
@@ -4727,6 +4787,7 @@ async function fsList(path, fresh) {
 function fsInvalidate(fresh) {
   fsRoot = ''; fsMemo.clear(); fsFlat.data = null;
   EDT.root = ''; EDT.at = 0; EDT.memo.clear();
+  EDFLAT.data = null; EDFLAT.at = 0;
   filesCache.clear(); filesCacheEpoch++; filesRenderSeq++;
   // 找定义的结果缓存一并作废（第六十九批，用户实报「任务改完代码后定位不准」）：缓存 key 是
   // 「目录+范围+词+来源文件」，不含代码版本——Agent 刚改过 X.java 的方法声明，悬停同一个词
@@ -4742,8 +4803,11 @@ function fsInvalidate(fresh) {
   // 用户就会对着同一行连点「看到的还是没改过的」（2026-11-10 报的就是这个）。见 edStaleTabs。
   edStaleTabs();
   const jobs = [];
-  // 编辑器那一屏正开着就把它左栏一起重画
-  if (m && !m.hidden) jobs.push(edTreeLoad(true, fresh));
+  // 编辑器那一屏正开着就把它左栏一起重画；左栏停在「改动清单」档时清单也跟着重问
+  if (m && !m.hidden) {
+    jobs.push(edTreeLoad(true, fresh));
+    if (EDFLAT.on) jobs.push(edFlatLoad(fresh));
+  }
   // 文件抽屉（目录树／改动清单共用的那一栏）正开着也一起重画。面板收起时不画——点开那一刻由
   // setPanel 补一次 loadFsTree，缓存已经作废，那一趟必然按最新的盘重拉。
   if (panelOpen === 'files') jobs.push(loadFsTree(fresh));
@@ -5735,19 +5799,22 @@ function fsApplySel(root) {
 function fsSyncBar() {
   const n = fsSel.size;
   const c = $('#fsSelCount'); if (c) c.textContent = '已勾选 ' + n + ' 个文件';
-  const ad = $('#fsAdd'); if (ad) ad.disabled = !n;
-  const go = $('#fsCommit'); if (go) go.disabled = !n;
+  // 同一份勾选同时养着两处入口：抽屉勾选条（#fsAdd/#fsCommit/#fsDelUntracked）与
+  // 编辑器左栏头部那排图标（#edVcsAdd/#edVcsCommit/#edVcsDel，同一份 fsSel，不能一边亮一边灰）
+  for (const id of ['#fsAdd', '#edVcsAdd', '#fsCommit', '#edVcsCommit']) {
+    const b = $(id); if (b) b.disabled = !n;
+  }
   const cl = $('#fsSelClear'); if (cl) cl.disabled = !n;
   // 「删未纳管」只在勾选里每一个都是未纳管时才放行：混合勾选时删一半、留一半，用户很难预期，
   // 而且「删除」是破坏性的，宁可让他先把已纳管的取消勾选，也不替他挑。
-  const del = $('#fsDelUntracked');
-  if (del) {
-    const all = Array.from(fsSel.keys());
-    const un = all.filter(k => fsSt.get(k) === 'untracked').length;
-    del.disabled = n === 0 || un !== n;
-    del.title = n === 0 ? '先勾选「未进行版本管理」里的文件（组头的框可以整组勾）'
-      : un === n ? `删掉这 ${n} 个还没纳入版本管理的文件。会先列出逐条路径让你确认；删的是本地磁盘文件，不可恢复`
-        : `勾选里有 ${n - un} 个不是「未纳管」（已纳管 / 状态未知）：这一步只删未纳管文件，请先把它们取消勾选`;
+  const all = Array.from(fsSel.keys());
+  const un = all.filter(k => fsSt.get(k) === 'untracked').length;
+  const delTip = n === 0 ? '先勾选「未进行版本管理」里的文件（组头的框可以整组勾）'
+    : un === n ? `删掉这 ${n} 个还没纳入版本管理的文件。会先列出逐条路径让你确认；删的是本地磁盘文件，不可恢复`
+      : `勾选里有 ${n - un} 个不是「未纳管」（已纳管 / 状态未知）：这一步只删未纳管文件，请先把它们取消勾选`;
+  for (const id of ['#fsDelUntracked', '#edVcsDel']) {
+    const del = $(id);
+    if (del) { del.disabled = n === 0 || un !== n; del.title = delTip; }
   }
 }
 function taskSelOf(id) {
@@ -6867,10 +6934,10 @@ function fsPhantomNote(hidden) {
 /** 一个仓库一组：屏上只留仓库文件夹名（第七十六批，用户点单「说明去掉、只留 tips」）——
  *  文件数、状态统计、git/svn、分支、仓库位置、磁盘已删与被收走的说明全部拼进组头悬停，
  *  悬停里按行分句（title 支持 \n 换行），不再各占一行。 */
-function fsFlatRepoGroup(title, cls, ri, files, note, hidden) {
+function fsFlatRepoGroup(title, cls, ri, files, note, hidden, prefix = 'fs:') {
   hidden = hidden || [];
   if (!files.length) return '';
-  const key = fsGroupAdd(cls + '#' + ri.i, files.map(f => f.path));
+  const key = fsGroupAdd(prefix + cls + '#' + ri.i, files.map(f => f.path));
   // 「磁盘上已经没有」与「从没提交过又已删掉」这两档的说明同样只进悬停：屏上不再占行。
   const ngone = files.filter(fsGone).length;
   const tips = [
@@ -6911,8 +6978,9 @@ function fsPendingBoxHtml(repos) {
     <div class="muted small">不用撤销提交再重来：点「推送…」推上游；推送失败或想改提交说明，点「取消 commit」把还没推送的提交退回暂存区（改动不丢）。</div>
     <div class="vclist">${rows}</div></div>`;
 }
-function fsFlatHtml(r) {
-  fsGroups.clear();
+function fsFlatHtml(r, prefix = 'fs:') {
+  // 只清自己这一档的组键：抽屉（fs:）与编辑器左栏（ed:）可能同时开着，互相不许清对方的组成员表
+  for (const k of [...fsGroups.keys()]) if (k.startsWith(prefix)) fsGroups.delete(k);
   const repos = (r.repos || []).map((x, i) => Object.assign({ i }, x));
   const pending = fsPendingBoxHtml(repos);
   const out = [];
@@ -6940,13 +7008,13 @@ function fsFlatHtml(r) {
     }
     const all = [];
     arr.forEach(x => all.push(...x.list.map(f => f.path)));
-    const key = fsGroupAdd(cls, all);
+    const key = fsGroupAdd(prefix + cls, all);
     return `<details class="fsec"${cls === 'untracked' ? '' : ' open'} title="${escA(hint)}">
       <summary><span class="cpick" role="checkbox" tabindex="0" aria-checked="false" data-gk="${escA(key)}"
         title="勾选这一类全部 ${n} 个文件（再点一下取消）"></span>
         <b>${esc(title)}</b><span class="cnt">${n} 个文件</span></summary>
       ${arr.map(x => fsFlatRepoGroup(x.ri.display === '.' ? '（工作区本身这个仓库）' : x.display || x.ri.display,
-        cls, x.ri, x.list, x.ri.display === '.' ? '' : (x.ri.display === '.' ? '' : '（这个仓库在工作区子目录里）'), x.hid)).join('')}
+        cls, x.ri, x.list, x.ri.display === '.' ? '' : (x.ri.display === '.' ? '' : '（这个仓库在工作区子目录里）'), x.hid, prefix)).join('')}
     </details>`;
   };
   out.push(section('更改', '已纳入版本管理，这一步就能提交；勾完点下面的「提交…」，git 还能选「③ 提交并推送」。',
@@ -7848,9 +7916,991 @@ function edScrollRestoreSoon(v, top, left, p) {
   });
 }
 
+/* ================= Java 编辑器语义服务（路线 B：后端 javac） =================
+   三期能力共用后端 com.agenthub.workspace.JavaSem 这一套 javac 语义引擎（/api/java/lint|complete|hover）：
+   ① 诊断/语义检查：错误、警告画波浪线 + 悬停原话 + 底栏药丸/诊断清单（点一条跳行）；保存或手动检查全量，
+      打字后防抖自动检查，并传 caretLine 让当前行及之后的诊断先暂缓，避免敲到一半满屏假报错；光标挪开自动补查。
+   ② 对象.成员补全：敲『.』或 Ctrl+空格，后端在点号后插哨兵法方法调用哨兵算接收者真实类型；前端拿整份成员表
+      本地继续按前缀过滤，上下键选、Enter/Tab 接受（方法自动补括号并把光标放括号里）、Esc 收起。
+   ③ 悬停提示：先看落没落进诊断范围（显示编译器原话），没有则停 330 毫秒问 /api/java/hover，
+      显示元素种类/签名/所属类/Javadoc。
+   全部基于 CodeMirror 6 的坐标与 dispatch，不重打 vendor/cm6/cm6.js；旧文本框内核下这一层整体隐藏（与行尾徽标同一档）。
+   Maven 依赖、lombok 注解处理器、源码根与 GBK 解码都在后端 JavaSem 里，前端不重复维护任何规则。 */
+const EDSEM = {
+  tab: '',
+  lintTimer: 0, lintTarget: '', lintFull: true, lintOpen: false, lintAnchor: null,
+  diagRaf: 0,
+  cmpSeq: 0,
+  cmp: {
+    open: false, visible: false, noteOnly: false, loading: false, loadingHead: -1, manual: false,
+    items: [], view: [], total: 0, sel: 0, dot: -1, from: -1, head: -1,
+    prefix: '', receiver: '', receiverType: '', note: '',
+  },
+  hov: { timer: 0, seq: 0, x: 0, y: 0, pendingKey: '', showing: null },
+};
+const ED_ID_CH = /[\p{L}\p{N}_$]/u;
+function edIsIdentChar(ch) { return !!ch && ED_ID_CH.test(ch); }
+function edJavaPath(p) { return /\.java$/i.test(String(p || '')); }
+/** 此刻这一页是不是「CM6 挂着的 Java 编辑视图」：语义层的所有入口都认这一条。 */
+function edSemOn(t) {
+  return !!(t && t.loaded && t.view === 'edit' && edJavaPath(t.path) && EDCM.view
+    && EDCM.tab === t.path && !$('#edCm').hidden && !$('#edWrap').hidden);
+}
+function edSemCurrentLine() {
+  const t = edCur(), v = EDCM.view;
+  if (v && t && EDCM.tab === t.path) {
+    try { return v.state.doc.lineAt(v.state.selection.main.head).number; } catch (e) { /* 落回 1 */ }
+  }
+  return 1;
+}
+/** 逐字符词法扫描（只认注释与字符串/字符/文本块）：判断某个偏移处在什么词法状态。 */
+function edJavaLexState(text, pos) {
+  let state = 'normal';
+  const n = Math.min(Math.max(0, pos), text.length);
+  for (let i = 0; i < n; i++) {
+    const c = text.charAt(i), c2 = text.charAt(i + 1);
+    if (state === 'line') { if (c === '\n') state = 'normal'; continue; }
+    if (state === 'block') { if (c === '*' && c2 === '/') { state = 'normal'; i++; } continue; }
+    if (state === 'string') { if (c === '\\') { i++; continue; } if (c === '"') state = 'normal'; continue; }
+    if (state === 'char') { if (c === '\\') { i++; continue; } if (c === "'") state = 'normal'; continue; }
+    if (state === 'textblock') {
+      if (c === '"' && c2 === '"' && text.charAt(i + 2) === '"') { state = 'normal'; i += 2; }
+      continue;
+    }
+    if (c === '/' && c2 === '/') { state = 'line'; i++; continue; }
+    if (c === '/' && c2 === '*') { state = 'block'; i++; continue; }
+    if (c === '"' && c2 === '"' && text.charAt(i + 2) === '"') { state = 'textblock'; i += 2; continue; }
+    if (c === '"') { state = 'string'; continue; }
+    if (c === "'") { state = 'char'; continue; }
+  }
+  return state;
+}
+
+/* ---------- 语义检查（lint）状态、药丸、诊断清单 ---------- */
+function edSemClasspathText(cp) {
+  if (!cp) return '';
+  const parts = [];
+  if (cp.maven) parts.push('Maven 依赖 ' + (cp.jars || 0) + ' 个 jar（' + (cp.pom || 'pom.xml') + '）');
+  else parts.push('没有 pom.xml：只用 JDK 自带类库');
+  if (cp.lombok) parts.push('lombok 注解处理器已挂载');
+  if (cp.sourceLevel) parts.push('Java ' + cp.sourceLevel);
+  return parts.join(' · ');
+}
+function edLintCancelPending() {
+  clearTimeout(EDSEM.lintTimer);
+  EDSEM.lintTimer = 0;
+  EDSEM.lintTarget = '';
+}
+function edLintSoon(t, delay, full) {
+  if (!t || !edJavaPath(t.path)) return;
+  clearTimeout(EDSEM.lintTimer);
+  EDSEM.lintTarget = t.path;
+  EDSEM.lintFull = !!full;
+  EDSEM.lintTimer = setTimeout(() => {
+    EDSEM.lintTimer = 0;
+    const cur = edCur();
+    if (!cur || cur.path !== t.path) return;
+    edLintRun(t, { full: EDSEM.lintFull });
+  }, Math.max(0, delay == null ? 700 : delay));
+  if (edCur() === t) edLintPaint(t);
+}
+async function edLintRun(t, opts) {
+  opts = opts || {};
+  if (!t || !edSemOn(t)) return;
+  const full = !!opts.full;
+  const text = t.text;
+  const caretLine = full ? 0 : edSemCurrentLine();
+  if (!full && !opts.force && t.jlint && t.jlint.r && !t.jlint.err && t.jlint.text === text
+      && (t.jlint.caretLine === caretLine || !(t.jlint.r.deferredCount > 0))) {
+    edLintPaint(t);
+    return;
+  }
+  const j = t.jlint || (t.jlint = { r: null, text: '', caretLine: 0, at: 0, err: '', running: false });
+  const my = (t.jlintSeq = (t.jlintSeq || 0) + 1);
+  j.running = true;
+  j.caretLine = caretLine;
+  edLintPaint(t);
+  let r = null;
+  try { r = await jpost('/api/java/lint', { path: t.path, text, caretLine }, { timeoutMs: 90000 }); }
+  catch (e) { r = { error: '语义检查请求失败：' + ((e && e.message) || e) }; }
+  if (t.jlintSeq !== my || !ED.tabs.includes(t)) return;
+  j.running = false;
+  if (!r || r.error) {
+    j.err = (r && r.error) || '后端没给原因';
+    j.r = null;
+  } else {
+    j.err = '';
+    j.r = r;
+    j.text = text;
+    j.caretLine = caretLine;
+    j.at = Date.now();
+  }
+  if (edCur() === t) {
+    edLintPaint(t);
+    edSemScheduleDiag();
+    if (EDSEM.lintOpen) edLintPopPaint(t);
+    // 诊断换了：只收「诊断原话」那种悬停提示，别把用户正看着的符号签名/文档一起收掉
+    if (EDSEM.hov.showing && EDSEM.hov.showing.kind === 'diag') edHoverHide();
+  }
+}
+function edLintStatusText(t) {
+  const j = t && t.jlint, r = j && j.r;
+  const pending = !!(EDSEM.lintTimer && EDSEM.lintTarget === t.path);
+  if (j && j.running) {
+    return { text: '语义检查 · 检查中…', cls: 'pill readonly',
+      detail: '正在用 javac 分析当前正文（首次打开工程可能要跑一次 Maven 依赖解析）…' };
+  }
+  if (j && j.err) return { text: '语义检查 · 失败', cls: 'pill err', detail: '检查失败：' + j.err };
+  if (!j || !r) {
+    return { text: pending ? '语义检查 · 准备中…' : '语义检查 · 未检查', cls: 'pill readonly',
+      detail: pending ? '已经排上检查，稍等一下…' : '还没检查：点这颗药丸或头部 ⚠ 按钮，按当前正文做一次全量检查。' };
+  }
+  if (r.skipped) return { text: '语义检查 · 跳过', cls: 'pill readonly', detail: r.note || '这一份跳过了语义检查' };
+  if (j.text !== t.text) {
+    return { text: '语义检查 · 待检查', cls: 'pill readonly',
+      detail: '正文改过了，旧诊断已收起；停手后自动重查（保存或点 ⚠ 立即全量）。' };
+  }
+  const e = r.errorCount || 0, w = r.warningCount || 0, d = r.deferredCount || 0;
+  const parts = [];
+  if (e) parts.push('错误 ' + e);
+  if (w) parts.push('警告 ' + w);
+  const head = parts.length ? parts.join(' · ') : (d > 0 ? '暂缓 ' + d + ' 条' : '正常');
+  const tail = d > 0 && parts.length ? ' · 暂缓 ' + d : '';
+  const detail = (parts.length ? '错误 ' + e + ' 条 · 警告 ' + w + ' 条' : '没有错误或警告')
+    + (d > 0 ? '；光标所在行与下一行暂缓 ' + d + ' 条（光标挪开后会自动补查）' : '')
+    + (r.otherFileErrors ? '；依赖的其它源码另有 ' + r.otherFileErrors + ' 个编译错误' : '')
+    + (r.ms != null ? '；耗时 ' + r.ms + ' 毫秒' : '');
+  return { text: '语义检查 · ' + head + tail, cls: 'pill ' + (e ? 'err' : (w || d ? 'write' : 'free')), detail };
+}
+function edLintPaint(t) {
+  const btn = $('#edLint'), st = $('#edLintSt');
+  if (!edSemOn(t)) { edLintPaintOff(); return; }
+  const j = t.jlint, r = j && j.r;
+  if (btn) {
+    btn.hidden = false;
+    btn.disabled = false;
+    const bad = !!(r && !r.skipped && ((r.errorCount || 0) > 0 || (r.warningCount || 0) > 0));
+    btn.classList.toggle('on', bad);
+    btn.title = 'Java 语义检查（后端 javac，路线 B）：点一下按编辑器里此刻的正文全量检查并列出诊断清单；'
+      + '错误/警告会画波浪线，悬停看编译器原话。'
+      + (r && !r.skipped ? ` 当前：错误 ${r.errorCount || 0} / 警告 ${r.warningCount || 0}。` : '');
+  }
+  if (!st) return;
+  st.hidden = false;
+  const s = edLintStatusText(t);
+  st.className = s.cls;
+  st.textContent = s.text;
+  const lines = [s.detail];
+  if (r && !r.skipped) {
+    (r.notes || []).forEach(n => lines.push('· ' + n));
+    const cp = edSemClasspathText(r.classpath);
+    if (cp) lines.push('· classpath：' + cp);
+    lines.push('检查用的是编辑器里这一份正文（不必先保存）；点开看诊断清单，点一条跳转。');
+  } else if (r && r.skipped) {
+    lines.push('这一份跳过语义检查（不拖慢编辑器）。');
+  }
+  st.title = lines.join('\n');
+  if (EDSEM.lintOpen) edLintPopPaint(t);
+}
+function edLintPaintOff() {
+  const btn = $('#edLint'), st = $('#edLintSt');
+  if (btn) { btn.hidden = true; btn.disabled = true; btn.classList.remove('on'); }
+  if (st) st.hidden = true;
+}
+function edLintPopShow(t, anchor) {
+  if (!edSemOn(t)) return;
+  const pop = $('#edLintPop');
+  if (!pop) return;
+  const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+  EDSEM.lintAnchor = r ? { left: r.left, top: r.top, bottom: r.bottom, right: r.right } : null;
+  EDSEM.lintOpen = true;
+  pop.hidden = false;
+  edLintPopPaint(t);
+}
+function edLintPopHide() {
+  EDSEM.lintOpen = false;
+  const pop = $('#edLintPop');
+  if (pop) pop.hidden = true;
+}
+function edLintPopPlace() {
+  const pop = $('#edLintPop');
+  if (!pop || pop.hidden) return;
+  const w = pop.offsetWidth || 600, h = pop.offsetHeight || 260;
+  const a = EDSEM.lintAnchor;
+  let x = a ? a.left : innerWidth - w - 16;
+  if (x + w > innerWidth - 10) x = innerWidth - w - 10;
+  if (x < 10) x = 10;
+  let y = a ? a.top - h - 8 : 96;
+  if (y < 10) y = a ? a.bottom + 8 : 86;
+  if (y + h > innerHeight - 10) y = Math.max(10, innerHeight - h - 10);
+  pop.style.left = Math.round(x) + 'px';
+  pop.style.top = Math.round(y) + 'px';
+}
+function edLintPopPaint(t) {
+  const pop = $('#edLintPop');
+  if (!pop || pop.hidden) return;
+  if (!edSemOn(t)) { edLintPopHide(); return; }
+  const title = $('#edLintTitle'), stat = $('#edLintStat'), list = $('#edLintList'), notesBox = $('#edLintNotes');
+  const j = t.jlint, r = j && j.r;
+  if (title) title.textContent = 'Java 语义检查 · ' + baseName(t.path);
+  let statText = '还没检查';
+  if (j && j.running) statText = '正在用 javac 分析当前正文…';
+  else if (j && j.err) statText = '检查失败';
+  else if (r && r.skipped) statText = '已跳过';
+  else if (r) {
+    statText = `错误 ${r.errorCount || 0} · 警告 ${r.warningCount || 0}`
+      + ((r.deferredCount || 0) > 0 ? ` · 暂缓 ${r.deferredCount}` : '')
+      + ((r.otherFileErrors || 0) > 0 ? ` · 其它文件错误 ${r.otherFileErrors}` : '')
+      + (r.ms != null ? ` · ${r.ms} 毫秒` : '');
+  }
+  if (stat) stat.textContent = statText;
+  let html = '';
+  if (j && j.err) {
+    html = `<div class="box err">${esc(j.err)}</div>`;
+  } else if (j && j.running && !r) {
+    html = '<div class="muted">正在分析当前正文（首次打开工程可能要跑一次 Maven 依赖解析，稍等几秒）…</div>';
+  } else if (r && r.skipped) {
+    html = `<div class="muted">${esc(r.note || '这一份跳过了语义检查')}</div>`;
+  } else if (r) {
+    const ds = r.diagnostics || [];
+    if (ds.length) {
+      html = ds.map(d => {
+        const msg = String(d.message || '');
+        const head = msg.split('\n')[0];
+        const sev = d.severity === 'error' ? 'err' : 'warn';
+        const mark = d.severity === 'error' ? '✕' : '!';
+        return `<button type="button" class="edlint-row" data-l="${d.line}" data-c="${d.col}"`
+          + ` title="${escA(msg + '\n点击跳到第 ' + d.line + ' 行第 ' + d.col + ' 列')}">`
+          + `<span class="edlint-sev ${sev}">${mark}</span>`
+          + `<span class="edlint-pos">${d.line}:${d.col}</span>`
+          + `<span class="edlint-msg">${esc(head)}</span></button>`;
+      }).join('');
+    } else {
+      html = `<div class="muted">${(r.deferredCount || 0) > 0
+        ? '别的行没有报错；光标所在行与下一行暂缓了 ' + r.deferredCount + ' 条（光标挪开或点重新检查就全报）。'
+        : '按这份正文分析，没有错误或警告。'}</div>`;
+    }
+  } else {
+    html = '<div class="muted">还没检查。点右上「重新检查」，或关掉后点底栏那颗语义检查药丸。</div>';
+  }
+  if (list) list.innerHTML = html;
+  const lines = [];
+  if (r && !r.skipped) {
+    (r.notes || []).forEach(n => lines.push('· ' + n));
+    if (r.otherFileErrors) lines.push('· 依赖的其它源码里另有 ' + r.otherFileErrors + ' 个编译错误（不在当前文件里）');
+    const cp = edSemClasspathText(r.classpath);
+    if (cp) lines.push('· classpath：' + cp);
+  }
+  if (notesBox) {
+    notesBox.hidden = !lines.length;
+    notesBox.innerHTML = lines.map(n => `<div>${esc(n)}</div>`).join('');
+  }
+  edLintPopPlace();
+}
+function edSemJump(t, line, col) {
+  const v = EDCM.view;
+  if (!v || EDCM.tab !== t.path) return;
+  const doc = v.state.doc;
+  const idx = Math.min(Math.max(1, line), doc.lines);
+  const ln = doc.line(idx);
+  const off = Math.min(ln.to, ln.from + Math.max(0, col - 1));
+  v.dispatch({ selection: { anchor: off }, effects: AHCM.EditorView.scrollIntoView(off, { y: 'center' }) });
+  v.focus();
+  $('#edPos').textContent = `第 ${idx} 行 · 第 ${off - ln.from + 1} 列`;
+}
+
+/* ---------- 诊断波浪线：按 CM6 坐标绘制绝对定位的 DOM 短线，滚动时下一帧重算 ---------- */
+function edLintValidResult(t) {
+  const j = t && t.jlint, r = j && j.r;
+  if (!r || r.skipped || !Array.isArray(r.diagnostics)) return null;
+  if (j.text !== t.text) return null;   // 正文变过：偏移不可信，等下一次检查结果
+  return r;
+}
+function edDiagClear() {
+  const el = $('#edDiag');
+  if (el && el.firstChild) el.innerHTML = '';
+}
+function edSemScheduleDiag() {
+  if (EDSEM.diagRaf) return;
+  EDSEM.diagRaf = requestAnimationFrame(() => { EDSEM.diagRaf = 0; edDiagDraw(); });
+}
+function edDiagDraw() {
+  const host = $('#edDiag');
+  if (!host) return;
+  const t = edCur(), v = EDCM.view;
+  if (!edSemOn(t) || !v) { edDiagClear(); return; }
+  const r = edLintValidResult(t);
+  if (!r) { edDiagClear(); return; }
+  const doc = v.state.doc;
+  const wrap = $('#edWrap');
+  const wr = wrap.getBoundingClientRect();
+  const ox = wr.left + wrap.clientLeft, oy = wr.top + wrap.clientTop;
+  const viewTop = -12, viewBottom = wr.height + 12;
+  const frag = document.createDocumentFragment();
+  let count = 0;
+  for (const d of r.diagnostics) {
+    if (count >= 500) break;
+    let from = Math.max(0, Math.min(doc.length, Number(d.from) || 0));
+    let to = Math.max(0, Math.min(doc.length, Number(d.to) || 0));
+    if (to < from) to = from;
+    if (to === from) { if (from < doc.length) to = from + 1; else continue; }
+    const sev = d.severity === 'error' ? 'err' : 'warn';
+    const startLine = doc.lineAt(from);
+    const endLine = doc.lineAt(to);
+    let ln = startLine;
+    let guard = 0;
+    while (guard++ < 80) {
+      const a = Math.max(from, ln.from), b = Math.min(to, ln.to);
+      if (b >= a) {
+        const c0 = v.coordsAtPos(a), c1 = v.coordsAtPos(b);
+        if (c0 && c1) {
+          const top = c0.bottom - oy - 3;
+          if (top >= viewTop && top <= viewBottom) {
+            const sameRow = Math.abs(c1.top - c0.top) < 2 && c1.left >= c0.left;
+            const width = Math.max(5, sameRow ? c1.left - c0.left : Math.max(4, c0.right - c0.left));
+            const span = document.createElement('span');
+            span.className = sev;
+            span.style.left = Math.round(c0.left - ox) + 'px';
+            span.style.top = Math.round(top) + 'px';
+            span.style.width = Math.round(width) + 'px';
+            frag.appendChild(span);
+            count++;
+          }
+        }
+      }
+      if (ln.number >= endLine.number) break;
+      const next = doc.line(ln.number + 1);
+      if (next.from > to) break;
+      ln = next;
+    }
+  }
+  host.innerHTML = '';
+  if (count) host.appendChild(frag);
+}
+function edDiagAt(t, pos) {
+  const r = edLintValidResult(t);
+  if (!r) return null;
+  let hit = null;
+  for (const d of r.diagnostics) {
+    const from = Number(d.from) || 0, to = Number(d.to) || 0;
+    if (pos >= from && pos <= to) {
+      if (!hit || (to - from) < ((Number(hit.to) || 0) - (Number(hit.from) || 0))) hit = d;
+    }
+  }
+  return hit;
+}
+
+/* ---------- 对象.成员补全 ---------- */
+const EDCMP_KIND_TXT = { method: 'M', field: 'F', class: 'C', interface: 'I', enum: 'E', record: 'R', annotation: 'A' };
+function edCmpHide() {
+  EDSEM.cmpSeq++;
+  const c = EDSEM.cmp;
+  c.open = false; c.visible = false; c.noteOnly = false; c.loading = false; c.loadingHead = -1;
+  c.items = []; c.view = []; c.total = 0; c.sel = 0; c.dot = -1; c.from = -1; c.head = -1;
+  c.prefix = ''; c.receiver = ''; c.receiverType = ''; c.note = '';
+  const el = $('#edCmp');
+  if (el) { el.hidden = true; el.innerHTML = ''; }
+}
+/** 光标所在位置的「对象.前缀」上下文；不在点号后回 null。 */
+function edCmpContext(v) {
+  if (!v) return null;
+  const doc = v.state.doc, sel = v.state.selection.main;
+  if (!sel.empty) return null;
+  const head = sel.head;
+  const ln = doc.lineAt(head);
+  let ps = head;
+  while (ps > ln.from) {
+    const ch = doc.sliceString(ps - 1, ps);
+    if (!edIsIdentChar(ch)) break;
+    ps--;
+  }
+  const dot = ps - 1;
+  if (dot < ln.from || doc.sliceString(dot, dot + 1) !== '.') return null;
+  if (dot > ln.from && doc.sliceString(dot - 1, dot) === '.') return null;
+  return { head, doc, line: ln, ps, dot, prefix: doc.sliceString(ps, head) };
+}
+function edCmpPlaceAt(offset) {
+  const v = EDCM.view, el = $('#edCmp');
+  if (!v || !el || el.hidden) return;
+  let rect = null;
+  try { rect = v.coordsAtPos(Math.max(0, Math.min(v.state.doc.length, offset))); } catch (e) { rect = null; }
+  if (!rect) { el.style.left = '20px'; el.style.top = '100px'; return; }
+  const w = el.offsetWidth || 260, h = el.offsetHeight || 180;
+  let x = rect.left;
+  if (x + w > innerWidth - 8) x = innerWidth - w - 8;
+  if (x < 8) x = 8;
+  let y = rect.bottom + 2;
+  if (y + h > innerHeight - 8) y = rect.top - h - 2;
+  if (y < 8) y = 8;
+  el.style.left = Math.round(x) + 'px';
+  el.style.top = Math.round(y) + 'px';
+}
+function edCmpShowNote(t, msg, offset) {
+  edCmpHide();
+  const c = EDSEM.cmp, el = $('#edCmp');
+  if (!el) return;
+  c.open = true; c.noteOnly = true; c.visible = true; c.note = String(msg || ''); c.dot = Math.max(0, offset || 0);
+  el.innerHTML = `<div class="edcmp-note">${esc(c.note)}</div>`;
+  el.hidden = false;
+  edCmpPlaceAt(c.dot);
+}
+function edCmpRequest(t, opts) {
+  opts = opts || {};
+  if (!edSemOn(t) || !edJavaPath(t.path)) return;
+  const v = EDCM.view;
+  const ctx = edCmpContext(v);
+  if (!ctx) {
+    if (opts.manual) edCmpShowNote(t, '光标不在「对象.」后面：先在变量/对象后敲一个点，或把光标放在点号后的标识符里再按 Ctrl+空格。',
+      v ? v.state.selection.main.head : 0);
+    return;
+  }
+  if (edJavaLexState(t.text, ctx.dot) !== 'normal') {
+    if (opts.manual) edCmpShowNote(t, '这里在注释或字符串里，没有成员可补全。', ctx.head);
+    return;
+  }
+  let ws = ctx.dot;
+  while (ws > 0 && edIsIdentChar(t.text.charAt(ws - 1))) ws--;
+  const recvTok = t.text.slice(ws, ctx.dot);
+  if (/^[0-9][0-9_]*$/.test(recvTok)) {
+    if (opts.manual) edCmpShowNote(t, '这是数字字面量里的点，不是成员访问。', ctx.head);
+    return;
+  }
+  edCmpHide();   // 清掉旧列表并作废上一个在途请求
+  const c = EDSEM.cmp;
+  const my = EDSEM.cmpSeq;
+  const snapPrefix = t.text.slice(0, ctx.dot + 1);
+  c.loading = true; c.loadingHead = ctx.head; c.manual = !!opts.manual;
+  jpost('/api/java/complete', { path: t.path, text: t.text, offset: ctx.dot + 1 }, { timeoutMs: 90000 })
+    .then(r => {
+      if (my !== EDSEM.cmpSeq) return;
+      c.loading = false; c.loadingHead = -1;
+      if (!ED.tabs.includes(t) || edCur() !== t || !edSemOn(t)) return;
+      if (t.text.slice(0, ctx.dot + 1) !== snapPrefix) return;
+      const cur = edCmpContext(EDCM.view);
+      if (!cur || cur.dot !== ctx.dot) return;
+      if (!r || r.error) {
+        if (opts.manual) edCmpShowNote(t, (r && r.error) || '补全没回话', ctx.dot + 1);
+        return;
+      }
+      if (!r.items || !r.items.length) {
+        if (opts.manual) edCmpShowNote(t, r.note || '这里没有列出可补全的成员（接收者类型可能没解析出来）。', ctx.dot + 1);
+        return;
+      }
+      c.open = true; c.visible = false; c.noteOnly = false;
+      c.items = r.items;
+      c.total = r.total || r.items.length;
+      c.dot = ctx.dot; c.from = ctx.dot + 1;
+      c.receiver = r.receiver || ''; c.receiverType = r.receiverType || '';
+      c.note = r.note || ''; c.sel = 0;
+      edCmpUpdate(t, true);
+    }).catch(e => {
+      if (my !== EDSEM.cmpSeq) return;
+      c.loading = false; c.loadingHead = -1;
+      if (opts.manual && ED.tabs.includes(t) && edCur() === t)
+        edCmpShowNote(t, '补全请求失败：' + ((e && e.message) || e), ctx.dot + 1);
+    });
+}
+function edCmpOnDoc(t, prev, st) {
+  const c = EDSEM.cmp;
+  if (c.loading) c.loadingHead = st.selection.main.head;
+  if (c.open) {
+    if (c.noteOnly) {
+      edCmpHide();
+    } else {
+      const ctx = edCmpContext(EDCM.view);
+      if (!ctx || ctx.dot !== c.dot) edCmpHide();
+      else edCmpUpdate(t, false);
+    }
+  }
+  if (!edSemOn(t)) return;
+  const head = st.selection.main.head;
+  const text = t.text;
+  if (text.length !== prev.length + 1 || head <= 0) return;
+  if (text.charAt(head - 1) !== '.') return;
+  if (text.slice(0, head - 1) !== prev.slice(0, head - 1)) return;
+  if (text.slice(head) !== prev.slice(head - 1)) return;
+  if (head >= 2 && text.charAt(head - 2) === '.') return;
+  const before = text.charAt(head - 2);
+  if (!before || !(edIsIdentChar(before) || before === ')' || before === ']' || before === '"' || before === "'")) return;
+  let ws = head - 1;
+  while (ws > 0 && edIsIdentChar(text.charAt(ws - 1))) ws--;
+  const tok = text.slice(ws, head - 1);
+  if (/^[0-9][0-9_]*$/.test(tok)) return;   // 数字字面量里的点
+  if (edJavaLexState(text, head - 1) !== 'normal') return;
+  edCmpRequest(t, { manual: false });
+}
+function edCmpUpdate(t, fromResp) {
+  const c = EDSEM.cmp, el = $('#edCmp');
+  if (!c.open) return;
+  if (c.noteOnly) { edCmpPlaceAt(c.dot); return; }
+  const v = EDCM.view;
+  if (!v || EDCM.tab !== t.path) { edCmpHide(); return; }
+  const sel = v.state.selection.main;
+  if (!sel.empty) { edCmpHide(); return; }
+  const head = sel.head;
+  if (head < c.dot + 1) { edCmpHide(); return; }
+  const doc = v.state.doc;
+  let ln;
+  try { ln = doc.lineAt(head); } catch (e) { edCmpHide(); return; }
+  if (c.dot < ln.from || c.dot >= doc.length) { edCmpHide(); return; }
+  if (doc.sliceString(c.dot, c.dot + 1) !== '.') { edCmpHide(); return; }
+  const between = doc.sliceString(c.dot + 1, head);
+  if (between && !Array.from(between).every(ch => edIsIdentChar(ch))) { edCmpHide(); return; }
+  c.prefix = between; c.head = head; c.from = c.dot + 1;
+  const p = between.toLowerCase();
+  c.view = between
+    ? c.items.filter(it => String(it.label || '').toLowerCase().startsWith(p))
+    : c.items.slice();
+  if (fromResp) c.sel = 0;
+  if (c.sel >= c.view.length) c.sel = 0;
+  if (!c.view.length) {
+    c.visible = false;
+    if (el) { el.hidden = true; el.innerHTML = ''; }
+    return;
+  }
+  edCmpRender(t);
+}
+function edCmpRender(t) {
+  const c = EDSEM.cmp, el = $('#edCmp');
+  if (!el || !c.open) return;
+  const p = c.prefix || '';
+  const pLen = p.length;
+  const pLow = p.toLowerCase();
+  const limit = 120;
+  const rows = [];
+  const view = c.view;
+  const n = Math.min(view.length, limit);
+  for (let i = 0; i < n; i++) {
+    const it = view[i];
+    const kind = String(it.kind || '');
+    const label = String(it.label || '');
+    const detail = String(it.detail || '');
+    const kindTxt = EDCMP_KIND_TXT[kind] || '·';
+    const labHtml = pLen && label.toLowerCase().startsWith(pLow)
+      ? `<b>${esc(label.slice(0, pLen))}</b>${esc(label.slice(pLen))}`
+      : esc(label);
+    rows.push(`<div class="edcmp-item${i === c.sel ? ' on' : ''}" data-i="${i}" role="option"`
+      + ` title="${escA(label + ' ' + detail)}">`
+      + `<span class="edcmp-kind k-${escA(kind)}">${kindTxt}</span>`
+      + `<span class="edcmp-label">${labHtml}</span>`
+      + `<span class="edcmp-detail">${esc(detail)}</span></div>`);
+  }
+  if (view.length > limit) rows.push(`<div class="edcmp-foot">还有 ${view.length - limit} 项，继续输入可缩小范围</div>`);
+  el.innerHTML = `<div class="edcmp-hd"><b>${esc(c.receiver || '成员')}</b>`
+    + `<span>${view.length} / ${c.total || view.length} 项</span></div>` + rows.join('');
+  el.hidden = false;
+  c.visible = true;
+  edCmpPlaceAt(c.head);
+  const on = el.querySelector('.edcmp-item.on');
+  if (on) {
+    const er = el.getBoundingClientRect(), or = on.getBoundingClientRect();
+    if (or.top < er.top + 24) el.scrollTop -= (er.top + 24 - or.top);
+    else if (or.bottom > er.bottom - 4) el.scrollTop += (or.bottom - er.bottom + 4);
+  }
+}
+function edCmpMove(t, delta) {
+  const c = EDSEM.cmp;
+  if (!c.open || c.noteOnly || !c.visible || !c.view.length) return;
+  c.sel = (c.sel + delta + c.view.length) % c.view.length;
+  edCmpRender(t);
+}
+function edCmpAccept(t) {
+  const c = EDSEM.cmp;
+  if (!c.open || c.noteOnly || !c.visible || !c.view.length) return false;
+  const it = c.view[c.sel];
+  const v = EDCM.view;
+  if (!v || EDCM.tab !== t.path) { edCmpHide(); return false; }
+  const doc = v.state.doc, head = v.state.selection.main.head;
+  if (head < c.dot + 1) { edCmpHide(); return false; }
+  const from = c.dot + 1;
+  let to = head;
+  while (to < doc.length) {
+    const ch = doc.sliceString(to, to + 1);
+    if (!edIsIdentChar(ch)) break;
+    to++;
+  }
+  const label = String(it.label || '');
+  let insert = label;
+  let caret = from + insert.length;
+  if (it.kind === 'method') {
+    const next = to < doc.length ? doc.sliceString(to, to + 1) : '';
+    if (next !== '(') {
+      insert += '()';
+      caret = from + label.length + 1;   // 光标停在括号中间
+    }
+  }
+  edCmpHide();
+  v.dispatch({ changes: { from, to, insert }, selection: { anchor: caret } });
+  v.focus();
+  return true;
+}
+
+/* ---------- 悬停提示：诊断原话优先，其次语义签名/文档 ---------- */
+function edHoverHide() {
+  EDSEM.hov.seq++;
+  clearTimeout(EDSEM.hov.timer);
+  EDSEM.hov.timer = 0;
+  EDSEM.hov.pendingKey = '';
+  EDSEM.hov.showing = null;
+  const el = $('#edHover');
+  if (el) el.hidden = true;
+}
+function edHoverPlace(el, x, y) {
+  if (!el || el.hidden) return;
+  const w = el.offsetWidth || 320, h = el.offsetHeight || 80;
+  let lx = x + 14, ly = y + 16;
+  if (lx + w > innerWidth - 8) lx = Math.max(8, x - w - 14);
+  if (ly + h > innerHeight - 8) ly = Math.max(8, y - h - 14);
+  if (lx < 8) lx = 8;
+  if (ly < 8) ly = 8;
+  el.style.left = Math.round(lx) + 'px';
+  el.style.top = Math.round(ly) + 'px';
+}
+function edHoverShowDiag(t, d, x, y) {
+  const el = $('#edHover');
+  if (!el) return;
+  const sev = d.severity === 'error' ? 'err' : 'warn';
+  const label = d.severity === 'error' ? '错误' : '警告';
+  const key = t.path + '|diag|' + d.from + '|' + d.to + '|' + d.message;
+  if (EDSEM.hov.showing && EDSEM.hov.showing.key === key) {
+    edHoverPlace(el, x, y);
+    return;
+  }
+  el.className = 'eddark edhover';
+  el.innerHTML = `<div class="edhv-hd"><span class="edhv-kind ${sev}">${label}</span>`
+    + `<span class="edhv-pos">第 ${d.line} 行 · 第 ${d.col} 列</span></div>`
+    + `<pre class="edhv-msg">${esc(String(d.message || ''))}</pre>`;
+  el.hidden = false;
+  EDSEM.hov.showing = { kind: 'diag', key: key };
+  edHoverPlace(el, x, y);
+}
+function edHoverShowSem(t, r, x, y, offset) {
+  const el = $('#edHover');
+  if (!el) return;
+  el.className = 'eddark edhover';
+  const head = `<div class="edhv-hd"><span class="edhv-kind">${esc(r.kind || '符号')}</span>`
+    + `<span class="edhv-sig">${esc(r.signature || r.label || '')}</span></div>`;
+  const owner = r.owner ? `<div class="edhv-owner">${esc(r.owner)}</div>` : '';
+  const doc = r.doc ? `<div class="edhv-doc">${esc(r.doc)}</div>` : '';
+  const note = r.classpathNote ? `<div class="edhv-note">classpath：${esc(r.classpathNote)}</div>` : '';
+  el.innerHTML = head + owner + doc + note;
+  el.hidden = false;
+  EDSEM.hov.showing = { kind: 'sem', key: t.path + '|' + (t.rev || 0) + '|' + offset, tab: t.path, rev: t.rev || 0, offset };
+  edHoverPlace(el, x, y);
+}
+function edHoverRun(t, off, x, y) {
+  const rev = t.rev || 0;
+  const key = t.path + '|' + rev + '|' + off;
+  if (!edSemOn(t) || edJavaLexState(t.text, off) !== 'normal') {
+    if (EDSEM.hov.pendingKey === key) EDSEM.hov.pendingKey = '';
+    return;
+  }
+  const my = EDSEM.hov.seq;
+  if (!t.hovCache || t.hovCache.rev !== rev) t.hovCache = { rev: rev, map: new Map() };
+  if (t.hovCache.map.has(off)) {
+    EDSEM.hov.pendingKey = '';
+    edHoverShowSem(t, t.hovCache.map.get(off), x, y, off);
+    return;
+  }
+  jpost('/api/java/hover', { path: t.path, text: t.text, offset: off }, { timeoutMs: 90000 })
+    .then(r => {
+      if (my !== EDSEM.hov.seq) return;
+      if (!ED.tabs.includes(t) || edCur() !== t || !edSemOn(t)) return;
+      if ((t.rev || 0) !== rev) return;
+      if (!r || r.error || !r.found) {
+        if (EDSEM.hov.pendingKey === key) EDSEM.hov.pendingKey = '';
+        return;
+      }
+      if (t.hovCache && t.hovCache.rev === rev) {
+        if (t.hovCache.map.size > 60) t.hovCache.map.clear();
+        t.hovCache.map.set(off, r);
+      }
+      if (!EDSEM.hov.pendingKey || EDSEM.hov.pendingKey === key) {
+        EDSEM.hov.pendingKey = '';
+        edHoverShowSem(t, r, EDSEM.hov.x || x, EDSEM.hov.y || y, off);
+      }
+    }).catch(() => {
+      if (EDSEM.hov.pendingKey === key) EDSEM.hov.pendingKey = '';
+    });
+}
+function edHoverMove(e) {
+  const t = edCur(), v = EDCM.view;
+  if (!edSemOn(t) || !v) { edHoverHide(); return; }
+  if (EDSEM.cmp.open && EDSEM.cmp.visible) { edHoverHide(); return; }
+  const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
+  if (pos == null || pos < 0) { edHoverHide(); return; }
+  const dg = edDiagAt(t, pos);
+  if (dg) {
+    clearTimeout(EDSEM.hov.timer);
+    EDSEM.hov.timer = 0;
+    EDSEM.hov.seq++;
+    EDSEM.hov.pendingKey = '';
+    EDSEM.hov.x = e.clientX; EDSEM.hov.y = e.clientY;
+    edHoverShowDiag(t, dg, e.clientX, e.clientY);
+    return;
+  }
+  const doc = v.state.doc;
+  const at = (i) => i >= 0 && i < doc.length ? doc.sliceString(i, i + 1) : '';
+  let off = pos;
+  if (!edIsIdentChar(at(off)) && edIsIdentChar(at(off - 1))) off--;
+  if (!edIsIdentChar(at(off))) { edHoverHide(); return; }
+  const key = t.path + '|' + (t.rev || 0) + '|' + off;
+  EDSEM.hov.x = e.clientX; EDSEM.hov.y = e.clientY;
+  const show = EDSEM.hov.showing;
+  if (show && show.key === key) return;
+  if (show) edHoverHide();
+  if (EDSEM.hov.pendingKey === key) return;   // 同一个词的请求还在路上 / 定时器还没到，不重复发
+  EDSEM.hov.seq++;
+  clearTimeout(EDSEM.hov.timer);
+  EDSEM.hov.pendingKey = key;
+  EDSEM.hov.timer = setTimeout(() => {
+    EDSEM.hov.timer = 0;
+    const cur = edCur();
+    if (!cur || cur.path !== t.path) return;
+    edHoverRun(cur, off, EDSEM.hov.x, EDSEM.hov.y);
+  }, 330);
+}
+
+/* ---------- 与编辑器生命周期挂钩（由 edCmShow/edCmDestroy/edCmDoc/edCmCursor 调用） ---------- */
+function edSemInvalidate(t) {
+  if (!t) return;
+  t.jlint = null;
+  t.jlintSeq = (t.jlintSeq || 0) + 1;
+  t.rev = (t.rev || 0) + 1;
+  t.hovCache = null;
+}
+function edSemOnShow(t, switched) {
+  const pathChanged = EDSEM.tab !== t.path;
+  if (pathChanged) {
+    EDSEM.tab = t.path;
+    edCmpHide();
+    edHoverHide();
+    edLintPopHide();
+    edLintCancelPending();
+  } else if (switched) {
+    edCmpHide();
+    edHoverHide();
+  }
+  if (t.jlint && t.jlint.text && t.jlint.text !== t.text) {
+    t.jlint = null;
+    t.jlintSeq = (t.jlintSeq || 0) + 1;
+  }
+  if (!edSemOn(t)) { edLintPaintOff(); edDiagClear(); return; }
+  edLintPaint(t);
+  edSemScheduleDiag();
+  if (!t.jlint) {
+    edLintSoon(t, 140, true);   // 首次打开/重载：全量暖一次，打开就能看到整份文件的真实诊断
+  } else if (t.jlint.r && !t.jlint.r.skipped && (t.jlint.r.deferredCount || 0) > 0) {
+    // 切回这一页时把上次自动检查暂缓的那几条按全量补出来
+    edLintSoon(t, 260, true);
+  }
+}
+function edSemOnHide() {
+  edLintCancelPending();
+  edCmpHide();
+  edHoverHide();
+  edLintPopHide();
+  edDiagClear();
+  edLintPaintOff();
+  EDSEM.tab = '';
+}
+function edSemPaint(t) {
+  if (!edSemOn(t)) {
+    if (EDSEM.tab && (!t || EDSEM.tab !== t.path)) {
+      EDSEM.tab = '';
+      edLintCancelPending();
+    }
+    edCmpHide();
+    edHoverHide();
+    edLintPopHide();
+    edDiagClear();
+    edLintPaintOff();
+    return;
+  }
+  edLintPaint(t);
+  edSemScheduleDiag();
+}
+function edSemOnState(t) {
+  if (t && t.jlint && t.jlint.r && t.jlint.text === t.text) edSemScheduleDiag();
+}
+function edSemOnDoc(t, prev, st) {
+  if (!edSemOn(t)) { edHoverHide(); return; }
+  edHoverHide();
+  edCmpOnDoc(t, prev, st);
+  if (t.jlint && t.jlint.r && t.jlint.text !== t.text) edDiagClear();
+  edLintSoon(t, 700, false);
+}
+function edSemOnCursor(t, st) {
+  if (!edSemOn(t)) { edHoverHide(); return; }
+  const c = EDSEM.cmp;
+  if (c.loading && st.selection.main.head !== c.loadingHead) {
+    // 光标在请求途中被挪走了（不是连续打字）：作废这次补全
+    EDSEM.cmpSeq++;
+    c.loading = false; c.loadingHead = -1;
+  }
+  if (c.open && !c.loading) {
+    if (c.noteOnly) {
+      edCmpHide();
+    } else if (!c.visible) {
+      if (st.selection.main.head !== c.head) edCmpHide();
+    } else if (st.selection.main.head !== c.head) {
+      edCmpHide();
+    }
+  }
+  edHoverHide();
+  const j = t.jlint;
+  if (j && j.r && !j.r.skipped && j.text === t.text && (j.r.deferredCount || 0) > 0) {
+    // 光标挪开：上次自动检查暂缓的当前行/下一行按全量补出来（别让用户点着错行却看不到它）
+    const line = st.doc.lineAt(st.selection.main.head).number;
+    if (line !== j.caretLine) edLintSoon(t, 340, true);
+  }
+}
+function edSemOnSave(t) {
+  if (!t || !edJavaPath(t.path)) return;
+  if (edCur() === t && edSemOn(t)) edLintSoon(t, 60, true);
+}
+function edSemOnModalHide() {
+  edCmpHide();
+  edHoverHide();
+  edLintPopHide();
+}
+
+/* ---------- 语义层的 DOM 事件绑定（只绑一次；不存在也不报错） ---------- */
+(function edSemBind() {
+  const wrap = $('#edWrap');
+  if (wrap) {
+    const onText = (el) => !!el && (el.id === 'edText' || (el.closest && !!el.closest('.cm-content')));
+    wrap.addEventListener('mousemove', (e) => {
+      if (e.ctrlKey || e.metaKey) { edHoverHide(); return; }   // 让位给 Ctrl+悬停找定义
+      if (!onText(e.target)) { edHoverHide(); return; }
+      edHoverMove(e);
+    });
+    wrap.addEventListener('mouseleave', () => edHoverHide());
+    wrap.addEventListener('scroll', () => {
+      edHoverHide();
+      edSemScheduleDiag();
+      const c = EDSEM.cmp;
+      if (c.open && c.visible) edCmpPlaceAt(c.head >= 0 ? c.head : c.dot);
+    }, true);
+    wrap.addEventListener('wheel', () => {
+      edHoverHide();
+      if (EDSEM.cmp.open) edCmpHide();
+    }, { passive: true });
+  }
+  addEventListener('resize', () => {
+    edSemScheduleDiag();
+    if (EDSEM.lintOpen) edLintPopPlace();
+  });
+  addEventListener('blur', () => edHoverHide());
+
+  const lintBtn = $('#edLint'), lintSt = $('#edLintSt'), lintList = $('#edLintList');
+  if (lintBtn) lintBtn.onclick = () => {
+    const t = edCur();
+    if (!t || !edSemOn(t)) return;
+    edLintPopShow(t, lintBtn);
+    edLintRun(t, { full: true, force: true });
+  };
+  if (lintSt) lintSt.onclick = () => {
+    const t = edCur();
+    if (!t || !edSemOn(t)) return;
+    if (EDSEM.lintOpen) { edLintPopHide(); return; }
+    edLintPopShow(t, lintSt);
+    if (!t.jlint || t.jlint.err) edLintRun(t, { full: true, force: true });
+  };
+  if ($('#edLintRe')) $('#edLintRe').onclick = () => {
+    const t = edCur();
+    if (t && edSemOn(t)) edLintRun(t, { full: true, force: true });
+  };
+  if ($('#edLintClose')) $('#edLintClose').onclick = edLintPopHide;
+  if (lintList) lintList.addEventListener('click', (e) => {
+    const row = e.target.closest && e.target.closest('.edlint-row');
+    if (!row) return;
+    const t = edCur();
+    if (!t || !edSemOn(t)) return;
+    const line = Number(row.dataset.l) || 1, col = Number(row.dataset.c) || 1;
+    edLintPopHide();
+    edSemJump(t, line, col);
+  });
+
+  const cmpEl = $('#edCmp');
+  if (cmpEl) {
+    cmpEl.addEventListener('mousedown', (e) => {
+      if (e.target.closest && e.target.closest('.edcmp-item')) e.preventDefault();  // 保住编辑器焦点
+    });
+    cmpEl.addEventListener('click', (e) => {
+      const row = e.target.closest && e.target.closest('.edcmp-item');
+      if (!row) return;
+      const c = EDSEM.cmp;
+      const i = Number(row.dataset.i);
+      if (!c.open || c.noteOnly || !Number.isInteger(i) || i < 0 || i >= c.view.length) return;
+      c.sel = i;
+      const t = edCur();
+      if (t) edCmpAccept(t);
+    });
+    cmpEl.addEventListener('mousemove', (e) => {
+      const row = e.target.closest && e.target.closest('.edcmp-item');
+      if (!row) return;
+      const c = EDSEM.cmp;
+      const i = Number(row.dataset.i);
+      if (!c.open || c.noteOnly || !Number.isInteger(i) || i === c.sel) return;
+      if (i >= 0 && i < c.view.length && i < 120) {
+        c.sel = i;
+        cmpEl.querySelectorAll('.edcmp-item.on').forEach(x => x.classList.remove('on'));
+        row.classList.add('on');
+      }
+    });
+  }
+
+  document.addEventListener('mousedown', (e) => {
+    const c = EDSEM.cmp;
+    if (!c.open) return;
+    const tg = e.target;
+    if (tg && tg.closest && (tg.closest('#edCmp') || tg.closest('#edLintPop'))) return;
+    edCmpHide();
+  }, true);
+
+  document.addEventListener('keydown', (e) => {
+    const c = EDSEM.cmp;
+    if (c.open) {
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        edCmpHide();
+        return;
+      }
+      const inEd = !!(e.target && e.target.closest && e.target.closest('#edCm'));
+      if (inEd && !c.noteOnly && c.visible && c.view.length) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); edCmpMove(edCur(), 1); return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); edCmpMove(edCur(), -1); return; }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault(); e.stopPropagation();
+          const t = edCur();
+          if (t) edCmpAccept(t);
+          return;
+        }
+      } else if (inEd && e.key === 'Enter' && !c.noteOnly && !c.visible) {
+        edCmpHide();   // 没有匹配项时把残留状态清掉，让回车照常换行
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === 'Space' || e.key === ' ')) {
+      const tg = e.target;
+      if (!tg || !tg.closest || !tg.closest('#edCm')) return;
+      const t = edCur();
+      if (!t || !edSemOn(t)) return;
+      e.preventDefault(); e.stopPropagation();
+      edCmpRequest(t, { manual: true });
+      return;
+    }
+    if (e.key === 'Escape' && EDSEM.lintOpen) {
+      e.preventDefault(); e.stopPropagation();
+      edLintPopHide();
+    }
+  }, true);
+})();
+
 function edCmDestroy() {
   edScrollRestoreCancel();
   edChgStop();
+  edSemOnHide();
   if (EDCM.view) { try { EDCM.view.destroy(); } catch (e) { /* 已经卸掉 */ } }
   EDCM.view = null; EDCM.tab = ''; EDCM.lang = '';
   const host = $('#edCm');
@@ -7898,6 +8948,7 @@ function edCmShow(t) {
     switched = true;
   }
   EDCM.lang = t.cmLang || '';
+  edSemOnShow(t, switched);   // Java 语义层：切页收起浮层、按这页缓存的 lint 结果重画，首次打开暖一次全量检查
   edFoldSync();          // 视图是这一句之后才真正存在的：折叠与两枚显示开关的可用态要在这里补一次
   edChgWatch();          // 底色按当前页补一次（切页 setState 后行元素是新的）
   edChgFoot(t);
@@ -7914,6 +8965,7 @@ function edCmShow(t) {
 }
 
 function edCmHide() {
+  edSemOnHide();
   const host = $('#edCm');
   if (host) host.hidden = true;
   const ta = $('#edText'), gut = $('#edGut');
@@ -7927,18 +8979,22 @@ function edCmState(st) {
   // 折叠、换行、空格这些都不算 docChanged，但一样会生出新的 State：这一页必须跟着换到最新那一份，
   // 否则切走再切回来会拿旧 State 把刚折好的方法与刚选的显示档整个顶掉。
   t.cmState = st;
+  edSemOnState(t);
 }
 
 function edCmDoc(st) {
   const t = edCur();
   if (!t || EDCM.tab !== t.path) return;
+  const prev = t.text;
   // 每一次事务都会生出新的 State：这一页记着的必须是「最新那一份」，
   // 否则下一次重画会拿旧 State 把用户刚敲的字整段盖回去（撤销历史也会一起退回）。
   t.cmState = st;
   t.text = st.doc.toString();
+  t.rev = (t.rev || 0) + 1;
   fileCtx.text = t.text;
   edDirtySoon();
   edChgMarkStale();   // 正文一动，未提交改动的行号就可能挪位：底色压暗，保存后重问校准
+  edSemOnDoc(t, prev, st);   // Java 语义层：点号触发补全 / 旧诊断失效 / 防抖自动重查
 }
 
 function edCmCursor(st) {
@@ -7947,6 +9003,7 @@ function edCmCursor(st) {
   t.cmState = st;
   const head = st.selection.main.head, ln = st.doc.lineAt(head);
   $('#edPos').textContent = `第 ${ln.number} 行 · 第 ${head - ln.from + 1} 列`;
+  edSemOnCursor(t, st);   // 游标挪开时补查暂缓诊断 / 收起补全与悬停浮层
 }
 
 /* ---------- 未提交改动底色（第七十五批，用户点单） ----------
@@ -8265,6 +9322,7 @@ async function edTreeLoad(force, fresh) {
  * 不阻塞打开文件这一件事：这一趟发出去就不等，回来才换。
  */
 function edTreeEnter() {
+  if (EDFLAT.on) edFlatEnter();
   const box = $('#edTree');
   const same = EDT.root === gsDir() && box && box.children.length;
   if (same && EDT.at && Date.now() - EDT.at <= FS_FRESH_MS) { edTreeLoad(); return; }
@@ -8282,15 +9340,87 @@ function edTreeFollowWs() {
   EDT.reopen = [];
   if ($('#edTreeQ')) $('#edTreeQ').value = '';
   edTreeLoad(true);
+  if (EDFLAT.on) { EDFLAT.data = null; EDFLAT.at = 0; EDFLAT.dir = ''; edFlatLoad(true); }
 }
 
 /* 左栏那一枚「重读」：把这一棵树按此刻盘上的样子重画一遍（只读，一个文件都不动）。
    自动那几路都有口子接着（平台动盘走 fsInvalidate、一轮结束走 fsInvalidate、超过 FS_FRESH_MS 走 edTreeEnter），
    这一枚是给「我刚在 IDE 里删了个文件夹，现在就要看到」的：带 fresh=1，后端那份整仓状态快照也一起重问。 */
 $('#edTreeReload').onclick = () => {
+  if (EDFLAT.on) { edFlatLoad(true); return; }
   EDT.reopen = treeOpenList($('#edTree'));
   fsInvalidate(true);
 };
+
+/* ---------- 编辑器左栏的「改动清单」档 ----------
+   左栏同一块地方在目录树与改动清单之间切换（头部一排图标里的 #edTreeFlat）。
+   清单复用 fsFlatHtml，组键带 ed: 前缀，与抽屉那份互不覆盖；勾选复用同一份 fsSel，
+   所以抽屉里勾的、在左栏也看得见；头部那三枚 VCS 图标也直接吃这份勾选。
+   清单里的行点击与「推送…／取消 commit」等动作都走 document 委托，不在 #edTree 里也认。 */
+function edFlatEnter() {
+  if (!EDFLAT.on) return;
+  const same = EDFLAT.dir === (gsDir() || '') && EDFLAT.data;
+  if (same && EDFLAT.at && Date.now() - EDFLAT.at <= FS_FRESH_MS) { edFlatLoad(); return; }
+  edFlatLoad(true);
+}
+function edFlatPaint() {
+  const box = $('#edFlat');
+  if (!box || !EDFLAT.data) return;
+  box.innerHTML = fsFlatHtml(EDFLAT.data, 'ed:');
+  fsApplySel(box);
+}
+async function edFlatLoad(fresh) {
+  const box = $('#edFlat');
+  if (!box) return;
+  const dir = gsDir() || '';
+  const sameDir = EDFLAT.dir === dir;
+  if (!sameDir) {
+    if (EDFLAT.dir) { fsSel.clear(); fsSt.clear(); fsSyncBar(); }
+    EDFLAT.data = null; EDFLAT.at = 0; EDFLAT.dir = dir;
+  }
+  const seq = ++EDFLAT.seq;
+  if (!dir) {
+    box.innerHTML = '<div class="muted">还没选工作区：先在主页面选一个目录，这里就按版本状态列出它有哪些没提交的改动。</div>';
+    return;
+  }
+  if (EDFLAT.data && sameDir && !fresh) edFlatPaint();
+  else if (!EDFLAT.data) box.innerHTML = '<div class="muted">正在问各个仓库的状态（一个仓库一条 status 命令，不读文件正文）…</div>';
+  let r;
+  try { r = await jget('/api/fs/changes?path=' + encodeURIComponent(dir) + (fresh ? '&fresh=1' : '')); }
+  catch (e) {
+    if (seq !== EDFLAT.seq) return;
+    box.innerHTML = '<div class="err">读改动清单失败：' + esc((e && e.message) || e) + '</div>';
+    return;
+  }
+  if (seq !== EDFLAT.seq) return;
+  if (!r || r.error) {
+    box.innerHTML = '<div class="err">' + esc((r && r.error) || '后端没给原因') + '</div>';
+    return;
+  }
+  EDFLAT.data = r; EDFLAT.dir = dir; EDFLAT.at = Date.now();
+  edFlatPaint();
+}
+function edFlatSet(on, fresh) {
+  EDFLAT.on = !!on;
+  const box = $('#edFlat'), tree = $('#edTree'), q = $('#edTreeQ');
+  const lb = document.querySelector('#fileModal .edside .legendbar'), la = $('#edLegendActs');
+  if (box) box.hidden = !EDFLAT.on;
+  if (tree) tree.hidden = EDFLAT.on;
+  if (q) q.hidden = EDFLAT.on;
+  if (lb) lb.hidden = EDFLAT.on;
+  if (la && EDFLAT.on) la.hidden = true;
+  const b = $('#edTreeFlat');
+  if (b) {
+    b.classList.toggle('on', EDFLAT.on);
+    b.setAttribute('aria-pressed', EDFLAT.on ? 'true' : 'false');
+  }
+  if (EDFLAT.on) edFlatLoad(!!fresh);
+  else if (fresh) edTreeLoad(true, true);
+}
+$('#edTreeFlat').onclick = () => edFlatSet(!EDFLAT.on);
+$('#edVcsAdd').onclick = () => openCommit('fs', '');
+$('#edVcsCommit').onclick = () => openCommit('fs', '');
+$('#edVcsDel').onclick = () => openDelUntracked(Array.from(fsSel.values()));
 
 /* ---------- 编辑器左栏的收起/摊开（第六十四批，用户点单） ----------
    目录树这栏收起来后正文占满整行；状态记在浏览器本地，下次打开还是上一次的样子。
@@ -8839,6 +9969,7 @@ async function edLoad(t) {
   t.diskNote = ''; t.diskCheck = false;   // 这一页重新读盘了，「盘上又被动过」那一问就此了结
   // 重新读盘＝换了一份正文：CM 那一份状态（含撤销历史）跟着作废，下一次画的时候按新正文重建
   t.cmState = null; t.cmLang = '';
+  edSemInvalidate(t);   // 语义层缓存（诊断/悬停）一起作废，回来时按新正文重查
   edPaint();
   let r;
   try { r = await jget('/api/fs/read?path=' + encodeURIComponent(t.path)); }
@@ -8886,6 +10017,7 @@ async function edLoad(t) {
       : (t.md ? 'md' : (t.tbl ? 'tbl' : 'edit'));
     fileCtx.rendered = t.view === 'md';
   }
+  edSemInvalidate(t);   // 新正文到了：语义层（诊断/悬停缓存与在途请求）整套作废，重画时按新正文重查
   if (ED.active === t.path) edPaint();
 }
 
@@ -9087,9 +10219,28 @@ function edPaint() {
     edPathPaint(null);
     fileCtx.path = ''; fileCtx.text = ''; fileCtx.md = false;
     wrap.hidden = true; body.hidden = false;
-    body.innerHTML = '<div class="muted">没有打开的文件。</div>';
+    // 空态（用户点名：窗口可以在没有任何文件时打开，也能自己再去开文件）：
+    // 不再只给一行「没有打开的文件」，而是摆明当前工作区，并给「显示目录树并搜索」与「最近关闭」两个入口。
+    const wd = gsDir() || '';
+    body.innerHTML = `<div class="edempty">
+      <div class="edempty-hd">还没有打开文件</div>
+      <div class="edempty-tip">在左边目录树里双击文件就能打开；也可以按文件名搜一整个工作区。关闭最后一个标签不会关掉这扇窗口，要关闭请点右上角的 ✕。</div>
+      <div class="edempty-acts">
+        <button type="button" class="primary mini" data-ed-empty="tree">显示目录树并搜索文件</button>
+        <button type="button" class="ghost mini" data-ed-empty="recent">最近关闭…</button>
+      </div>
+      <div class="edempty-ws">${wd ? '当前工作区：' + esc(wd) : '还没有选择工作区：先在主页面选一个工作区，再回来打开文件'}</div>
+    </div>`;
+    body.querySelectorAll('[data-ed-empty]').forEach(b => {
+      b.onclick = (ev) => {
+        const what = b.dataset.edEmpty;
+        if (what === 'tree') edEmptyTree();
+        else if (what === 'recent') edRecentMenu(ev.clientX, ev.clientY);
+      };
+    });
     note.hidden = true;
     edFoot(null);
+    edSemPaint(null);
     return;
   }
   fileCtx.path = t.path;
@@ -9151,6 +10302,7 @@ function edPaint() {
     }
   }
   edFoot(t);
+  edSemPaint(t);
   edFindScan(false);
   edRepOnRepaint();
 }
@@ -10442,6 +11594,7 @@ async function edSave(saveAsPath) {
     edChgLoad(t, true);   // 盘上这一份刚变过：未提交改动的底色按新盘重问（保存正是「过时→校准」的节点）
     if (active) edPaint();
     else edPaintTabs();   // 保存期间切走了：这个后台页签的脏点也要按已保存正文重画
+    edSemOnSave(t);       // 保存成功：按盘上这份正文全量复查一遍语义（排在 edPaint 之后，别被切页的暂缓检查盖掉）
   } finally {
     if (ED.tabs.includes(t) && t.saveSeq === my) {
       t.saving = false;
@@ -10470,6 +11623,7 @@ $('#edByte').onclick = async () => {
     decompiled: true, engine: r.engine || '', engineNote: r.engineNote || '' };
   t.note = r.note || '';
   t.cmState = null; t.cmLang = '';      // 正文换了：CM 状态（撤销历史/着色）作废重建
+  edSemInvalidate(t);
   edPaint();
 };
 // 内核开关：恒显当前档；CM6 加载失败时点一下是重试（正文与保存始终按同一份 t.text 走）
@@ -10514,7 +11668,9 @@ function edCloseMany(paths, keep) {
     if (nt) nt.restore = true;
   }
   edMemSave();
-  if (!ED.tabs.length) { edCmDestroy(); hideModal($('#fileModal')); return; }
+  // 关到一页不剩也不关窗（用户点名）：窗口留在原地显示空态，左栏目录树还能点开别的文件；
+  // 要关整扇窗口走右上角的 ✕（#fileClose）。
+  if (!ED.tabs.length) { edCmDestroy(); edPaint(); return; }
   edPaint();
 }
 /** 标签页右键：按屏上从左到右那一排算「左边 / 右边 / 其它」（ED.tabs 的渲染顺序就是数组顺序）。
@@ -10557,7 +11713,8 @@ function edClose(p) {
     if (nt) nt.restore = true;
   }
   edMemSave();
-  if (!ED.tabs.length) { edCmDestroy(); hideModal($('#fileModal')); return; }
+  // 最后一页关掉后窗口照样留着（用户点名：要关闭整扇窗请点右上角 ✕）。
+  if (!ED.tabs.length) { edCmDestroy(); edPaint(); return; }
   edPaint();
 }
 /* 最近关闭的标签页（第六十五批，借鉴清单）：关掉的文件记一条（最多 20 条），头部那枚「⟲」点开
@@ -10570,13 +11727,24 @@ function edRecentPush(p) {
   ED_RECENT.unshift(p);
   if (ED_RECENT.length > 20) ED_RECENT.length = 20;
 }
-$('#edRecent').onclick = (e) => {
+function edRecentMenu(x, y) {
   if (!ED_RECENT.length) { edFoldSay('还没有关过的标签页。关掉的文件会记在这里，点一下就重新打开。'); return; }
   ctxMenuShow(ED_RECENT.map(p => ({
     label: baseName(p), title: p,
     run: () => { const i = ED_RECENT.indexOf(p); if (i >= 0) ED_RECENT.splice(i, 1); edOpen(p, 0); },
-  })), e.clientX, e.clientY, { dark: true });
-};
+  })), x, y, { dark: true });
+}
+$('#edRecent').onclick = (e) => edRecentMenu(e.clientX, e.clientY);
+/** 空态里的「显示目录树并搜索文件」：左栏被收起时先摊开（本地偏好一起清掉），
+ *  再把焦点放进「按文件名找」那个框——点这一下就是想直接挑文件。 */
+function edEmptyTree() {
+  if (EDFLAT.on) edFlatSet(false);
+  edSideTreeApply(false);
+  try { localStorage.setItem(ED_SIDE_KEY, ''); } catch { }
+  edTreeEnter();
+  const q = $('#edTreeQ');
+  if (q) { try { q.focus(); q.select(); } catch (e) { /* 拿不到焦点不算坏 */ } }
+}
 /** 把这一批标签页整批丢掉（盘上不动）；有没保存的改动先问一句，用户点取消就什么都不做。
  *  收起弹屏＝这一批看完了：再打开文件不该先看见上一个工作区的那几页（用户点名的口径）。 */
 function edDropAll(ask) {
@@ -10973,13 +12141,27 @@ function edSetMode(side) {
   if (edFullIsOn()) edFullSet(false);   // 全屏里点摆放按钮：先退出全屏，再套用新的摆放
   edModeApply();
 }
-/** 从「收起」还原：收起只是藏起来，标签页、光标、滚动位置都在；按当前摆放方式原样还原。 */
+/** 从「收起」还原：收起只是藏起来，标签页、光标、滚动位置都在；按当前摆放方式原样还原。
+ *  没有任何标签页时也能还原（用户点名：Alt+E 在任意菜单都能打开编辑框，打开后自己再去开文件）。 */
 function edRestore() {
-  if (!ED.tabs.length) return false;
   EDOCK.min = false;
   showModal($('#fileModal'));
   edModeApply();
   edDockPaint();
+  const er = $('#edRecent'); if (er) er.hidden = false;
+  if (!ED.tabs.length) {
+    edResSessPaint();
+    edSideApply(EDSIDE.w, false);
+    edTreeEnter();
+    edPaint();
+    // 左栏没被收起就把焦点直接放进「按文件名找」，空窗口打开就能敲字挑文件
+    const bodyEl = document.querySelector('#fileModal .edbody');
+    if (bodyEl && !bodyEl.classList.contains('ednoside')) {
+      const q = $('#edTreeQ');
+      if (q) { try { q.focus(); } catch (e) { /* 拿不到焦点不算坏 */ } }
+    }
+    return true;
+  }
   if (edCMOn() && EDCM.view) { try { EDCM.view.focus(); } catch (e) { /* 抢不到焦点不算坏 */ } }
   return true;
 }
@@ -11157,12 +12339,12 @@ addEventListener('resize', () => {
   edFloatBox(edFloatClamp(edFloatRead()));
 });
 
-/** 收起后的入口：贴在右边缘的竖条（B 方案一键显隐）。只在「用户主动收起、且这批标签页还在、
-    且窗口确实藏着」时露出来。三档信息全恒显（还开着几页、有没有没保存的用状态色），
-    点竖条或按 Alt+E 原位展开，× 才是真放下这一批（有没保存的先问一句）。 */
+/** 收起后的入口：贴在右边缘的竖条（B 方案一键显隐）。用户主动收起、且窗口确实藏着就露出来——
+    零页也照样露（空窗口收起后同样能用 Alt+E 或点竖条还原）。三档信息全恒显
+    （还开着几页、有没有没保存的用状态色），点竖条或按 Alt+E 原位展开，× 才是真放下这一批（有没保存的先问一句）。 */
 function edDockPaint() {
   const d = $('#edDock'), edge = $('#edEdge');
-  const show = EDOCK.min && ED.tabs.length > 0 && $('#fileModal').hidden;
+  const show = EDOCK.min && $('#fileModal').hidden;
   // 收起后的入口统一收到右边缘竖条：旧右下角胶囊不再同时显示，避免两个入口各报一套状态。
   // （DOM 与字段照旧保留并同步，还原/关闭/计数能力一条没少，只是搬到了竖条上。）
   if (d) d.hidden = true;
@@ -11180,11 +12362,13 @@ function edDockPaint() {
   if (en) en.textContent = ED.tabs.length + ' 页';
   if (edd) { edd.className = 'ededge-d' + (n ? ' dirty' : ''); edd.textContent = n ? `有 ${n} 页没保存` : '未改动'; }
   if (back) back.title = (t ? t.name + ' · ' : '')
-    + `编辑器已收起（共 ${ED.tabs.length} 页${n ? '，有 ' + n + ' 页没保存' : '，未改动'}）。点这里或按 Alt+E 原位展开；标签页、光标、滚动位置都还在。`;
+    + (ED.tabs.length
+      ? `编辑器已收起（共 ${ED.tabs.length} 页${n ? '，有 ' + n + ' 页没保存' : '，未改动'}）。点这里或按 Alt+E 原位展开；标签页、光标、滚动位置都还在。`
+      : '编辑器已收起（还没打开文件）。点这里或按 Alt+E 原位展开，再挑文件打开。');
 }
-/** 收进角落：只藏这一层，标签页／正文／光标／折叠／滚到哪儿一律不动（也不写盘）。 */
+/** 收进角落：只藏这一层，标签页／正文／光标／折叠／滚到哪儿一律不动（也不写盘）。
+ *  零页也照样收成竖条，展开回来还是那个空窗口（以前零页时直接藏掉窗口，Alt+E 就再也打不开了）。 */
 function edMinimize() {
-  if (!ED.tabs.length) { hideModal($('#fileModal')); return; }
   EDOCK.min = true;
   hideModal($('#fileModal'));   // 里面那句钩子会顺手把「带代码发任务」面板一起收掉、摘掉分屏边距
 }
@@ -11254,20 +12438,16 @@ $('#edModeFloat').onclick = () => edSetMode('float');
   });
 })();
 // Alt+E 一键显隐：开着就收起（成右边缘竖条），收起就原位展开；别抢 Ctrl+Alt+E（带代码发任务）等组合键。
+// 没有任何打开的文件时也能用（用户点名：任意菜单按 Alt+E 都能打开编辑框，打开后自己去挑文件）。
 window.addEventListener('keydown', (e) => {
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
   const k = String(e.key || '').toLowerCase();
   if (e.code !== 'KeyE' && k !== 'e' && k !== 'é') return;   // macOS 上 Alt+E 可能出组合符，code 兜底
   const m = $('#fileModal');
   if (!m) return;
-  if (!m.hidden) {
-    if (!ED.tabs.length) return;
-    e.preventDefault();
-    edMinimize();
-  } else if (ED.tabs.length) {
-    e.preventDefault();
-    edRestore();
-  }
+  e.preventDefault();
+  if (!m.hidden) edMinimize();
+  else edRestore();
 });
 
 /* ---------- 带着这段代码发任务 ----------
@@ -17032,6 +18212,8 @@ document.addEventListener('keydown', (e) => {
     if (!$('#edAskPop').hidden) { edAskHide(); return; }
     if (!$('#edUse').hidden) { edUseHide(); return; }
     if (!$('#edDef').hidden) { edDefHide(); return; }
+    if (EDSEM.lintOpen) { edLintPopHide(); return; }
+    edHoverHide();
     if (!$('#gsScopePop').hidden) { gsScopeHide(); return; }
     if (!$('#gsDrop').hidden) { gsDropHide(); return; }
     closeTopModal();

@@ -58,7 +58,7 @@ import java.util.concurrent.TimeUnit;
 public final class ModelCatalog {
     private static final Logger log = LoggerFactory.getLogger(ModelCatalog.class);
     /** 落盘缓存的文件版本号：口径变了就整体作废重读，不试图兼容旧结构。 */
-    private static final int DISK_VERSION = 1;
+    private static final int DISK_VERSION = 3;   // v3：qoder-cli 名单口径改为「静态原生名单兜底 + 两条自定义模型登记放行」，旧盘缓存整体作废
 
     /**
      * usable=false＝这条只用来「让你看得见」，不能点名下发：它是在 Qoder 桌面版里配的自定义模型，
@@ -147,6 +147,8 @@ public final class ModelCatalog {
     /** 桌面版自定义模型名单（60 秒缓存）：那份 settings.json 是 Qoder 自己在写的，不宜每次点下拉就读盘。 */
     private volatile CustomModels customCache = new CustomModels(List.of(), "");
     private volatile Long customCacheAt;
+    /** 上一份自定义名单是按哪份放行名单算的：config/agents.yaml 的 customModels 一改就重算，不等 60 秒。 */
+    private volatile String customCacheKey = "";
 
     public ModelCatalog(Config cfg) { this.cfg = cfg; }
 
@@ -294,6 +296,16 @@ public final class ModelCatalog {
                 + (p.kind() == Kind.ACP ? "（要和它握手一次，约 5~25 秒）" : "（要起一次它的列模型命令）")
                 + "；下面先给 config/agents.yaml 里登记的名单，读回来会自动换上。"
             : "该通道没有配置 modelArgs（怎么把模型传给它的 CLI 参数），所以不能按任务指定模型；用它自己的默认模型。";
+        // Qoder 的自定义模型来自本地 settings.json，不必等后台探测回来：首屏就跟原生名单一起摆出来
+        if (isQoder(p)) {
+            CustomModels cm = customProviders(p);
+            if (!cm.list().isEmpty()) {
+                List<Model> out = new ArrayList<>(configured);
+                out.addAll(cm.list());
+                configured = List.copyOf(out);
+                why += " " + cm.note();
+            }
+        }
         return new Catalog(p.id(), selectable, "none", configured, why, null, 0, false, queued);
     }
 
@@ -317,7 +329,16 @@ public final class ModelCatalog {
      */
     private List<Model> configured(AgentProfile p) {
         List<Model> out = new ArrayList<>();
-        for (String m : p.models()) out.add(new Model(m, m, p.costTier(), "来自 config/agents.yaml 的 models 名单"));
+        Map<String, String> labels = p.modelLabels() == null ? Map.of() : p.modelLabels();
+        for (String m : p.models()) {
+            String label = labels.get(m);
+            if (label != null && !label.isBlank()) {
+                out.add(new Model(m, label, p.costTier(),
+                    "来自 config/agents.yaml 的 models/modelLabels 名单（传给 CLI 的键：" + m + "）"));
+            } else {
+                out.add(new Model(m, m, p.costTier(), "来自 config/agents.yaml 的 models 名单"));
+            }
+        }
         return out;
     }
 
@@ -353,7 +374,7 @@ public final class ModelCatalog {
         }
         // 「我在 Qoder 里配的自定义模型」这一问：只有 Qoder 自家的 CLI 该显示这份，
         // 挂到 Claude Code 那种通道上就是把别人家的配置冒充成它的支持，所以按命令名认一家。
-        boolean qoder = p.command() != null && p.command().toLowerCase().contains("qodercli");
+        boolean qoder = isQoder(p);
         Catalog base;
         boolean failed = false;   // 这一轮现场探测没回来（≠ 它自报零候选）
         if (p.modelProbe().isEmpty()) {
@@ -396,7 +417,7 @@ public final class ModelCatalog {
             }
         }
         if (qoder) {
-            CustomModels cm = customProviders();
+            CustomModels cm = customProviders(p);
             if (!cm.list().isEmpty()) {
                 List<Model> out = new ArrayList<>(base.models());
                 out.addAll(cm.list());
@@ -405,6 +426,11 @@ public final class ModelCatalog {
             }
         }
         return new Read(stamp(base, now), failed);
+    }
+
+    /** 按命令名认 Qoder CLI（自定义 provider 名单只该挂到它身上）。 */
+    private static boolean isQoder(AgentProfile p) {
+        return p.command() != null && p.command().toLowerCase().contains("qodercli");
     }
 
     /** 统一给读出来的名单盖时间戳（新记录的 Catalog 一律由这里落地，界面才认得出"读于几分钟前"）。 */
@@ -620,9 +646,10 @@ public final class ModelCatalog {
      * 绝不遍历整个对象，也绝不把 baseUrl 原文带出去（地址的 query 里也可能挂 token）。
      * 拿到多少报多少；文件不在/读不动就返回空名单＋一句原因，不编模型名。
      */
-    private CustomModels customProviders() {
+    private CustomModels customProviders(AgentProfile p) {
         long now = System.currentTimeMillis();
-        if (customCacheAt != null && now - customCacheAt < 60_000) return customCache;
+        String allowKey = p.customModels() == null ? "" : String.join("\u0001", p.customModels());
+        if (customCacheAt != null && now - customCacheAt < 60_000 && allowKey.equals(customCacheKey)) return customCache;
         CustomModels cm;
         Path f = qoderSettings();
         if (f == null) {
@@ -647,23 +674,31 @@ public final class ModelCatalog {
                         String def = pv.path("model").asText("");
                         if (!def.isBlank() && !names.contains(def)) names.add(def);
                         for (String id : names) {
-                            out.add(new Model(id, id + "（Qoder 里配的）", "自定义",
-                                "读自 " + f + " 的 providers." + en.getKey()
-                                    + (type.isBlank() ? "" : "（" + type + "）")
-                                    + (host.isEmpty() ? "" : " · 指向 " + host)
-                                    + "。名字能看见但不能点名：实测 qodercli 无头模式 -m 只认它自带名单"
-                                    + "（--list-models 与 -m 的报错名单里都没有自定义模型），要用它请走 hub 的网关/平台执行器通道。",
-                                false));
+                            boolean allowed = p.customModelAllowed(id);
+                            String where = "读自 " + f + " 的 providers." + en.getKey()
+                                + (type.isBlank() ? "" : "（" + type + "）")
+                                + (host.isEmpty() ? "" : " · 指向 " + host);
+                            String why = allowed
+                                ? where + "。已在 config/agents.yaml 的 customModels 里登记放行"
+                                    + "（实测 qodercli 无头模式 -m " + id + " 可用），选中后按 modelArgs 传 -m " + id + "。"
+                                : where + "。可见但不能点名：没登记到 config/agents.yaml 的 "
+                                    + p.id() + ".customModels（没实测确认过这个名字，放开只会让任务失败）。"
+                                    + "先实测 qodercli 无头模式 -m " + id + " 可用，再把名字登记到 customModels 放行。";
+                            out.add(new Model(id, id + (allowed ? "（Qoder 里配的 · 已登记）" : "（Qoder 里配的）"),
+                                "自定义", why, allowed));
                         }
                     }
                 }
             } catch (Exception e) {
                 log.info("读取 Qoder 自定义模型名单失败（只影响这一栏显示）：{}", e.toString());
             }
-            cm = new CustomModels(List.copyOf(out),
-                out.isEmpty() ? "" : "另外附了 " + out.size() + " 条你在 Qoder 桌面版里配的自定义模型（灰色、不可选）：这一家 CLI 不认它们。");
+            int allowedCount = (int) out.stream().filter(Model::usable).count();
+            String note = out.isEmpty() ? "" : "另外附了 " + out.size() + " 条你在 Qoder 桌面版里配的自定义模型：其中 "
+                + allowedCount + " 条已在 config/agents.yaml 的 customModels 里登记放行（可选），其余 "
+                + (out.size() - allowedCount) + " 条灰着不可选。";
+            cm = new CustomModels(List.copyOf(out), note);
         }
-        synchronized (this) { customCache = cm; customCacheAt = now; }
+        synchronized (this) { customCache = cm; customCacheAt = now; customCacheKey = allowKey; }
         return cm;
     }
 

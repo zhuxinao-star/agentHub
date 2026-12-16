@@ -796,6 +796,10 @@ ol.steps li { margin-bottom: 6px; }
 .cmdrow { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .cmdrow code { flex: 1 1 240px; min-width: 0; }
 .cmdtag { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); }
+.igupdrun { margin-top: 4px; }
+.igupdrun.ok { color: var(--ok); }
+.igupdrun.err { color: var(--err); }
+.igupdout { margin-top: 4px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; }
 /* 登录是步骤里的第四种状态：平台不执行任何第三方命令、也不起 ACP 握手去试你登没登（这条口径由用户定的），
    所以这一步永远不打勾。用虚线框和空心圈跟"还没轮到"分开——不是你没做，是平台没法替你确认。 */
 .step.manual { border-left: 3px dashed var(--muted); }
@@ -1364,13 +1368,20 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
   border-radius: 1px; background: var(--line); transition: background .12s; }
 .edresizer:hover::after, .edresizer.on::after, .edresizer:focus-visible::after { background: var(--acc); }
 .edresizer:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--acc) 35%, transparent); border-radius: 3px; }
-.edsidehd { display: flex; align-items: baseline; gap: 6px; padding: 0 3px 6px; font-size: 12px; }
+.edsidehd { display: flex; align-items: center; gap: 3px; padding: 0 3px 6px; font-size: 12px; }
 .edsidehd b { flex: 0 0 auto; color: var(--fg); font-size: 12.5px; }
 /* 右边这行写的是当前工作区的末级目录名（整条路径放 title）：窄栏里也不许把「工作区」挤断 */
 .edsidehd .muted { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-align: right; font-size: 11.5px; }
-/* 「重读」那颗不能因为工作区名字长就被挤没：不缩、不换行（margin-left:auto 由 button.mini 给，贴在右端）。 */
-.edsidehd > button { flex: 0 0 auto; white-space: nowrap; }
+/* 头部这一排只放图标（用户点单：中文按钮一排放不下）：六枚按钮统一 19×21 的小方块，
+   含义全在 title / aria-label 里；margin-left 归零是因为 button.mini 自带 margin-left:auto，
+   连着六枚会把这一行挤成几段空白。 */
+.edsidehd .edsideic { flex: 0 0 auto; margin-left: 0; padding: 0; width: 20px; height: 21px;
+  display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+.edsidehd .edsideic svg { width: 14px; height: 14px; display: block; }
+.edsidehd .edsideic:not(:disabled):hover { background: var(--hover); border-color: var(--line); color: var(--fg); }
+.edsidehd .edsideic.on { color: var(--acc); border-color: var(--acc); background: var(--sel); }
+.edsidehd .edsideic:disabled { background: transparent; border-color: transparent; color: var(--muted); opacity: 1; }
 /* 改动清单里「磁盘上已经没有」的那一行：名字划掉，跟还活着的文件一眼分开。
    只改画法，不藏行、不摘框——勾选、点开看对比这两样手动能力一样不少。 */
 .fsgone .nm { text-decoration: line-through; text-decoration-thickness: 1px; }
@@ -1404,6 +1415,72 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
   border: 1px solid var(--acc); background: color-mix(in srgb, var(--acc) 16%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--acc) 28%, transparent); }
 .edtext.edlinkcur, .edcm .cm-content.edlinkcur { cursor: pointer; }
+/* ---------- Java 编辑器语义服务（路线 B：后端 javac）的界面层 ----------
+   错/警波浪线、诊断清单、对象.成员补全、悬停签名与文档。全部是绝对/固定定位的 DOM 层，
+   不重打 CodeMirror 6 包（vendor/cm6/cm6.js 里没有 lint/autocomplete/hover 语言包）。 */
+.eddiag { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
+.eddiag span { position: absolute; height: 3px; background-repeat: repeat-x; background-position: left bottom;
+  background-size: 6px 3px; }
+.eddiag span.err { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%23ff6b6b' stroke-width='1'/%3E%3C/svg%3E"); }
+.eddiag span.warn { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%23e8b273' stroke-width='1'/%3E%3C/svg%3E"); }
+/* 底栏那枚语义检查药丸是按钮：沿用 .pill 的色阶，只把按钮默认样式抹掉 */
+.edlintst { cursor: pointer; font: inherit; font-size: 11px; line-height: 1.5; white-space: nowrap; }
+.edlintst[hidden] { display: none; }
+.edlintst:hover { background: var(--hover); }
+.edlintpop { z-index: 76; width: min(640px, 94vw); max-height: 52vh; display: flex; flex-direction: column; }
+.edlintpop .gsbody { overflow: auto; min-height: 34px; }
+.edlint-row { display: flex; align-items: baseline; gap: 8px; width: 100%; margin: 0; padding: 6px 12px;
+  border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; color: var(--fg);
+  font-family: inherit; font-size: 12px; line-height: 1.5; text-align: left; white-space: normal; cursor: pointer; }
+.edlint-row:last-child { border-bottom: 0; }
+.edlint-row:hover { background: var(--hover); }
+.edlint-sev { flex: 0 0 auto; width: 14px; text-align: center; font-weight: 700; }
+.edlint-sev.err { color: var(--err); }
+.edlint-sev.warn { color: var(--warn); }
+.edlint-pos { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.edlint-msg { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+/* 对象.成员补全弹层 */
+.edcmp { position: fixed; z-index: 78; min-width: 240px; max-width: min(540px, 94vw); max-height: 264px;
+  overflow: auto; padding: 4px 0; background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: var(--shadow); font-size: 12px; color: var(--fg); }
+.edcmp[hidden] { display: none; }
+.edcmp-hd { position: sticky; top: -4px; z-index: 1; display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; padding: 3px 10px 5px; margin: -4px 0 2px; background: var(--card);
+  border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.edcmp-hd b { color: var(--fg2); font-family: var(--mono); font-weight: 600; max-width: 70%; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.edcmp-item { display: flex; align-items: baseline; gap: 8px; padding: 3px 10px; cursor: pointer; white-space: nowrap; }
+.edcmp-item.on { background: var(--sel); }
+.edcmp-kind { flex: 0 0 auto; width: 16px; text-align: center; font-family: var(--mono); font-size: 10.5px;
+  font-weight: 700; border-radius: 3px; border: 1px solid currentColor; line-height: 1.45; }
+.edcmp-kind.k-method { color: var(--acc); }
+.edcmp-kind.k-field { color: var(--ok); }
+.edcmp-kind.k-class, .edcmp-kind.k-interface, .edcmp-kind.k-enum, .edcmp-kind.k-record, .edcmp-kind.k-annotation { color: var(--warn); }
+.edcmp-label { flex: 0 0 auto; font-family: var(--mono); font-weight: 600; color: var(--fg); }
+.edcmp-label b { color: var(--acc); font-weight: 700; }
+.edcmp-detail { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  color: var(--fg2); font-family: var(--mono); font-size: 11px; }
+.edcmp-note { padding: 7px 11px; color: var(--fg2); font-size: 12px; line-height: 1.55; white-space: pre-wrap; }
+.edcmp-foot { padding: 3px 10px 2px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); }
+/* 悬停提示：诊断原话 / 标识符签名与文档 */
+.edhover { position: fixed; z-index: 79; max-width: min(540px, 92vw); padding: 8px 10px; background: var(--card);
+  border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow); font-size: 12px;
+  line-height: 1.55; color: var(--fg); pointer-events: none; }
+.edhover[hidden] { display: none; }
+.edhover .edhv-hd { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.edhover .edhv-kind { flex: 0 0 auto; font-size: 10.5px; line-height: 1.5; padding: 0 4px; border: 1px solid currentColor;
+  border-radius: 3px; font-weight: 600; color: var(--acc); }
+.edhover .edhv-kind.err { color: var(--err); }
+.edhover .edhv-kind.warn { color: var(--warn); }
+.edhover .edhv-sig { font-family: var(--mono); font-weight: 600; color: var(--fg); word-break: break-all; }
+.edhover .edhv-pos { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.edhover .edhv-owner { margin-top: 2px; font-family: var(--mono); font-size: 11px; color: var(--muted);
+  word-break: break-all; }
+.edhover .edhv-doc { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); color: var(--fg2);
+  white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: hidden; }
+.edhover .edhv-msg { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono);
+  font-size: 11.5px; color: var(--fg); max-height: 220px; overflow: hidden; }
+.edhover .edhv-note { margin-top: 4px; color: var(--muted); font-size: 11px; white-space: pre-wrap; }
 /* ---------- 第七十五批：编辑器里的未提交改动底色（只刷 CM6 的 .cm-line） ----------
    绿＝新增行、黄＝修改行、红杠＝删除边界（被删内容在这一行上方，红杠画在行顶）。
    正文动过但还没保存时整片压暗（chg-stale）——行号跟的是盘上那份，未落盘的编辑会让它挪位；
@@ -1437,6 +1514,15 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 /* 只读与渲染视图同样要占满：正文自己滚，不再靠写死的 62vh（编辑器这一档整屏有 94vh） */
 #fileBody { flex: 1 1 auto; min-height: 0; overflow: auto; }
 #fileBody .filesrc, #fileBody .md { max-height: none; }
+/* 编辑器空态（窗口可以在没有任何文件时打开；关掉最后一页也留在这里）：
+   中间一块虚线面板写清当前工作区，并给出「显示目录树并搜索文件」「最近关闭」两个入口。 */
+.edempty { height: 100%; min-height: 240px; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 10px; padding: 26px 20px; text-align: center;
+  border: 1px dashed var(--line); border-radius: 6px; background: var(--bg2); color: var(--fg2); }
+.edempty-hd { font-size: 15px; font-weight: 600; color: var(--fg); }
+.edempty-tip { max-width: 540px; font-size: 12.5px; line-height: 1.7; color: var(--fg2); }
+.edempty-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.edempty-ws { max-width: 100%; font-size: 11.5px; color: var(--muted); word-break: break-all; }
 /* 底下一整条 .edfoot 自带 border-top：这一行留一点下边距，不然提示文字贴着那条线 */
 .edfind { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; row-gap: 6px; padding: 7px 0 6px; }
 .edfind label { font-size: 12.5px; color: var(--fg2); flex: 0 0 auto; }

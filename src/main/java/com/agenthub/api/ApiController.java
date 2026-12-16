@@ -1252,9 +1252,35 @@ public class ApiController {
         updates.forceRefresh();
         Map<String, Object> out = new LinkedHashMap<>(updates.status());
         out.put("started", true);
-        out.put("note", "已经在后台逐个问更新源了（每个登记过的包一个 GET，只问版本号）。"
-            + "平台不会下载、也不会执行任何安装命令——卡里那行命令是给你复制到终端自己跑的。");
+        out.put("note", "已经在后台逐个问更新源了（每个登记过的包一个 GET，只问版本号，不下载不安装）。"
+            + "有新版时卡片里会出现「执行更新」按钮，点一下才按登记过的更新命令跑一次，输出直接显示在卡片里。");
         return out;
+    }
+
+    /**
+     * 集成卡片里的「执行更新」：用户点了按钮才跑，按目录里登记过的 update.cmd 执行一次并同步返回输出。
+     * 请求只认 id（命令不接受前端传入）；同一家同时只允许一条；执行完立刻后台重问更新源，
+     * 界面刷新时会重新探测本机版本。超时 240 秒，输出截尾最多 2 万字。
+     */
+    @PostMapping("/api/integrations/update-run")
+    Map<String, Object> integrationUpdateRun(@RequestBody Map<String, Object> body) {
+        Integrations.Entry e = null;
+        try {
+            e = entryOr404(strOrNull(body.get("id")));
+            if (e.update().cmd().isBlank() || e.update().pkg().isBlank()) {
+                throw new IllegalStateException("这一条没登记完整的更新命令（update.pkg 与 update.cmd 都要有），平台不猜着跑。");
+            }
+            Integrations.Probe p = integrations.probe(e);
+            Map<String, Object> r = integrations.runUpdate(e, p, 240);
+            updates.forceRefresh();
+            return r;
+        } catch (Exception ex) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", false);
+            if (e != null) out.put("id", e.id());
+            out.put("error", TaskService.rootMsg(ex));
+            return out;
+        }
     }
 
     /** 只生成草稿、不碰磁盘：界面上先让人看清要往 config/agents.yaml 写哪几行。 */
@@ -2064,6 +2090,70 @@ public class ApiController {
             r = Map.of("error", "反编译没跑成：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
         if (r.containsKey("error")) log.warn("fs/decompile {} [{}] → {}", path, engine, r.get("error"));
+        return r;
+    }
+
+    // ===== Java 编辑器语义服务（路线 B：后端 javac，诊断 / 成员补全 / 悬停） =====
+
+    /**
+     * Java 语义 / 语法检查：把编辑器里的正文（不必先保存）交给 javac 分析，回诊断列表。
+     * body：{@code path} 文件路径、{@code text} 当前正文、{@code caretLine} 可选（1 基；自动检查时传光标行，
+     * 只报光标行之前的错误，当前行及之后暂缓；0/不传＝全报）。
+     */
+    @PostMapping("/api/java/lint")
+    Map<String, Object> javaLint(@RequestBody Map<String, Object> body) {
+        String path = strOrNull(body.get("path"));
+        String text = body.get("text") == null ? null : String.valueOf(body.get("text"));
+        Integer caret = intOrNull(body.get("caretLine"));
+        Map<String, Object> r;
+        try {
+            r = com.agenthub.workspace.JavaSem.lint(path, text, caret == null ? 0 : caret, cfg.dataDir);
+        } catch (Throwable e) {
+            r = Map.of("error", "语义检查失败：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+        if (r.containsKey("error")) log.warn("java/lint {} → {}", path, r.get("error"));
+        else if (!Boolean.TRUE.equals(r.get("skipped"))) {
+            log.info("java/lint {} → {} 错误 / {} 警告 · {} 毫秒", path, r.get("errorCount"),
+                r.get("warningCount"), r.get("ms"));
+        }
+        return r;
+    }
+
+    /**
+     * 「对象.」成员补全：body：{@code path}、{@code text}、{@code offset}（0 基字符下标）。
+     * 走的是与 /api/java/lint 同一个 javac 语义服务；返回 items（label/kind/detail）与替换区间。
+     */
+    @PostMapping("/api/java/complete")
+    Map<String, Object> javaComplete(@RequestBody Map<String, Object> body) {
+        String path = strOrNull(body.get("path"));
+        String text = body.get("text") == null ? null : String.valueOf(body.get("text"));
+        Integer off = intOrNull(body.get("offset"));
+        Map<String, Object> r;
+        try {
+            r = com.agenthub.workspace.JavaSem.complete(path, text, off == null ? 0 : off, cfg.dataDir);
+        } catch (Throwable e) {
+            r = Map.of("error", "补全失败：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+        if (r.containsKey("error")) log.warn("java/complete {} @{} → {}", path, off, r.get("error"));
+        return r;
+    }
+
+    /**
+     * 标识符悬停信息：body：{@code path}、{@code text}、{@code offset}（0 基字符下标）。
+     * 回签名、所属类与 Javadoc；没命中回 found:false，不猜。
+     */
+    @PostMapping("/api/java/hover")
+    Map<String, Object> javaHover(@RequestBody Map<String, Object> body) {
+        String path = strOrNull(body.get("path"));
+        String text = body.get("text") == null ? null : String.valueOf(body.get("text"));
+        Integer off = intOrNull(body.get("offset"));
+        Map<String, Object> r;
+        try {
+            r = com.agenthub.workspace.JavaSem.hover(path, text, off == null ? 0 : off, cfg.dataDir);
+        } catch (Throwable e) {
+            r = Map.of("error", "悬停查询失败：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+        if (r.containsKey("error")) log.warn("java/hover {} @{} → {}", path, off, r.get("error"));
         return r;
     }
 

@@ -24,7 +24,8 @@
 #              （二进制是你自己装的、平台不打包也不分发），但界面上会把许可原样标出来，要不要用由你判断
 #   update     「查更新」用（对应界面「集成中心」那条版本药丸）。两个键都必须**现场核对过**：
 #                pkg  它真身的 npm 包名（用来问一次更新源的 latest 版本号）
-#                cmd  装到这台机器上的那条更新命令**原文**（界面只给复制按钮，平台绝不自己执行）
+#                cmd  装到这台机器上的那条更新命令**原文**（界面除了复制按钮，有新版时还有「执行更新」按钮；
+#                     用户点了才按这条命令跑一次并回显输出，不自动执行）
 #              两个键齐了才查，缺一个就整条算「没登记」——界面上恒显「没登记更新源 · 平台不猜」。
 #              为什么不按命令名猜包名：npm 上同名的东西未必是它（opencode 就是本机桌面版 CLI 与 npm 的
 #              opencode-ai 两条线、两套版本号，猜上去等于把用户骗去降级装另一个产品）。
@@ -94,6 +95,24 @@ entries:
     install:
       - "本机已装：C:/Users/PC/.qoder/bin/qodercli/qodercli.exe（已在注册表里，走 CLI_HEADLESS 通道）"
     note: "已接入为 qoder-cli（CLI 无头 + --list-models 现读模型）。官方另有 ACP 文档，需要时再单独接一家。"
+
+  - id: minimax-code
+    name: MiniMax Code
+    protocol: acp
+    command: mcode
+    extraPaths:
+      - "D:/ai-cli/MiniMax-cli/mcode.cmd"
+    acpArgs: ["acp"]
+    versionArgs: ["--version"]
+    install:
+      - "本机已装：D:/ai-cli/MiniMax-cli/mcode.cmd（0.8.8，已在注册表里，走 ACP 通道）"
+      - "装到指定目录（npm 前缀与缓存都在 D 盘）：npm install -g --prefix D:\\ai-cli\\MiniMax-cli --cache D:\\ai-cli\\.npm-cache @minimax-ai/code"
+      - "平台不自动下载、不自动安装：已有注册表条目时这里只登记它"
+    update:
+      pkg: "@minimax-ai/code"
+      cmd: mcode update
+    license: "MIT（npm 包 @minimax-ai/code 0.8.8 的 license 字段，2026-12-15 现场读取）"
+    note: "2026-12-15 已接入为 minimax-code（ACP 通道）：mcode acp 握手实测 agentInfo=minimax-code 0.8.8 · loadSession=true · promptCapabilities.image=true · mcpCapabilities http/sse=true；登录态在 ~/.minimax。本机入口是带版本管理的 launcher mcode.cmd（current → releases/<版本>），更新走 mcode update。"
 
   # ---------- 用户点过名、本机探过的 ----------
   - id: trae
