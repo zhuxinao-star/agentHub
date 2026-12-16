@@ -1443,7 +1443,7 @@
 </div>
 
 <div id="fileModal" class="modal float" hidden>
-  <div class="modal-box edbox eddark">
+  <div class="modal-box edbox">
     <div class="modal-head edhead" id="edHead">
       <!-- 这一行是浮窗的「把手」：按住空白处能拖走（按钮/输入框/路径本身照旧点得着）。
            标题上恒显一句「不挡主页面」，是因为这一层已经不是模态遮罩了——看得见才知道能同时操作。 -->
@@ -1734,7 +1734,7 @@
 
 <!-- 从编辑器带着代码发任务的面板。非模态（.gsdrop 那一档），所以它就是那个「不用关窗口也能操作」的入口：
    面板开着时下面主页面照样点得着。发出去走的是页面上现成那两条链路，参数一字不改地沿用。 -->
-<div class="gsdrop edabove eddark edask" id="edAskPop" hidden aria-label="带着这段代码发任务">
+<div class="gsdrop edabove edask" id="edAskPop" hidden aria-label="带着这段代码发任务">
   <div class="gshd">
     <b>带着这段代码发任务</b>
     <span class="muted" id="edAskFrom">—</span>
@@ -1823,7 +1823,7 @@
   </div>
 </div>
 
-<div class="gsdrop eddef eduse eddark" id="edUse" hidden>
+<div class="gsdrop eddef eduse" id="edUse" hidden>
   <div class="gshd">
     <b id="edUseName">用法与实现</b>
     <span class="muted" id="edUseStat">—</span>
@@ -1832,7 +1832,7 @@
   <div class="gsbody" id="edUseList"></div>
 </div>
 
-<div class="gsdrop eddef eddark" id="edDef" hidden>
+<div class="gsdrop eddef" id="edDef" hidden>
   <div class="gshd">
     <b id="edDefName">找定义</b>
     <span class="muted" id="edDefStat">还没找</span>
@@ -1842,7 +1842,7 @@
 </div>
 
 <!-- Java 语义检查诊断清单（路线 B：后端 javac）；宽度位置由 app.js 现算，缺省行为跟 .gsdrop 同一套 -->
-<div class="gsdrop eddef eddark edlintpop" id="edLintPop" hidden>
+<div class="gsdrop eddef edlintpop" id="edLintPop" hidden>
   <div class="gshd">
     <b id="edLintTitle">Java 语义检查</b>
     <span class="muted" id="edLintStat">还没检查</span>
@@ -1854,10 +1854,10 @@
 </div>
 
 <!-- 对象.成员补全（javac 真实类型推算，列表由前端本地继续过滤） -->
-<div class="eddark edcmp" id="edCmp" hidden role="listbox" aria-label="Java 成员补全"></div>
+<div class="edcmp" id="edCmp" hidden role="listbox" aria-label="Java 成员补全"></div>
 
 <!-- 悬停提示：诊断信息优先，其次是标识符的语义签名/文档 -->
-<div class="eddark edhover" id="edHover" hidden></div>
+<div class="edhover" id="edHover" hidden></div>
 
 <!-- 右键菜单（全站通用的一层，目前挂在编辑器标签页上）：内容由 app.js 的 ctxMenuShow 现拼，这里只留壳 -->
 <div class="ctxmenu" id="ctxMenu" hidden></div>

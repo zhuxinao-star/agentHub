@@ -55,6 +55,28 @@
   --vcs-deleted: #ff8a8a;
   --vcs-conflict: #ff7ab8;
   --vcs-renamed: #b497ff;
+  /* 编辑器（CodeMirror 6）专用色：编辑页跟随全局主题，不再单独套深色皮肤。
+     深色档沿用原 Darcula 一系的语法色，浅色档在白底上压深到可读，切换主题自动生效。 */
+  --ed-caret: #e6edf3;
+  --ed-sel-bg: #38bdf8;
+  --ed-sel-fg: #08131f;
+  --ed-active-line: rgba(255, 255, 255, .035);
+  --ed-match-bg: rgba(255, 208, 102, .66);
+  --ed-match-fg: #1b1b1b;
+  --ed-match-ring: rgba(255, 236, 176, .55);
+  --ed-bracket-bg: rgba(134, 192, 255, .20);
+  --ed-bracket-line: rgba(134, 192, 255, .55);
+  --ed-syn-keyword: #e8a86a;
+  --ed-syn-atom: #7fb3d5;
+  --ed-syn-string: #a5d68a;
+  --ed-syn-comment: #9aa4ae;
+  --ed-syn-type: #f0d78c;
+  --ed-syn-func: #ffc66d;
+  --ed-syn-prop: #a9c7e8;
+  --ed-syn-tag: #e8a86a;
+  --ed-syn-op: #c6ced8;
+  --ed-syn-meta: #9aa4ae;
+  --ed-syn-invalid: #ff9e9e;
   --shadow: 0 1px 2px rgba(0, 0, 0, .45);
   --mono: ui-monospace, Consolas, "Courier New", monospace;
   --r: 8px;
@@ -97,6 +119,27 @@
   --vcs-deleted: #b5222c;
   --vcs-conflict: #b3117e;
   --vcs-renamed: #5233b8;
+  /* 编辑器浅色档：正文底 --input #ffffff，语法色全部压深到 ≥4.5:1，选中/同名处用浅天蓝与浅黄。 */
+  --ed-caret: #16202e;
+  --ed-sel-bg: #a9cfff;
+  --ed-sel-fg: #08131f;
+  --ed-active-line: rgba(20, 30, 60, .045);
+  --ed-match-bg: #ffe27a;
+  --ed-match-fg: #1b1b1b;
+  --ed-match-ring: rgba(160, 120, 0, .45);
+  --ed-bracket-bg: rgba(30, 87, 189, .14);
+  --ed-bracket-line: rgba(30, 87, 189, .55);
+  --ed-syn-keyword: #a33d00;
+  --ed-syn-atom: #0a55a8;
+  --ed-syn-string: #1b7a3e;
+  --ed-syn-comment: #5b6675;
+  --ed-syn-type: #7a3e9a;
+  --ed-syn-func: #0b6b8a;
+  --ed-syn-prop: #1d5f8a;
+  --ed-syn-tag: #a33d00;
+  --ed-syn-op: #4a5568;
+  --ed-syn-meta: #5b6675;
+  --ed-syn-invalid: #c0262e;
   --shadow: 0 1px 3px rgba(20, 30, 60, .10);
 }
 
@@ -1118,8 +1161,7 @@ ol.steps li { margin-bottom: 6px; }
 /* ---------- 右键菜单（通用的一层，见 app.js ctxMenuShow） ----------
    z 115：编辑器那套弹层最高到 110（MODAL_Z_TOP 封顶），菜单要点得着就必须盖在它上面；
    右下角那两档胶囊（120/121）是「永远压在最上面」的，这一层不跟它们抢。
-   默认跟着应用主题走；从编辑器那一层点出来的菜单由 JS 现挂 .eddark（那一层是跟应用主题无关的深色），
-   否则浅色主题下就是「深色标签页旁边甩出一块白板」。 */
+   菜单（含编辑器里点出来的）一律跟着应用主题走。 */
 .ctxmenu { position: fixed; z-index: 115; min-width: 152px; max-width: 320px; padding: 4px;
   background: var(--card2); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, .45); }
@@ -1319,7 +1361,7 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 .edhead #edWrapOn, .edhead #edWsOn { width: auto; flex: 0 0 auto; white-space: nowrap; margin-left: 0; }
 .edhead #edWrapOn.on, .edhead #edWsOn.on { border-color: var(--acc); color: var(--acc); font-weight: 600; }
 /* 「在左栏树里定位」那枚准星：跟文件名字并排，只占一个小方块；图标用 currentColor，
-   深浅两套皮肤都跟着这一行的文字色走（.eddark 已把变量整层换过）。 */
+   深浅两套主题都跟着这一行的文字色走。 */
 .edhead .iconbtn { width: 28px; height: 28px; padding: 0; margin-left: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border-color: transparent; background: transparent; color: var(--fg2); font-size: 15px; }
@@ -1376,9 +1418,11 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 /* 头部这一排只放图标（用户点单：中文按钮一排放不下）：六枚按钮统一 19×21 的小方块，
    含义全在 title / aria-label 里；margin-left 归零是因为 button.mini 自带 margin-left:auto，
    连着六枚会把这一行挤成几段空白。 */
-.edsidehd .edsideic { flex: 0 0 auto; margin-left: 0; padding: 0; width: 20px; height: 21px;
+.edsidehd .edsideic { flex: 0 0 24px; box-sizing: border-box; margin-left: 0; padding: 0;
+  width: 24px; height: 24px; border: 1px solid transparent; border-radius: 5px;
+  background: transparent; color: var(--fg2); font-size: 0;
   display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
-.edsidehd .edsideic svg { width: 14px; height: 14px; display: block; }
+.edsidehd .edsideic svg { flex: 0 0 auto; width: 14px; height: 14px; display: block; }
 .edsidehd .edsideic:not(:disabled):hover { background: var(--hover); border-color: var(--line); color: var(--fg); }
 .edsidehd .edsideic.on { color: var(--acc); border-color: var(--acc); background: var(--sel); }
 .edsidehd .edsideic:disabled { background: transparent; border-color: transparent; color: var(--muted); opacity: 1; }
@@ -1504,7 +1548,8 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 .edtext { flex: 1 1 auto; min-width: 0; align-self: stretch; height: auto; min-height: 0;
   padding: 10px 12px; border: 0; outline: 0; resize: none;
   font-family: var(--mono); font-size: 12px; line-height: 1.55; white-space: pre; overflow: auto;
-  color: var(--fg); background: var(--input); }
+  color: var(--fg); background: var(--input); caret-color: var(--ed-caret); }
+.edtext::selection { background: var(--ed-sel-bg); color: var(--ed-sel-fg); }
 /* CodeMirror 6 的挂载点：与旧文本框同一个位置、同一块底色；编辑器自己滚（行号槽也由它画）。
    min-height:0 与 .edtext 那一条同源：flex 行里的百分比高度解析不出来，会回落到内容高。 */
 .edcm { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
@@ -1534,8 +1579,8 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 .edfoot #edSaveSt { max-width: 100%; word-break: break-all; white-space: normal; text-align: left; }
 
 /* ---------- 编辑器收进角落的那条胶囊 + 「带代码发任务」面板 ----------
-   胶囊跟着应用主题走（不套 .eddark）：它说的是「窗口还在」这件事，属于主页面那一侧，
-   贴在编辑器那屏深色之外更顺眼。宽度和字号都要够——名字那一档可以收缩、末尾省略，
+   胶囊跟着应用主题走：它说的是「窗口还在」这件事，属于主页面那一侧。
+   宽度和字号都要够——名字那一档可以收缩、末尾省略，
    但页数／未保存这两枚药丸和两枚按钮是恒显的，挤不下就一起收缩名字，绝不分到第二行去。 */
 .eddock { position: fixed; right: 14px; bottom: 14px; z-index: 58; display: flex; align-items: center;
   gap: 8px; max-width: min(620px, 94vw); padding: 7px 9px; background: var(--card);
@@ -1553,7 +1598,7 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 
 /* ---------- 收起后贴右边缘的竖条（B 方案一键显隐） ----------
    点击或 Alt+E 原位展开，× 才是真放下这一批。恒显页数、未保存状态（没保存的用状态色+加粗），
-   沿用主页面主题（不套 .eddark）：它属于主页面那一侧。 */
+   沿用主页面主题：它属于主页面那一侧。 */
 .ededge { position: fixed; right: 0; top: 46%; transform: translateY(-50%); z-index: 58;
   display: flex; flex-direction: column; align-items: center; gap: 2px; width: 44px;
   padding: 4px 0 3px; background: var(--card); color: var(--fg);
@@ -1632,7 +1677,7 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
 .edask-row .pill { flex: 0 0 auto; max-width: 100%; word-break: break-all; white-space: normal; text-align: left; }
 .edask-row .muted { flex: 1 1 240px; min-width: 0; font-size: 11.5px; }
 /* 预览那一行：整块占一行，长代码横向滚（不换行——换行会把「第几行」的行号感打散）。
-   底色用 --input（深皮 #2b2b2b）压 --fg（#dde3eb），实测 11.9:1，两套应用主题下都是这一档深色。 */
+   底色用 --input 压 --fg，跟随当前应用主题。 */
 .edask-prerow { align-items: flex-start; }
 .edask-prerow > .gsx { flex: 1 1 100%; }
 .edask-ref { flex: 1 1 100%; margin: 0; max-height: 168px; overflow: auto; padding: 8px 9px;
@@ -1656,48 +1701,15 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
 .edask-foot .muted { flex: 1 1 220px; min-width: 0; font-size: 11.5px; }
 .edask #edAskErr { flex: 1 1 100%; }
 
-/* ---------- 编辑器专用的深色皮肤（用户点名：代码这一屏单独深色，跟应用主题无关） ----------
-   做法不是给每个控件单独刷一遍颜色，而是把这一层用到的主题变量整套换成 Darcula 那一路；
-   所以弹层里的按钮、输入框、药丸、行号槽、左栏目录树、找定义浮层会一起变深，也不会漏掉哪一条规则。
-   两套主题下都是深色：.eddark 的声明排在 [data-theme="light"] 之后，选择器也更具体，按层叠就赢，
-   不用 !important。
-   对比度按这一层最亮的几档底（--card #3c3f41 / --card2 #43474a / --hover #45494a / --sel #214283）
-   逐档量过，每档文字色都 ≥4.5:1：最差的是 --err 4.61、--add 4.54、--untr 4.58（都压在 --hover 上）；
-   --muted 最差 4.75、--fg2 最差 5.74、--fg 最差 7.06。改这里任何一个色值都要重跑 contrast-audit（ed 档）。 */
-.eddark {
-  color-scheme: dark;
-  /* 一定要显式写 color：body 上的 color 已经按「应用主题」算成了具体色值，
-     子层只换变量不会把继承下来的那个颜色换掉——浅色主题下弹层标题就会变深色底上的深字。 */
-  color: var(--fg);
-  --bg: #2b2b2b; --bg2: #313335; --card: #3c3f41; --card2: #43474a;
-  --line: #555555; --fg: #dde3eb; --fg2: #c6ced8; --muted: #b3bcc8;
-  --acc: #86c0ff; --acc-fg: #0b1220;
-  --ok: #6fd79a; --warn: #e8b273; --err: #ff9e9e;
-  --chip: #3a3d3f; --input: #2b2b2b; --hover: #45494a; --sel: #214283;
-  --vcs-modified: #86c0ff; --vcs-added: #35cf8e; --vcs-untracked: #f5a83c;
-  --vcs-deleted: #ff9e9e; --vcs-conflict: #ff9fd0; --vcs-renamed: #c9b3ff;
-  --mark-add: #1f6b4d; --mark-del: #7a3540;
-  --diff-add: #17402c; --diff-del: #5a2229;
-  --shadow: 0 3px 12px rgba(0, 0, 0, .55);
+/* ---------- 编辑器跟随全局主题 ----------
+   用户点单：编辑页样式跟随整个系统（浅色/深色由 data-theme 决定），不再单独套深色皮肤。
+   原先那套 .eddark 整层变量覆盖已撤掉；编辑器专用色收进 :root 与 [data-theme="light"] 的 --ed-* 变量，
+   CodeMirror 的高亮与主题（web-src/cm6/entry.js）也全部读这些变量，所以切换主题立刻生效。 */
+[data-theme="light"] .eddiag span.err {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%23cc2f3b' stroke-width='1'/%3E%3C/svg%3E");
 }
-/* 正文选中（文内查找停住的那一处也是它）用亮天蓝铺底、字压深：
-   原来 IDEA 深蓝 #214283 压在正文底 #2b2b2b 上只亮 1.55:1，跟「同名处」的记号笔黄一比，
-   反倒是选中那处最不显眼（用户截图点名）。现在底色对正文底 5.9:1，色相与暖黄分得开；
-   深字压这层底 8.6:1。CM 内核同名两条写在 web-src/cm6/entry.js 里，改色要两边一起改。 */
-.eddark .edtext { caret-color: #e6edf3; }
-.eddark .edtext::selection { background: #38bdf8; color: #08131f; }
-/* 实心主按钮（「保存（Ctrl+S）」那一档）不能拿这一层的 --acc 当底色：--acc (#86c0ff) 是给文字、
-   链接、焦点框用的亮蓝，铺满一整个按钮就成了浅蓝底 + 深字，夹在 Darcula 这一屏里像一张没刷皮肤的
-   浅色系统按钮（用户截图点名的那一条）。--acc 本身不能改（改深了链接对比度就掉），所以只把实心主
-   按钮这一档单独刷成 IDEA 的饱和蓝；hover / active 各钉一条底色，并把父层那个 brightness 滤镜关掉
-   ——滤镜会把白字一起提亮，按下去反而发灰。白字压这三档底分别是 4.67 / 4.54 / 6.09:1，都过 4.5。
-   禁用态故意不接这条（不带 :not(:disabled) 就盖不到它），仍旧是灰底虚线边，看得出「按不了」。 */
-.eddark button.primary:not(:disabled), .eddark .btnlink.primary { background: #3f76b8; border-color: #4f86c8; color: #ffffff; }
-.eddark button.primary:not(:disabled):hover, .eddark .btnlink.primary:hover {
-  background: #4078bb; border-color: #7fb2ef; filter: none;
-}
-.eddark button.primary:not(:disabled):active, .eddark .btnlink.primary:active {
-  background: #35649b; border-color: #3f76b8; filter: none;
+[data-theme="light"] .eddiag span.warn {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%238a5404' stroke-width='1'/%3E%3C/svg%3E");
 }
 
 /* ---------- 赛马多选 ---------- */

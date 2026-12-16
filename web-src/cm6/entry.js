@@ -31,20 +31,20 @@ import { markdown } from '@codemirror/lang-markdown';
 const VERSION = '6.0.2';
 const BIG = 1500000;
 
-/* 语法色：全部按 .eddark 的正文底 #2b2b2b 量过对比度（最低的那个也 ≥4.5:1）。
-   改任何一个色值都要重跑配色门（contrast-audit 的 ed 档），别只看眼睛。 */
-const darkHighlight = HighlightStyle.define([
-  { tag: tags.keyword, color: '#e8a86a' },
-  { tag: [tags.atom, tags.bool, tags.number], color: '#7fb3d5' },
-  { tag: [tags.string, tags.special(tags.string)], color: '#a5d68a' },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: '#9aa4ae', fontStyle: 'italic' },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: '#f0d78c' },
-  { tag: [tags.function(tags.variableName), tags.definition(tags.variableName), tags.function(tags.propertyName)], color: '#ffc66d' },
-  { tag: [tags.propertyName, tags.attributeName], color: '#a9c7e8' },
-  { tag: [tags.tagName, tags.angleBracket], color: '#e8a86a' },
-  { tag: tags.operator, color: '#c6ced8' },
-  { tag: tags.meta, color: '#9aa4ae' },
-  { tag: tags.invalid, color: '#ff9e9e' },
+/* 语法色：全部走 style.css 的 --ed-syn-* 变量，深浅两套主题各自定值，
+   切换主题立刻生效（不再写死成深色皮肤）。改色值只需改 style.css。 */
+const editorHighlight = HighlightStyle.define([
+  { tag: tags.keyword, color: 'var(--ed-syn-keyword)' },
+  { tag: [tags.atom, tags.bool, tags.number], color: 'var(--ed-syn-atom)' },
+  { tag: [tags.string, tags.special(tags.string)], color: 'var(--ed-syn-string)' },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: 'var(--ed-syn-comment)', fontStyle: 'italic' },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: 'var(--ed-syn-type)' },
+  { tag: [tags.function(tags.variableName), tags.definition(tags.variableName), tags.function(tags.propertyName)], color: 'var(--ed-syn-func)' },
+  { tag: [tags.propertyName, tags.attributeName], color: 'var(--ed-syn-prop)' },
+  { tag: [tags.tagName, tags.angleBracket], color: 'var(--ed-syn-tag)' },
+  { tag: tags.operator, color: 'var(--ed-syn-op)' },
+  { tag: tags.meta, color: 'var(--ed-syn-meta)' },
+  { tag: tags.invalid, color: 'var(--ed-syn-invalid)' },
 ]);
 
 const theme = EditorView.theme({
@@ -53,7 +53,7 @@ const theme = EditorView.theme({
     fontFamily: 'var(--mono)', fontSize: '12px', lineHeight: '1.55',
     overflow: 'auto', backgroundColor: 'var(--input)',
   },
-  '.cm-content': { padding: '10px 0', caretColor: '#e6edf3' },
+  '.cm-content': { padding: '10px 0', caretColor: 'var(--ed-caret)' },
   '.cm-line': { padding: '0 12px' },
   '.cm-gutters': {
     backgroundColor: 'var(--chip)', color: 'var(--muted)', border: '0',
@@ -66,30 +66,22 @@ const theme = EditorView.theme({
     backgroundColor: 'var(--chip)', color: 'var(--fg2)', border: '1px solid var(--line)',
     borderRadius: '3px', margin: '0 2px', padding: '0 4px', cursor: 'pointer',
   },
-  '.cm-activeLine': { backgroundColor: 'rgba(255,255,255,.035)' },
+  '.cm-activeLine': { backgroundColor: 'var(--ed-active-line)' },
   '.cm-activeLineGutter': { backgroundColor: 'var(--hover)', color: 'var(--fg2)' },
-  // 正文选中（也就是文内查找停在的那一处）用亮天蓝铺底、字压深：
-  // 原来 IDEA 深蓝 #214283 压在 #2b2b2b 上只亮 1.55:1，跟「同名处」的记号笔黄一比
-  // 反倒是选中那处最看不出来（用户截图点名）。查下来说是这条底色压根没赢过：
-  // CodeMirror 自带 baseTheme 的 `.ͼ3.cm-focused > .cm-scroller > .cm-selectionLayer ...`
-  // 比原来只写两个类的选择器更具体，实际画的一直是它那档 #223333。
-  // 所以这里把选择器也写到 focused → scroller → selectionLayer 这一整条，跟它同权重、排在后面赢；
-  // 亮天蓝对正文底 5.9:1，与暖黄在色相上分得开；深字压这层底 8.6:1。
-  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: '#38bdf8' },
-  '.cm-content ::selection': { backgroundColor: '#38bdf8', color: '#08131f' },
-  '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#e6edf3' },
+  // 正文选中（也就是文内查找停在的那一处）：底色与字色走 --ed-sel-*，深浅主题各自定值。
+  // 选择器写到 focused → scroller → selectionLayer 这一整条，压过 CodeMirror 自带 baseTheme。
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: 'var(--ed-sel-bg)' },
+  '.cm-content ::selection': { backgroundColor: 'var(--ed-sel-bg)', color: 'var(--ed-sel-fg)' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ed-caret)' },
   '.cm-matchingBracket, .cm-nonmatchingBracket': {
-    backgroundColor: 'rgba(134,192,255,.20)', outline: '1px solid rgba(134,192,255,.55)',
+    backgroundColor: 'var(--ed-bracket-bg)', outline: '1px solid var(--ed-bracket-line)',
   },
-  // 选中一个词后，全文同名处的底色（第四十六批：用户实报「基本跟背景色没差别」）。
-  // 原来是 rgba(134,192,255,.16)，合成到正文底 #2b2b2b 上只有 1.41:1，几乎看不出来；
-  // 半透明的暖黄试过 .26/.34（1.89/2.30），但黄色类型名 #f0d78c 压在同色底上只剩 4.03:1，破字面门。
-  // 现在按「记号笔」那套来：浅黄底 .66 把底色与正文底拉开到约 5:1，底色里的字统一压深
-  // （#1b1b1b，约 6:1）——看得清是谁，也读得清是什么。实测见 contrast-audit 的 AH_CA_ONLY=lens 档。
+  // 选中一个词后，全文同名处的底色（「记号笔」）：浅黄底 + 深字，底色里的语法 span 统一继承深字。
+  // 颜色走 --ed-match-*，浅色主题下改用更深一点的黄与描边，保证白底上看得清。
   '.cm-selectionMatch': {
-    backgroundColor: 'rgba(255,208,102,.66)',
-    color: '#1b1b1b',
-    boxShadow: 'inset 0 0 0 1px rgba(255,236,176,.55)',
+    backgroundColor: 'var(--ed-match-bg)',
+    color: 'var(--ed-match-fg)',
+    boxShadow: 'inset 0 0 0 1px var(--ed-match-ring)',
     borderRadius: '2px',
   },
   // 底下的语法着色 span 自带 color，不压下去就会又变回浅黄字压浅黄底
@@ -105,7 +97,7 @@ const theme = EditorView.theme({
   '.cm-lens.lensWait': { color: 'var(--muted)', fontStyle: 'italic' },
   '.cm-lens.lensZero': { color: 'var(--muted)' },
   '.cm-panels': { backgroundColor: 'var(--card2)', color: 'var(--fg)' },
-}, { dark: true });
+});
 
 /* 语言按扩展名认；认不出就是纯文本。lang 这个名字同时给界面念（「着色 Java」/「纯文本」）。 */
 function langOf(path, len) {
@@ -420,7 +412,7 @@ function createState({ doc, path, readOnly, wrap, ws }) {
         'folded code': '已折叠的代码', 'unfold': '展开',
         'Folded lines': '已折叠的行',
       }),
-      syntaxHighlighting(darkHighlight, { fallback: true }),
+      syntaxHighlighting(editorHighlight, { fallback: true }),
       // 自动闭合的键排在默认键表前面，否则先被输入处理吃掉（与上游 basicSetup 同一顺序）
       keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...FOLD_KEYS, indentWithTab]),
       EditorState.readOnly.of(!!readOnly),

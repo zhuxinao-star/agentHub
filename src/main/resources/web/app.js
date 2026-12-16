@@ -3497,10 +3497,9 @@ function hideModal(el) {
    给一组 {label, title, disabled, run} 和落点坐标就出菜单，别处要挂右键直接调这一枚，
    不再各写一套定位、收起与 Esc。菜单项上的条数一律写在字上（关闭左边（2）），
    不能点的那条不藏起来，照样摆在屏上并在悬停里说清为什么不能点。
-   opts.dark：从编辑器那一层（.eddark，跟应用主题无关的深色）里点出来的菜单要贴着它自己的深色皮肤，
-   不然浅色主题下就是「深色标签页旁边甩出一块白板」；.eddark 只换整套变量，套在哪一层都安全。 */
+   菜单永远跟着应用主题走（编辑器也已跟随系统主题）。 */
 const CTX = { items: [], on: false };
-function ctxMenuShow(items, x, y, opts) {
+function ctxMenuShow(items, x, y) {
   ctxSubHide();
   const el = $('#ctxMenu');
   CTX.items = items || [];
@@ -3509,7 +3508,6 @@ function ctxMenuShow(items, x, y, opts) {
     `<button class="ctxitem${it.subLoad ? ' hassub' : ''}" data-ctxi="${i}"${it.disabled ? ' disabled' : ''}`
     + `${it.title ? ` title="${escA(it.title)}"` : ''}>${esc(it.label)}${it.subLoad ? '<span class="ctxarr">▸</span>' : ''}</button>`).join('');
   if (!CTX.items.length) { ctxMenuHide(); return; }
-  el.classList.toggle('eddark', !!(opts && opts.dark));
   el.hidden = false;
   CTX.on = true;
   // 先摆出来再量：宽度按内容定完才收得回屏内，贴着右/下边缘点右键不会把菜单甩到屏外卖不出去
@@ -3528,7 +3526,7 @@ async function ctxSubShow(btn, it) {
   const seq = CTXSUB.seq;
   const el = document.createElement('div');
   el.id = 'ctxSub';
-  el.className = 'ctxmenu sub' + ($('#ctxMenu').classList.contains('eddark') ? ' eddark' : '');
+  el.className = 'ctxmenu sub';
   el.innerHTML = '<button class="ctxitem" disabled>' + esc(it.loading || '正在读取…') + '</button>';
   document.body.appendChild(el);
   const r = btn.getBoundingClientRect();
@@ -3710,13 +3708,14 @@ function ctxTreeMenu(e, row) {
       title: flat ? '左右两栏对比。左键点这一行现在是直接打开文件（编辑器里改动行有底色）；要和已提交版本对比就走这里'
         : (dir ? '与左键同一条路' : '与左键同一条路：开成编辑器里的一个标签页'),
       disabled: gone, run: () => {
-        if (dir) { fsToggle(row); return; }
+        // 编辑器左栏那棵树走它自己的加载器与渲染（不带抽屉的勾选框），否则右键展开后行样式会串成抽屉那一套
+        if (dir) { (row.closest('#edTree') ? edTreeToggle : fsToggle)(row); return; }
         if (flat) openWsDiff(abs); else openFile(abs);
       } },
     ...(flat ? [{
       label: '在目录树中定位它所在的目录',
       title: '切回目录树，从工作区根逐层展开到它所在的那一层，并把这行闪一下（只读目录，不改盘）',
-      run: () => fsLocateInTree(abs),
+      run: () => (row.closest('#edFlat') ? edTreeLocateAbs(abs) : fsLocateInTree(abs)),
     }] : []),
     ...(dir ? [] : [{
       label: CMPA && CMPA.path !== normAbs(abs) ? '对比：与刚记的「' + CMPA.name + '」比' : '对比：把这份记当左边',
@@ -3788,9 +3787,7 @@ function ctxTreeMenu(e, row) {
         run: () => openUpdateModal(abs, !dir) },
     ] : []),
   ];
-  // 菜单贴的是它从哪一层弹出来的皮肤：编辑器那一层自带深色（.eddark，与应用主题无关），
-  // 浅色主题下从那里弹一块白板就割裂了——判层不判具体容器，将来再多一处树也不用改这一行。
-  ctxMenuShow(items, e.clientX, e.clientY, { dark: !!row.closest('.eddark') });
+  ctxMenuShow(items, e.clientX, e.clientY);
 }
 /** 右键「切换分支」的二级清单（第七十七批）。数据与完整弹层同一个端点（/api/vcs/branches）：
  *  本地/远程分开列。本地一条＝git checkout <名>；远程一条＝checkout <ref> --track，
@@ -4067,23 +4064,32 @@ $('#fsClipClear').onclick = fsClipClear;
 fsClipLoad();
 
 /* ---------- 目录树里的 Ctrl+C / Ctrl+V ----------
-   落点：最近点过的那一行——目录行粘进它自己，文件行粘进它所在的目录；一行都没点过就粘到工作区根。
+   主页面「文件」抽屉与编辑器左栏的目录树/改动清单共用同一套：落点是最近点过的那一行——
+   目录行粘进它自己，文件行粘进它所在的目录；一行都没点过就粘到当前那一侧的工作区根。
    复制来源优先读系统剪贴板（资源管理器里复制过来的文件也能直接 Ctrl+V），读不到再回落到平台内部那一份。 */
-let fsFocus = { path: '', dir: false };
-let fsKeyScope = false;   // 最近一次点在「文件」抽屉里：否则 Ctrl+C/V 不抢别处（编辑器、输入框）的快捷键
-function fsFocusSet(row) {
+let fsFocus = { path: '', dir: false, scope: '' };
+let fsKeyScope = '';   // 'fs'＝主页面文件抽屉；'ed'＝编辑器左栏；''＝别处。否则 Ctrl+C/V 不抢输入框的快捷键
+/** 一个事件目标落在哪一侧的文件树里：主页面抽屉 or 编辑器左栏（目录树/改动清单）。 */
+function fsSideScope(el) {
+  if (!el || !el.closest) return '';
+  if (el.closest('#fileSide')) return 'fs';
+  if (el.closest('.edside')) return 'ed';
+  return '';
+}
+function fsFocusSet(row, scope) {
   if (!row) return;
-  fsFocus = { path: row.dataset.f || row.dataset.d || '', dir: !!row.dataset.d };
-  $$('#fileSide .fsn.fsactive').forEach(x => x.classList.remove('fsactive'));
+  fsFocus = { path: row.dataset.f || row.dataset.d || '', dir: !!row.dataset.d,
+    scope: scope || fsSideScope(row) };
+  $$('#fileSide .fsn.fsactive, #edTree .fsn.fsactive, #edFlat .fsn.fsactive').forEach(x => x.classList.remove('fsactive'));
   row.classList.add('fsactive');
 }
 // 目录树与改动清单都在「文件」抽屉里：两处点过的行都记成 Ctrl+C / Ctrl+V 的参照。
 $('#fileSide').addEventListener('mousedown', (e) => {
   const row = e.target.closest('.fsn');
-  if (row) fsFocusSet(row);
+  if (row) fsFocusSet(row, 'fs');
 });
 document.addEventListener('mousedown', (e) => {
-  fsKeyScope = !!e.target.closest('#fileSide');
+  fsKeyScope = fsSideScope(e.target);
 }, true);
 function fsTypingTarget(t) {
   if (!t || !t.tagName) return false;
@@ -4094,14 +4100,15 @@ function fsCopyShortcut() {
   const picked = Array.from(fsSel.values());
   let list;
   if (picked.length > 1) list = picked.map(p => ({ path: p, dir: false }));
-  else if (fsFocus.path) list = [{ path: fsFocus.path, dir: fsFocus.dir }];
+  else if (fsFocus.path && fsFocus.scope === fsKeyScope) list = [{ path: fsFocus.path, dir: fsFocus.dir }];
   if (!list || !list.length) { ahSay('先点一下目录树里的文件（或勾选几个），再按 Ctrl+C。'); return; }
   fsClipSetMany(list);
 }
 async function fsPasteShortcut() {
-  const toDir = fsFocus.path
+  const useFocus = fsFocus.path && fsFocus.scope === fsKeyScope;
+  const toDir = useFocus
     ? (fsFocus.dir ? fsFocus.path : fsFocus.path.replace(/[\\/][^\\/]*$/, ''))
-    : (fsRoot || selWs || '');
+    : (fsKeyScope === 'ed' ? (gsDir() || '') : (fsRoot || selWs || ''));
   if (!toDir) { ahSay('先选一个工作区、点一下目录树里的目录，再按 Ctrl+V。'); return; }
   let sys = [];
   try {
@@ -4119,8 +4126,16 @@ document.addEventListener('keydown', (e) => {
   if (k !== 'c' && k !== 'v') return;
   if (!fsKeyScope || fsTypingTarget(e.target) || CTX.on) return;
   const topModal = modalStack[modalStack.length - 1];
-  // 点一下文件会顺手把正文编辑器打开：Ctrl+C 仍按「树里那一行」复制（编辑器里选中了文字时上面已放行给浏览器）。
-  // Ctrl+V 只在没有弹层时接管——编辑器开着时的粘贴该由浏览器/编辑器自己处理。
+  // 快捷键归「此刻看得见的那一侧」：
+  // 主页面抽屉只在没有弹层压着时吃键；编辑器左栏只在编辑层开着、且上面没再压别的弹层时吃键。
+  if (fsKeyScope === 'fs' && topModal) return;
+  if (fsKeyScope === 'ed') {
+    const fm = $('#fileModal');
+    if (!fm || fm.hidden) return;
+    if (topModal && topModal.id !== 'fileModal') return;
+  }
+  // 点一下文件会顺手把正文编辑器打开：Ctrl+C 仍按「树里那一行」复制（编辑器里选中了文字时下面已放行给浏览器）。
+  // 编辑器开着时 Ctrl+V 只在焦点落在左栏树行上才接管；正文/输入框里的粘贴由上面的 fsTypingTarget 放行。
   if (k === 'c') {
     if (topModal && topModal.id !== 'fileModal') return;
     const selectedText = String(window.getSelection ? window.getSelection().toString() : '');
@@ -4128,7 +4143,7 @@ document.addEventListener('keydown', (e) => {
     fsCopyShortcut();
     return;
   }
-  if (topModal) return;
+  if (topModal && topModal.id !== 'fileModal') return;
   e.preventDefault();                          // 文件树里的 Ctrl+V 不往输入框/页面里灌
   fsPasteShortcut();
 });
@@ -8566,7 +8581,7 @@ function edHoverShowDiag(t, d, x, y) {
     edHoverPlace(el, x, y);
     return;
   }
-  el.className = 'eddark edhover';
+  el.className = 'edhover';
   el.innerHTML = `<div class="edhv-hd"><span class="edhv-kind ${sev}">${label}</span>`
     + `<span class="edhv-pos">第 ${d.line} 行 · 第 ${d.col} 列</span></div>`
     + `<pre class="edhv-msg">${esc(String(d.message || ''))}</pre>`;
@@ -8577,7 +8592,7 @@ function edHoverShowDiag(t, d, x, y) {
 function edHoverShowSem(t, r, x, y, offset) {
   const el = $('#edHover');
   if (!el) return;
-  el.className = 'eddark edhover';
+  el.className = 'edhover';
   const head = `<div class="edhv-hd"><span class="edhv-kind">${esc(r.kind || '符号')}</span>`
     + `<span class="edhv-sig">${esc(r.signature || r.label || '')}</span></div>`;
   const owner = r.owner ? `<div class="edhv-owner">${esc(r.owner)}</div>` : '';
@@ -9422,6 +9437,57 @@ $('#edVcsAdd').onclick = () => openCommit('fs', '');
 $('#edVcsCommit').onclick = () => openCommit('fs', '');
 $('#edVcsDel').onclick = () => openDelUntracked(Array.from(fsSel.values()));
 
+/** 编辑器左栏改动清单里右键「在目录树中定位它所在的目录」：切回这一栏的目录树并逐层展开到它所在的那一层。
+ *  与抽屉那棵的 fsLocateInTree 同一口径，只是容器、加载器、高亮类换成编辑器左栏这一套（不切到主页面抽屉）。 */
+async function edTreeLocateAbs(abs) {
+  const root = String(gsDir() || '').replace(/[\\/]+$/, '');
+  if (!root) { edSideSay('还没选工作区', '先在主页面选一个目录，左栏才有可定位的树'); return; }
+  if (EDFLAT.on) edFlatSet(false);
+  // 正按文件名找的时候左栏是一份命中名单，先清空并等目录树真正回来，再逐级展开
+  if ($('#edTreeQ').value.trim()) {
+    $('#edTreeQ').value = '';
+    clearTimeout(EDT.timer);
+    await edTreeSearch('');
+  }
+  if (EDT.root !== gsDir() || !$('#edTree').children.length) await edTreeLoad(true);
+  const na = normAbs(abs), nr = normAbs(root);
+  if (na !== nr && !na.startsWith(nr + '\\') && !na.startsWith(nr + '/')) {
+    edSideSay('不在这个工作区树里', abs + ' 不在当前工作区 ' + root + ' 下面，左栏这棵树里没有它');
+    return;
+  }
+  const sep = root.includes('/') ? '/' : '\\';
+  const rel = abs.slice(root.length).replace(/^[\\/]+/, '');
+  const parts = rel.split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) { edSideSay('这一行就是工作区根目录', root); return; }
+  parts.pop();                                 // 最后一段是文件本身，前面才是要展开的目录
+  let container = $('#edTree'), cur = root;
+  try {
+    for (const part of parts) {
+      cur = cur + sep + part;
+      const row = fsRowIn(container, 'd', cur);
+      if (!row) { edSideSay('树里没有这一级', '没在 ' + cur + ' 这一层找到目录行（可能这一层超过列出上限，或被额外排除挡掉了）'); return; }
+      if (!treeOpen(row)) { treeSetOpen(row, true, true); await treeEnsure(row, edKidsLoad); }
+      const kids = treeKidsOf(row);
+      if (!kids) { edSideSay('这一级没展开', cur); return; }
+      container = kids;
+    }
+  } finally { expSync(); }
+  const row = fsRowIn(container, 'f', abs) || fsRowIn(container, 'd', abs);
+  if (!row) {
+    edSideSay('树里没有这个文件', '父目录已经展开，但这一层没有 ' + baseName(abs)
+      + '（可能这一层超过列出上限，或被额外排除挡掉了）');
+    return;
+  }
+  const sc = $('#edTree'), rr = row.getBoundingClientRect(), cr = sc.getBoundingClientRect();
+  if (rr.top < cr.top || rr.bottom > cr.bottom) sc.scrollTop += rr.top - cr.top - Math.max(0, (cr.height - rr.height) / 2);
+  $$('#edTree .edlocate').forEach(x => x.classList.remove('edlocate'));
+  row.classList.add('edlocate');
+  clearTimeout(EDT.locTimer);
+  EDT.locTimer = setTimeout(() => row.classList.remove('edlocate'), 2400);
+  fsFocusSet(row, 'ed');
+  edSideSay('已定位 ' + baseName(abs), abs);
+}
+
 /* ---------- 编辑器左栏的收起/摊开（第六十四批，用户点单） ----------
    目录树这栏收起来后正文占满整行；状态记在浏览器本地，下次打开还是上一次的样子。
    摊回来时树内容还在 DOM 里（只是 display:none），不重拉。 */
@@ -9572,13 +9638,11 @@ async function edTreeSearch(q) {
 /* 目录行在本容器里自己处理；文件行交给全局那条 .fsn.file → edOpen（同一条路，不另写一份打开逻辑）。
    第二十九批：这一栏的目录行也挂了切分支／更新两枚图标，所以这一层的委托要认它们——
    点图标只开那一个弹层，不许顺手把这一行当成"点目录展开"。 */
-// 左栏点选反馈（第六十八批）：按下哪一行就把它标成 .fsactive（显眼蓝底），并清掉同行里旧的标记。
-// 抽屉那棵树走 #fileSide 的 fsFocusSet（同一套样式）；这里是编辑器自己的这棵，状态各存一份。
-$('#edTree').addEventListener('mousedown', (e) => {
+// 左栏点选反馈（第六十八批）：按下哪一行就把它标成 .fsactive（显眼蓝底），并记成 Ctrl+C / Ctrl+V 的参照。
+// 目录树与改动清单都挂在 .edside 里，与抽屉那棵树共用 fsFocusSet 那一份口径（含快捷键落点）。
+$('#fileModal .edside').addEventListener('mousedown', (e) => {
   const row = e.target.closest('.fsn');
-  if (!row) return;
-  $$('#edTree .fsn.fsactive').forEach(x => x.classList.remove('fsactive'));
-  row.classList.add('fsactive');
+  if (row) fsFocusSet(row, 'ed');
 });
 $('#edTree').addEventListener('click', (e) => {
   const rv = e.target.closest('[data-reveal]');
@@ -11078,7 +11142,7 @@ function edTokenAt(ev) {
   };
 }
 
-/** Ctrl+悬停时压住的那个词：画一个下划线框（编辑器是深色皮肤，这一层颜色写在 .eddark 里），
+/** Ctrl+悬停时压住的那个词：画一个下划线框（颜色走 --acc，跟随全局主题），
  *  光标同时变成手型——「选中了没有、选中的是哪个词」不用猜。 */
 function edHoverPaint(t) {
   const box = $('#edLink');
@@ -11697,7 +11761,7 @@ $('#edTabs').addEventListener('contextmenu', (e) => {
     { label: `关闭其它（${others.length}）`, disabled: !others.length,
       title: others.length ? one(others.length, '除「' + baseName(p) + '」以外的') : '只剩这一页，没有其它可关',
       run: () => edCloseMany(others, p) },
-  ], e.clientX, e.clientY, { dark: !!chip.closest('.eddark') });
+  ], e.clientX, e.clientY);
 });
 function edDirtyCount() { return ED.tabs.filter(t => t.loaded && t.text !== t.orig).length; }
 function edClose(p) {
@@ -11732,7 +11796,7 @@ function edRecentMenu(x, y) {
   ctxMenuShow(ED_RECENT.map(p => ({
     label: baseName(p), title: p,
     run: () => { const i = ED_RECENT.indexOf(p); if (i >= 0) ED_RECENT.splice(i, 1); edOpen(p, 0); },
-  })), x, y, { dark: true });
+  })), x, y);
 }
 $('#edRecent').onclick = (e) => edRecentMenu(e.clientX, e.clientY);
 /** 空态里的「显示目录树并搜索文件」：左栏被收起时先摊开（本地偏好一起清掉），
