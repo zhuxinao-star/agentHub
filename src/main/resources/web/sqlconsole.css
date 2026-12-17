@@ -144,6 +144,20 @@
 #v-sqlconsole td.cs-cell { cursor: pointer; }
 #v-sqlconsole td.cs-cell:hover { background: var(--sel); }
 #v-sqlconsole td.cs-cell.on { background: var(--sel); box-shadow: inset 3px 0 0 var(--acc); }
+/* 表头拖拽调列宽：每枚 th 的最右边放一条 7px 的 col-resize 把手，hover / 拖拽时显出一条竖线。
+   注意：这里**不能**再给 th 写 position，否则会盖掉上面那条 position: sticky（表头钉顶全靠它）；
+   sticky 本身也是定位元素，绝对定位的把手照样以它为准。 */
+#v-sqlconsole table.cs th.cs-rn .cs-resize-handle { display: none; }
+#v-sqlconsole table.cs .cs-resize-handle {
+  position: absolute; top: 0; right: -3px; width: 7px; height: 100%;
+  cursor: col-resize; z-index: 5; user-select: none;
+}
+#v-sqlconsole table.cs .cs-resize-handle::after {
+  content: ''; position: absolute; top: 30%; right: 3px; width: 1px; height: 40%;
+  background: transparent; transition: background .15s;
+}
+#v-sqlconsole table.cs.resizing .cs-resize-handle::after,
+#v-sqlconsole table.cs .cs-resize-handle:hover::after { background: var(--acc); }
 
 /* ---------- 「这一格」面板 ---------- */
 #v-sqlconsole .cell-panel { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r);

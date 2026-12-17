@@ -1639,6 +1639,9 @@
           <div id="edLink" class="edlink" hidden></div>
           <!-- Java 语义检查的波浪线层（javac diagnostics，绝对定位叠在正文上，不接鼠标事件） -->
           <div id="edDiag" class="eddiag" aria-hidden="true"></div>
+          <!-- 改动标尺（贴正文右边那一窄条）：一处改动一根短横，位置按它在整份文件里的行数比例摆。
+               绿＝未提交新增、黄＝未提交修改、红＝删除边界、蓝＝本页还没保存的改动。点一根就跳到那一行。 -->
+          <div id="edRail" class="edrail" hidden></div>
         </div>
         <!-- md 分栏预览（第六十五批）：只有「分栏」开着且当前是 md 编辑态才显示；渲染由 mdPrevSync 节流刷 -->
         <div id="mdPrev" aria-label="Markdown 实时预览"></div>
@@ -1664,6 +1667,7 @@
       <button class="ghost mini" id="edRoundGo" hidden
         title="在你旁边弹一扇小窗看这一轮的结论：可拖、可拽大小，不挡你对着代码看">看结果</button>
       <span class="muted" id="edPos">—</span>
+      <button id="edCopy" class="ghost mini" title="把这一份文件的完整正文复制到剪贴板（不是只复制选中那一段）；复制的是你此刻看到的这一版，没保存的改动也在里面">复制内容</button>
       <button id="edSave" class="primary" title="按这个文件原来的字符集（UTF-8/GBK）、BOM 与行尾（CRLF/LF）存回去；盘上这一份在你读出来之后又被动过就不写">保存（Ctrl+S）</button>
       <button id="edSaveAs" class="ghost" hidden title="不改盘上这一份，把当前正文存成一个新文件（路径得还不存在）">另存为新文件</button>
       <button id="edReload" class="ghost" hidden title="丢掉编辑框里这一版，重新读盘上的那份">重读磁盘版</button>

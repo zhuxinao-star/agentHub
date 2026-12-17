@@ -300,13 +300,17 @@ public final class FsBrowser {
      * （切工作区时树和这张卡片同时到，不再各起一条递归 svn status 抢同一块盘）。
      */
     private RepoStat repoStat(Git.Root r, String dir) {
-        Git.StatusList sl = Git.statusUnder(r.cmdDir());
+        // 与目录树、改动清单共用同一张 30 秒仓库快照（Git.statusForTree）：以前这里走不缓存的
+        // Git.statusUnder 再额外起一条 git branch，容器工作区第一次体检要重跑十来个仓库的
+        // git status + 十来个 git branch；启动后第一次进会话页，前端又 await 这份体检，整页白等十几秒。
+        // 分支名本来就在 status --porcelain -b 的头记录里，不用再起进程。
+        Git.StatusList sl = Git.statusForTree(r.cmdDir());
         Map<String, Object> ri = new LinkedHashMap<>();
         ri.put("rel", r.display());
         ri.put("root", r.path());
         ri.put("kind", r.kind() == Git.Kind.GIT ? "git" : "svn");
         ri.put("label", r.label());
-        ri.put("branch", r.kind() == Git.Kind.GIT ? Git.branch(r.path()) : null);
+        ri.put("branch", r.kind() == Git.Kind.GIT ? sl.branch() : null);
         ri.put("above", !r.path().equals(dir) && (r.prefix() == null || r.prefix().isEmpty()));
         List<String> changed = new ArrayList<>();
         for (String k : sl.byRel().keySet()) if (!k.isEmpty() && !".".equals(k)) changed.add(k);
@@ -647,9 +651,9 @@ public final class FsBrowser {
                 + "存回去改不动编码就没法保证，所以这一份不能编辑（请用原编辑器改）。");
         }
         if (!roundTrip) return new Enc(charset, bom, eol, false, "按 GBK 解出来的正文编不回原来那些字节，这一份不能编辑。");
-        if (EOL_MIXED.equals(eol)) return new Enc(charset, bom, eol, false,
-            "这份文件的行尾是混着的（" + EOL_CRLF + " 与 " + EOL_LF + " 都有，或夹着老 Mac 的单独 \\r），"
-            + "界面里编辑会把整本统一成一种写法。要改请用「另存为新文件」，或先在编辑器里统一行尾。");
+        // 行尾混写（CRLF 与 LF 都有，或夹着老 Mac 的 \r）照样给编辑：用户点单「小改动我要自己改了提交」。
+        // 存回去时不是整本换一种写法——encode() 会逐行沿用原文件那一句的行尾，只有新敲/改过的行才补成主流那一档，
+        // 这样 git 里只出现真正改过的那几行，不会因为换行尾变成全文重写。
         return new Enc(charset, bom, eol, true, null);
     }
 
@@ -727,6 +731,8 @@ public final class FsBrowser {
 
         Enc enc;
         long diskMtime = -1;
+        // 盘上原字节留一份：混合行尾的文件要按原样逐行沿用行尾（见 encode），只有真改过的行才换写法
+        byte[] raw = null;
         if (exists) {
             long size;
             try { size = Files.size(p); } catch (IOException e) { out.put("error", "读不到文件大小: " + e.getMessage()); return out; }
@@ -735,7 +741,6 @@ public final class FsBrowser {
                     + "，界面里的正文只是开头一段，存回去会把后面丢掉，所以这一份不写。");
                 return out;
             }
-            byte[] raw;
             try { raw = Files.readAllBytes(p); } catch (IOException e) { out.put("error", "读不到文件: " + e.getMessage()); return out; }
             enc = detect(raw);
             if (!enc.writable()) { out.put("error", enc.why()); out.put("charset", enc.charset()); return out; }
@@ -761,7 +766,7 @@ public final class FsBrowser {
         }
 
         byte[] bytes;
-        try { bytes = encode(content, enc); }
+        try { bytes = encode(content, enc, raw); }
         catch (Exception e) {
             out.put("error", "这份正文按 " + enc.charset() + " 编不出来（里面有这个编码写不下的字符）："
                 + e.getClass().getSimpleName() + " " + e.getMessage() + "。没有写任何东西，原文件还是原来那份。");
@@ -1893,14 +1898,18 @@ public final class FsBrowser {
      * 正文 → 字节：先按原文件的行尾写法换算，再按原字符集编码（编不下就抛，让调用方拒写）。
      *
      * <p>为什么要换算：{@code <textarea>} 按 HTML 规范把行尾统一成 {@code \n} 交出来，
-     * 一份 CRLF 的文件原样写回去就成了 LF——那正是「改了编码格式」。detect 已保证整本只有一种行尾，
-     * 所以这里按那一种补回来，用户新敲的行也跟着同一个写法。
+     * 一份 CRLF 的文件原样写回去就成了 LF——那正是「改了编码格式」。所以这里按原文件那一档补回来，
+     * 用户新敲的行也跟着同一个写法。混合行尾的文件走 {@link #mixedEolKeep}：逐行沿用原来那一句的行尾，
+     * 不整本统一（整本统一等于「全文重写」，git 里看不出你到底改了哪几行）。
+     *
+     * @param original 盘上原来的字节；新建文件时为 null
      */
-    private static byte[] encode(String content, Enc enc) throws java.io.IOException {
+    private static byte[] encode(String content, Enc enc, byte[] original) throws java.io.IOException {
         String text = content;
         if (text.endsWith("\r")) text = text.substring(0, text.length() - 1);   // 别把半个 \r 配上新补的 \n
         String unix = text.replace("\r\n", "\n").replace("\r", "\n");
-        String body = EOL_CRLF.equals(enc.eol()) ? unix.replace("\n", "\r\n") : unix;
+        String body = EOL_MIXED.equals(enc.eol()) && original != null ? mixedEolKeep(unix, enc, original)
+            : (EOL_CRLF.equals(enc.eol()) ? unix.replace("\n", "\r\n") : unix);
         java.nio.charset.Charset cs = java.nio.charset.Charset.forName(enc.charset());
         java.nio.charset.CharsetEncoder e = cs.newEncoder()
             .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
@@ -1913,6 +1922,43 @@ public final class FsBrowser {
         System.arraycopy(bom, 0, all, 0, bom.length);
         System.arraycopy(one, 0, all, bom.length, one.length);
         return all;
+    }
+
+    /**
+     * 混合行尾的文件存回去：逐行沿用原文件那一句的行尾，只有新敲／改过的行才补成主流那一档。
+     *
+     * <p>为什么不整本统一：这份文件本来就是 CRLF、LF 混着，一刀切成一种写法，git 里就是「全文重写」——
+     * 用户只想改几行，却交出一整个文件的 diff，还是他自己都看不出改了哪儿的那种。
+     * 按行沿用之后，diff 里只剩真正动过的行。
+     *
+     * <p>唯一会跟着变的边角：同一句正文在文件里出现多次、而行尾写得不一样时，按第一处那一条算。
+     */
+    private static String mixedEolKeep(String unix, Enc enc, byte[] original) {
+        byte[] body = original;
+        if (enc.bom() && body.length >= 3) body = java.util.Arrays.copyOfRange(body, 3, body.length);
+        String orig;
+        try { orig = new String(body, java.nio.charset.Charset.forName(enc.charset())); }
+        catch (Exception e) { orig = ""; }                          // 解不动就退回「全按主流补」，正文不丢
+        Map<String, String> eolOf = new HashMap<>();
+        int crlfN = 0, lfN = 0, crN = 0, i = 0, lineStart = 0;
+        while (i < orig.length()) {
+            char c = orig.charAt(i);
+            if (c != '\r' && c != '\n') { i++; continue; }
+            String eol;
+            if (c == '\r' && i + 1 < orig.length() && orig.charAt(i + 1) == '\n') { eol = "\r\n"; crlfN++; i += 2; }
+            else if (c == '\r') { eol = "\r"; crN++; i++; }
+            else { eol = "\n"; lfN++; i++; }
+            eolOf.putIfAbsent(orig.substring(lineStart, i - eol.length()), eol);
+            lineStart = i;
+        }
+        String dom = crlfN >= lfN && crlfN >= crN ? "\r\n" : (lfN >= crN ? "\n" : "\r");
+        String[] lines = unix.split("\n", -1);
+        StringBuilder sb = new StringBuilder(unix.length() + 64);
+        for (int k = 0; k < lines.length; k++) {
+            if (k > 0) sb.append(eolOf.getOrDefault(lines[k - 1], dom));
+            sb.append(lines[k]);
+        }
+        return sb.toString();
     }
 
     /**

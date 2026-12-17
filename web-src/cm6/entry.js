@@ -370,6 +370,96 @@ function stateWithOpt(state, name, on) {
   return state.update({ effects: box.reconfigure(optVal(name, !!on)) }).state;
 }
 
+/* ---------- PL/SQL 顶层块折叠（「全部折叠」按钮） ----------
+   第七十二批那枚按钮的语义：.sql/.prc/.pkb/.pkh/.pks/.pck/.fnc/.trg 文件里，
+   把每个顶层 BEGIN…END、IF…END IF、LOOP…END LOOP、CASE…END、CREATE PROCEDURE/FUNCTION/TRIGGER
+   各收成一行；嵌套块留给行号旁的折叠标记单个收。用行扫描而不是语法树：PL/SQL 没有对应语言包，
+   字符串、-- 与 框注释、双引号标识符里的词一律跳过，不误认。 */
+const DOC_PATH = StateField.define({
+  create: () => '',
+  update: v => v,
+});
+const PLSQL_EXT = /\.(sql|prc|pkb|pkh|pks|pck|fnc|trg)$/i;
+
+/** 扫出顶层 PL/SQL 块在文档里的偏移区间（闭区间按行尾算，和 foldGutter 的折叠口径一致）。 */
+function plsqlBlockRanges(state) {
+  const doc = state.doc, lines = doc.lines;
+  const ranges = [], stack = [], pending = new Map();
+  let prev = '', inStr = false, inBlock = false;
+  for (let ln = 1; ln <= lines; ln++) {
+    const line = doc.line(ln), text = line.text;
+    let ch = 0, lineCmt = false;
+    while (ch < text.length) {
+      const c = text[ch], nx = text[ch + 1] || '';
+      if (inBlock) { if (c === '*' && nx === '/') { inBlock = false; ch += 2; } else ch++; continue; }
+      if (lineCmt) break;
+      if (inStr) { if (c === "'") { if (nx === "'") ch += 2; else { inStr = false; ch++; } } else ch++; continue; }
+      if (c === '-' && nx === '-') { lineCmt = true; ch += 2; continue; }
+      if (c === '/' && nx === '*') { inBlock = true; ch += 2; continue; }
+      if (c === "'") { inStr = true; ch++; continue; }
+      if (c === '"') { const j = text.indexOf('"', ch + 1); ch = j < 0 ? text.length : j + 1; continue; }
+      if (!/[A-Za-z_]/.test(c)) { ch++; continue; }
+      let j = ch + 1;
+      while (j < text.length && /[A-Za-z0-9_$#]/.test(text[j])) j++;
+      const w = text.slice(ch, j).toUpperCase();
+      const depth = stack.length;
+      if (w === 'BEGIN') {
+        const p = pending.get(depth) || {};
+        stack.push({ line: ln, ch, depth, decl: p.declare || null,
+          create: (p.create && p.create.want) ? p.create : null });
+        pending.delete(depth);
+      } else if (w === 'IF' || w === 'LOOP' || w === 'CASE') {
+        if (prev !== 'END') stack.push({ line: ln, ch, depth });
+      } else if (w === 'END') {
+        const f = stack.pop();
+        if (f && f.depth === 0) {
+          const s = f.decl || f.create || f;
+          if (ln > s.line) ranges.push({ from: doc.line(s.line).from + s.ch, to: line.from + text.length });
+        }
+      } else if (w === 'DECLARE') {
+        const p = pending.get(depth) || {};
+        p.declare = { line: ln, ch };
+        pending.set(depth, p);
+      } else if (w === 'CREATE') {
+        const p = pending.get(depth) || {};
+        p.create = { line: ln, ch, want: false, seen: false };
+        pending.set(depth, p);
+      } else {
+        const p = pending.get(depth);
+        if (p && p.create && !p.create.seen && w !== 'OR' && w !== 'REPLACE') {
+          p.create.seen = true;
+          p.create.want = w === 'PROCEDURE' || w === 'FUNCTION' || w === 'TRIGGER';
+        }
+      }
+      prev = w;
+      ch = j;
+    }
+  }
+  ranges.sort((a, b) => a.from - b.from || b.to - a.to);
+  return ranges;
+}
+
+/** 全部折叠：只折顶层块，返回折了多少个（0＝这一页没认出可折块，调用方把原因写在状态行上）。 */
+function foldAll(view) {
+  if (!view) return 0;
+  const path = view.state.field(DOC_PATH, false) || '';
+  if (!PLSQL_EXT.test(path)) return 0;
+  const ranges = plsqlBlockRanges(view.state);
+  if (!ranges.length) return 0;
+  const folded = view.state.field(foldState, false);
+  const effects = [];
+  for (const r of ranges) {
+    let has = false;
+    if (folded) folded.between(r.from, r.to, (from, to) => {
+      if (from === r.from && to === r.to) { has = true; return false; }
+      return undefined;
+    });
+    if (!has) effects.push(foldEffect.of(r));
+  }
+  if (effects.length) view.dispatch({ effects });
+  return ranges.length;
+}
+
 /* 折叠这套快捷键自己列：内核的 foldKeymap 把 Ctrl-Alt-[ 绑在 foldAll（连类一起收）上，
    和头部按钮的口径不一样，按键与按钮各折各的会让人按完不知道看哪个。这里不用它的 foldKeymap，
    Ctrl-Shift-[ / ] 仍是「折/展光标所在这一块」，Ctrl-Alt-[ / ] 改成与按钮同一条命令。 */
@@ -404,6 +494,7 @@ function createState({ doc, path, readOnly, wrap, ws }) {
       closeBrackets(),
       OPT_BOX.wrap.of(optVal('wrap', !!wrap)),
       OPT_BOX.ws.of(optVal('ws', !!ws)),
+      DOC_PATH.init(() => String(path || '')),
       lensField,
       EditorState.tabSize.of(4),
       indentUnit.of('  '),
@@ -434,5 +525,5 @@ function createView({ parent, state, onDoc, onCursor, onState, onLens }) {
 }
 
 export { VERSION, EditorState, EditorView, createState, createView, langOf,
-  unfoldAll, foldMethods, methodFolds, foldedCount, setOpt, stateWithOpt, optIs,
+  unfoldAll, foldMethods, foldAll, methodFolds, foldedCount, setOpt, stateWithOpt, optIs,
   decls, setLenses };

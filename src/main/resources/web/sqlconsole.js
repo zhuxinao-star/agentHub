@@ -945,6 +945,7 @@ function csRender() {
       <button class="ghost small" data-tip="折叠光标所在那一块：BEGIN…END、IF…END IF、LOOP…END LOOP、CASE…END CASE，DECLARE／CREATE 过程·函数·触发器跟着自己的 BEGIN 一起折（行号右边那颗 ▾ 也能点）。没有可折的块会照实说。" onclick="csFoldHere()">▾</button>
       <button class="ghost small" data-tip="全部折叠：把语句框里认得出的块一层层都折起来，先看骨架再逐块展开看。" onclick="csFoldAll()">⇊</button>
       <button class="ghost small" data-tip="展开全部：把语句框里折起来的块全部摊开（一个块都不留）。" onclick="csUnfoldAll()">⇈</button>
+      <button class="ghost small" id="csFmtBtn" data-tip="格式化：按 Oracle / PL/SQL 规则整理语句——关键字、数据类型、函数名大写，子句换行，2 空格缩进；字符串、注释、绑定变量原样保留。有选中只格式化选中那一段，没选中格式化整框。快捷键 Ctrl+Shift+F。只改编辑框，按 ▶ 才会执行。" onclick="csFormatSql()">格式化</button>
       <span class="cs-sep"></span>
       <button class="ghost" data-tip="打开本地 .sql / .txt 文件" onclick="$('#csFileIn').click()">📂</button>
       <input type="file" id="csFileIn" accept=".sql,.txt" style="display:none;width:0" onchange="csFileLocal(this)">
@@ -978,6 +979,7 @@ function csRender() {
           <button class="ghost small cs-fb-close" id="csFindClose" title="关闭（Esc）">×</button>
         </div>
         <textarea id="csSql" class="code" placeholder="SELECT * FROM 表名 WHERE id = ?" oninput="csUserEdited()"
+          onkeydown="if(event.shiftKey&&event.ctrlKey&&(event.key==='F'||event.key==='f')){event.preventDefault();csFormatSql();}"
           ondblclick="csShapeGrabWord()" onclick="if(event.detail===3)csShapeTripleFire()"></textarea>
       </div>
       <div id="csSqlHint" class="sq-sqlhint" style="font-size:12px"></div>
@@ -1285,6 +1287,104 @@ function csExecText() {
   const sel = (ta.value || "").slice(ta.selectionStart || 0, ta.selectionEnd || 0);
   return sel.trim() ? sel : (ta.value || "");
 }
+/* ==================== 第 89 轮：SQL 格式化（Oracle / PL/SQL 规则） ====================
+   工具栏【格式化】与 Ctrl+Shift+F 共用同一条：有选中就只格式化选中那一段，没选中格式化整框；
+   只改编辑框里的文字（走正常编辑通知，标未保存、重排绑定值），不发任何请求、不动库。
+   内核用随包的 sql-formatter（首次点才懒加载），方言固定 plsql（Oracle）：
+   关键字/数据类型/函数名大写、子句换行、2 空格缩进；字符串/注释/双引号标识符/绑定变量原样保留。 */
+let sqFmtPromise = null;
+function sqFmtLoad() {
+  if (window.sqlFormatter && typeof window.sqlFormatter.format === "function") return Promise.resolve(window.sqlFormatter);
+  if (sqFmtPromise) return sqFmtPromise;
+  sqFmtPromise = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = sqAsset("vendor/sqlformat/sql-formatter.min.js") + (window.__HUB_ASSET_TS || ("?t=" + Date.now()));
+    s.onload = () => (window.sqlFormatter && typeof window.sqlFormatter.format === "function")
+      ? resolve(window.sqlFormatter) : reject(new Error("格式化内核加载后没挂上全局 sqlFormatter"));
+    s.onerror = () => reject(new Error("格式化内核文件没取到"));
+    document.head.appendChild(s);
+  }).catch(e => { sqFmtPromise = null; throw e; });
+  return sqFmtPromise;
+}
+
+/** 在随包的 plsql 方言上补一处 Oracle 口径：REPLACE 既是函数名也是 CREATE OR REPLACE 的关键字，
+    内核默认把它归进函数表，导致过程头的 replace 不被大写；这里把它挪回关键字表。 */
+let sqFmtDialect = null;
+function sqFmtDialectGet(lib) {
+  if (sqFmtDialect) return sqFmtDialect;
+  const base = lib && lib.plsql;
+  if (!base || !base.tokenizerOptions) return null;
+  const t = base.tokenizerOptions;
+  const kws = (t.reservedKeywords || []).slice();
+  if (!kws.includes("REPLACE")) kws.push("REPLACE");
+  sqFmtDialect = Object.assign({}, base, { tokenizerOptions: Object.assign({}, t, {
+    reservedKeywords: kws,
+    reservedFunctionNames: (t.reservedFunctionNames || []).filter(x => x !== "REPLACE")
+  }) });
+  return sqFmtDialect;
+}
+
+async function csFormatSql() {
+  const cm = window.__csCm, ta = $("#csSql");
+  let useSel = false, raw = "", selText = "";
+  if (cm) {
+    selText = (cm.somethingSelected && cm.somethingSelected()) ? cm.getSelection() : "";
+    if (selText.trim()) { useSel = true; raw = selText; } else raw = csSqlGet();
+  } else if (ta) {
+    const val = ta.value || "";
+    selText = val.slice(ta.selectionStart || 0, ta.selectionEnd || 0);
+    if (selText.trim()) { useSel = true; raw = selText; } else raw = val;
+  }
+  if (!raw || !raw.trim()) { toast("语句框是空的：先写或粘一段 SQL 再格式化", true); return; }
+  let lib;
+  try { lib = await sqFmtLoad(); } catch (e) {
+    toast("格式化内核没加载成：" + ((e && e.message) || e) + "；语句原样没动", true);
+    return;
+  }
+  let out;
+  try {
+    const cfg = {
+      keywordCase: "upper",
+      dataTypeCase: "upper",
+      functionCase: "upper",
+      identifierCase: "preserve",
+      tabWidth: 2,
+      useTabs: false,
+      linesBetweenQueries: 1,
+      expressionWidth: 80
+    };
+    const dialect = sqFmtDialectGet(lib);
+    out = (dialect && typeof lib.formatDialect === "function")
+      ? lib.formatDialect(raw, Object.assign({ dialect }, cfg))
+      : lib.format(raw, Object.assign({ language: "plsql" }, cfg));
+  } catch (e) {
+    toast("格式化失败（语句原样没动）：" + ((e && e.message) || e), true);
+    return;
+  }
+  if (out === raw) { toast(useSel ? "选中的这一段已经是格式化好的" : "语句已经是格式化好的"); return; }
+  if (cm) {
+    if (useSel) cm.replaceSelection(out);
+    else {
+      const last = cm.lastLine();
+      cm.replaceRange(out, { line: 0, ch: 0 }, { line: last, ch: cm.getLine(last).length }, "+sqlformat");
+    }
+    cm.focus();
+  } else if (ta) {
+    if (useSel) {
+      const s = ta.selectionStart || 0, e = ta.selectionEnd || 0;
+      ta.value = ta.value.slice(0, s) + out + ta.value.slice(e);
+      ta.focus();
+      ta.setSelectionRange(s, s + out.length);
+    } else {
+      ta.value = out;
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+    }
+    csUserEdited();           // 回落框不会触发 CodeMirror 的 change，这里手动走一遍未保存/绑定同步
+  }
+  toast(useSel ? "已按 Oracle 规则格式化选中的那一段" : "已按 Oracle 规则格式化整框");
+}
+
 /** 定高 340px：语句多时框内上下滚（横向长行不折行、横向滚），不再把整页撑长。 */
 /** 编辑框高度跟右侧那一块走（与 SSH 页同款：按钮区钉在上、编辑框吃中间、结果区在底下）。
  *  只量 #csEditorWrap，不拿视口百分比硬算——右栏多高由布局给，改窗口/改分栏都跟着。 */
@@ -1342,7 +1442,8 @@ async function csCmInit() {
       extraKeys: { "Ctrl-Space": c => csShowObjHint(c, true),
         "Ctrl-F": () => csFindOpen("find"), "Cmd-F": () => csFindOpen("find"),
         "Ctrl-H": () => csFindOpen("replace"), "Cmd-Alt-F": () => csFindOpen("replace"),
-        "Ctrl-Q": c => csFoldHere(), "Ctrl-Alt-Q": () => csFoldAll(), "Shift-Ctrl-Q": () => csUnfoldAll() }
+        "Ctrl-Q": c => csFoldHere(), "Ctrl-Alt-Q": () => csFoldAll(), "Shift-Ctrl-Q": () => csUnfoldAll(),
+        "Shift-Ctrl-F": () => csFormatSql() }
     });
     // 第 79 轮：高度不再按视口百分比硬算——右栏布局定多高，编辑框就吃掉中间那一块
     cm.on("change", () => { window.__csFoldVer = (window.__csFoldVer || 0) + 1; csUserEdited();
@@ -5858,13 +5959,45 @@ function csTbl(cols, rows, notes, oc) {
     const type = (nz.type || "").trim();
     const tip = `字段名：${c}\n类型：${type || "没取到"}\n中文注释：${comment || "没有"}${comment ? "" : "\n为什么没有：" + (nz.reason || "后端没回原因")}${nz.table ? "\n对上的表：" + nz.table + "." + nz.column : ""}`
       + `\n点击表头可按这一列排序：升序 → 降序 → 还原。`;
-    return `<th data-cn="${esc(String(c))}" data-ct="${esc(type)}" data-cc="${esc(comment)}" data-tip="${esc(tip)}" onclick="csSortTbl(this)"><span class="cs-f">${esc(String(c))}</span></th>`;
+    return `<th data-cn="${esc(String(c))}" data-ct="${esc(type)}" data-cc="${esc(comment)}" data-tip="${esc(tip)}" onclick="csSortTbl(this)"><span class="cs-f">${esc(String(c))}</span><span class="cs-resize-handle"></span></th>`;
   }).join("");
   const body = (rows || []).map((row, ri) => `<tr data-rno="${ri + 1}"><td class="cs-rn">${ri + 1}</td>${(row || []).map((v, ci) =>
     cellTd(v, { col: cols[ci], row: ri + 1, oc })).join("")}</tr>`).join("");
   return `<div class="cs-scroll"><table class="cs"><tr><th class="cs-rn">#</th>${head}</tr>
     ${body || `<tr><td class="cs-rn">—</td><td colspan="${cols.length}" class="muted">结果集 0 行（列头与注释照给）</td></tr>`}</table></div>`;
 }
+
+/* 表头拖拽调列宽：每个 th 最右边一条 7px 的把手（.cs-resize-handle）。
+   mousedown → 记下起始鼠标 X 与 th 当前 width；mousemove 改 th.style.width；mouseup 收尾。
+   挂在 window 上，这样拖拽中鼠标移出表头也不会丢事件；每个 table 重画都能点到——因为 handle 是跟着 csTbl() 生成的。 */
+window.addEventListener('mousedown', (e) => {
+  const h = e.target.closest && e.target.closest('.cs-resize-handle');
+  if (!h || !h.closest('#v-sqlconsole')) return;
+  e.preventDefault();
+  const th = h.closest('th');
+  const table = h.closest('table.cs');
+  if (!th || !table) return;
+  table.classList.add('resizing');
+  const ths = Array.from(table.rows[0].cells);
+  const idx = ths.indexOf(th);
+  if (idx < 0) { table.classList.remove('resizing'); return; }
+  const startX = e.clientX;
+  const startW = th.getBoundingClientRect().width;
+  // 最小宽度 40px，防止拖到看不见
+  const MIN_W = 40;
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX;
+    th.style.width = Math.max(MIN_W, startW + dx) + 'px';
+    th.style.minWidth = th.style.width;
+  };
+  const onUp = () => {
+    table.classList.remove('resizing');
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+});
 
 /** 点表头排序（第 75 轮返工）：一次升序、二次降序、三次还原原序。NULL 恒排最后；
  *  整列都是纯数字就按数值排，否则按本地化文本排（numeric 让 "15" 排在 "4" 后面）。
@@ -6271,6 +6404,6 @@ window.SQLConsole = { enter: enter, mountDatasources: mountDatasources };
 (window.AgentHubToolbox = window.AgentHubToolbox || []).push(() => mountDatasources());
 
 /* 迁来的页面里有大量行内 onclick/onchange：这些函数必须挂到 window 上才找得到。 */
-Object.assign(window, {__osPick, cellPanelHtml, cpCellClose, cpCellCopy, cpCellDownload, cpCellFull, cpCellSetWrap, cpCellWrap, cpSql, csAliasMap, csAutoSig, csBatchAckModal, csBatchPrecheck, csBindValue, csBrowseOpen, csBuildBody, csBuiltinCands, csBuiltinGroup, csClearErrMarks, csCmInit, csCmModeSync, csColHint, csColItems, csColsAsk, csColsCached, csColsInvalidate, csColsMemo, csCompileErrorsFill, csCompileErrorsPaint, csCompileTarget, csDdlHtml, csDdlIdle, csDdlPartHtml, csDdlStyleNote, csDecodeBytes, csDynTip, csEditorPhrase, csEnvChanged, csEnvLabel, csErrJump, csExecText, csFileDel, csFileDownload, csFileLocal, csFileOpenServer, csFilePaintState, csFileRefresh, csFileSave, csFileSaveServer, csFillEnvSelect, csFillSkeleton, csFoldAll, csFoldHere, csUnfoldAll, csHasPlsqlBlock, csHazardBits, csHazardEntryHtml, csHazardModal, csHintRepop, csLoadDialects, csLoadSig, csMarkErrLines, csMarkManual, csModeChanged, csMultiAck, csMultiCallGuard, csMultiGuard, csMultiWhere, csNameHint, csObjCands, csObjIndex, csObjPrefix, csObjectsLoad, csPaintCap, csPaintColState, csPaintHint, csPaintMulti, csPaintObjState, csPaintResult, csPaintSheets, csPaintSig, csPaintState, csPullSource, csPullSourceIntoEditor, csReloadEnvs, csRender, csRepaint, csRoutineCands, csRoutinesLoad, csRtPhrase, csRun, csRunMulti, csSend, csShapeAlterPreviewHtml, csShapeCell, csShapeConsKind, csShapeEditApply, csShapeEditGridHtml, csShapeEditOpen, csShapeEditOps, csShapeEditPaint, csShapeEditPreview, csShapeGrabWord, csShapeHere, csShapeIdxConstraint, csShapeInList, csShapeOpen, csShapeOwnerHtml, csShapeSectionHtml, csShapeTripleFire, csShapeWordAtCursor, csSheetAdd, csSheetAddFrom, csSheetApply, csSheetAutoSig, csSheetById, csSheetClose, csSheetCommit, csSheetCur, csSheetEnvApply, csSheetFresh, csSheetKeepText, csSheetLabel, csSheetPaintResult, csSheetRestore, csSheetSigInvalidate, csSheetSwitch, csSheetSyncSel, csSheetTip, csSheets, csShowObjHint, csSigAlign, csSigSlot, csSortTbl, csSplitStmts, csSqlEdited, csSqlGet, csSqlSet, csSqlStripped, csSqlWords, csStaleHtml, csSyncBinds, csTab, csTableHint, csTableOf, csTbl, csTokenBefore, csUserEdited, csWholeIsBlock, openRuns, pickCell, pullSrc, showObjSource});
+Object.assign(window, {__osPick, cellPanelHtml, cpCellClose, cpCellCopy, cpCellDownload, cpCellFull, cpCellSetWrap, cpCellWrap, cpSql, csAliasMap, csAutoSig, csBatchAckModal, csBatchPrecheck, csBindValue, csBrowseOpen, csBuildBody, csBuiltinCands, csBuiltinGroup, csClearErrMarks, csCmInit, csCmModeSync, csColHint, csColItems, csColsAsk, csColsCached, csColsInvalidate, csColsMemo, csCompileErrorsFill, csCompileErrorsPaint, csCompileTarget, csDdlHtml, csDdlIdle, csDdlPartHtml, csDdlStyleNote, csDecodeBytes, csDynTip, csEditorPhrase, csEnvChanged, csEnvLabel, csErrJump, csExecText, csFileDel, csFileDownload, csFileLocal, csFileOpenServer, csFilePaintState, csFileRefresh, csFileSave, csFileSaveServer, csFillEnvSelect, csFillSkeleton, csFoldAll, csFormatSql, csFoldHere, csUnfoldAll, csHasPlsqlBlock, csHazardBits, csHazardEntryHtml, csHazardModal, csHintRepop, csLoadDialects, csLoadSig, csMarkErrLines, csMarkManual, csModeChanged, csMultiAck, csMultiCallGuard, csMultiGuard, csMultiWhere, csNameHint, csObjCands, csObjIndex, csObjPrefix, csObjectsLoad, csPaintCap, csPaintColState, csPaintHint, csPaintMulti, csPaintObjState, csPaintResult, csPaintSheets, csPaintSig, csPaintState, csPullSource, csPullSourceIntoEditor, csReloadEnvs, csRender, csRepaint, csRoutineCands, csRoutinesLoad, csRtPhrase, csRun, csRunMulti, csSend, csShapeAlterPreviewHtml, csShapeCell, csShapeConsKind, csShapeEditApply, csShapeEditGridHtml, csShapeEditOpen, csShapeEditOps, csShapeEditPaint, csShapeEditPreview, csShapeGrabWord, csShapeHere, csShapeIdxConstraint, csShapeInList, csShapeOpen, csShapeOwnerHtml, csShapeSectionHtml, csShapeTripleFire, csShapeWordAtCursor, csSheetAdd, csSheetAddFrom, csSheetApply, csSheetAutoSig, csSheetById, csSheetClose, csSheetCommit, csSheetCur, csSheetEnvApply, csSheetFresh, csSheetKeepText, csSheetLabel, csSheetPaintResult, csSheetRestore, csSheetSigInvalidate, csSheetSwitch, csSheetSyncSel, csSheetTip, csSheets, csShowObjHint, csSigAlign, csSigSlot, csSortTbl, csSplitStmts, csSqlEdited, csSqlGet, csSqlSet, csSqlStripped, csSqlWords, csStaleHtml, csSyncBinds, csTab, csTableHint, csTableOf, csTbl, csTokenBefore, csUserEdited, csWholeIsBlock, openRuns, pickCell, pullSrc, showObjSource});
 
 })();

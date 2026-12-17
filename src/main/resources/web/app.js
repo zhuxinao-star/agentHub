@@ -2763,8 +2763,11 @@ async function loadWorkspaces(withStat) {
   gsWsRestore();   // 名单回来了：交给它决定要不要回到上次亲手挑的那个（只试一次，不影响别的默认落点）
   if (view === 'workspaces') { renderWsGrid(withStat); if (withStat) enrichGrid(); }
   if (sessTab === 'hidden') renderHiddenList();   // 「已隐藏」视图正开着时，名单回来了就按最新的重画
+  // 体检（/api/fs/stat 要起 git status，容器目录里的多个仓库加起来慢则十几秒）不许挡住返回：
+  // 会话页 ENTER.sessions 会 await 这一份再拉会话树，以前这里 await 直接把整页卡到体检完。
+  // 名单一回来先把页面画出来，体检结果回来再 patchWsStat 补卡片上的药丸。
   const cur = currentDir();
-  if (cur) await enrichWs(cur);
+  if (cur) enrichWs(cur).catch(() => { });
   updateWriteHint();
 }
 
@@ -7100,8 +7103,33 @@ function fsFlatPaint() {
       + `· ${r.repos.length} 个仓库 · ${r.total} 个改动文件 · 用了 ${esc(cost)}`
       + `（找仓库 ${r.scanMs || 0} 毫秒 / 问每个仓库 ${r.statusMs || 0} 毫秒）</span>`;
   }
+  // 重画前先把 section / 仓库组的 open 状态记下来（untracked 默认是收缩的，手动展开一点文件就又收回去）
+  const openMap = fsFlatCollectOpen(box);
   box.innerHTML = fsFlatHtml(r);
   fsApplySel(box);
+  fsFlatRestoreOpen(box, openMap);
+}
+/** 在改动清单重画前收集当前 DOM 里每个 section / 仓库组的 open 状态——
+ *  untracked section 默认是收缩的，用户手动展开后，点文件打开会触发 edOpen → edFlatEnter → edFlatPaint 重画，
+ *  新 HTML 又按默认把 untracked 画成收缩的。先把状态记下来，重画后逐个还原。 */
+function fsFlatCollectOpen(box) {
+  const map = new Map();
+  if (!box) return map;
+  box.querySelectorAll('details.fsec, details.fgrp').forEach(d => {
+    const key = (d.classList.contains('fsec') ? 'sec::' : 'grp::')
+      + ((d.querySelector(':scope > summary > b') || {}).textContent || '');
+    if (key) map.set(key, d.open);
+  });
+  return map;
+}
+/** 重画后按 key 还原 open 状态。key 对不上（新仓库、新 section）的 details 保留 HTML 里默认的 open 状态。 */
+function fsFlatRestoreOpen(box, prevMap) {
+  if (!box) return;
+  box.querySelectorAll('details.fsec, details.fgrp').forEach(d => {
+    const key = (d.classList.contains('fsec') ? 'sec::' : 'grp::')
+      + ((d.querySelector(':scope > summary > b') || {}).textContent || '');
+    if (key && prevMap && prevMap.has(key)) d.open = prevMap.get(key);
+  });
 }
 $('#fsViewTree').onclick = () => fsSetView('tree');
 $('#fsViewFlat').onclick = () => fsSetView('flat');
@@ -9043,6 +9071,8 @@ async function edChgLoad(t, force) {
   t.chgAt = Date.now();
   t.chgStale = false;   // 刚按盘上这一份重问过，行号与正文对得上
   if (EDCM.view && edCur() === t && EDCM.tab === t.path) { edChgApply(); edChgFoot(t); }
+  // 标尺与底色同源：这一批行号刚校准过，刻度跟着重摆（顺带把「本页未保存」那套也重算，保存后就该空）
+  if (edCur() === t) { edRailCalc(); edRailPaint(); }
 }
 /** 把这一页的行号段刷到 .cm-line 元素上。行号用坐标反查，不按 DOM 序号猜——
  *  CM6 是虚拟滚动，DOM 里第一个行元素是视口顶那一行不是第 1 行，按序号刷会把颜色
@@ -9058,15 +9088,23 @@ function edChgApply() {
   ((t && t.chg && t.chg.ranges) || []).forEach(r => {
     for (let n = r.from; n <= r.to; n++) marks.set(n, r.type);
   });
+  // 本页还没保存的改动压在未提交那一档上面：用户此刻最关心「我刚敲的这几行在哪」
+  const umarks = new Map();
+  ((t && t._uh) || []).forEach(r => {
+    if (r.type === 'ud') umarks.set(r.from, 'ud');
+    else for (let n = r.from; n <= r.to; n++) umarks.set(n, 'u');
+  });
   content.querySelectorAll(':scope > .cm-line').forEach(el => {
     const box = el.getBoundingClientRect();
     if (!box.height) return;                       // 还没量出来：这行不动，等下一帧
     const pos = v.posAtCoords({ x: box.left + Math.min(8, box.width / 2), y: box.top + 2 });
     if (pos == null || pos < 0) return;            // 坐标换不出位置：不动，不猜
     let want = '';
-    try { want = marks.get(v.state.doc.lineAt(pos).number) || ''; } catch (e) { return; }
-    const cur = el.classList.contains('chg-a') ? 'a' : el.classList.contains('chg-m') ? 'm'
-      : el.classList.contains('chg-d') ? 'd' : '';
+    try {
+      const no = v.state.doc.lineAt(pos).number;
+      want = umarks.get(no) || marks.get(no) || '';
+    } catch (e) { return; }
+    const cur = ['a', 'm', 'd', 'u', 'ud'].find(k => el.classList.contains('chg-' + k)) || '';
     if (cur !== want) {                             // 类已正确就不再动：observer 由这条收敛，不会死循环
       if (cur) el.classList.remove('chg-' + cur);
       if (want) el.classList.add('chg-' + want);
@@ -9119,6 +9157,86 @@ function edChgFoot(t) {
     + (t.chgStale ? '（正文动过，底色可能过时——保存后自动校准）' : '');
 }
 
+/* ---------- 改动标尺（第七十六批，用户点单「改动的地方直接标记，点一下能定位」） ----------
+   正文右边那一窄条：一处改动一根短横，位置按它在整份文件里的行数比例摆，点一根就跳到那一行。
+   两套口径一起摆在上面，颜色分开——
+   ① 未提交改动（磁盘 vs 已提交版本，后端 /api/fs/diff-lines，绿/黄/红，与行底色同源同号）；
+   ② 本页还没保存的改动（现在这一版 vs 读出来那一版，蓝，用户敲一个字就跟着动）。
+   ②要自己算行级差异：先剪掉首尾相同的行，中间那段做一次 LCS；段落过大（>25 万格）就整段算一处，
+   绝不为了标个色把界面拖住。计算走 200ms 防抖（edRailSoon），落点在 t._uh 上缓存。 */
+const EDRAIL = { timer: 0 };
+function edRailSoon() {
+  if (EDRAIL.timer) return;
+  EDRAIL.timer = setTimeout(() => { EDRAIL.timer = 0; edRailCalc(); edChgApply(); edRailPaint(); }, 200);
+}
+function edRailCalc() {
+  const t = edCur();
+  if (!t || !t.loaded) return;
+  t._uh = t.text === t.orig ? [] : edEditHunks(t.orig, t.text);
+}
+/** 本页正文 vs 盘上那一份的逐行改动，行号按<b>当前正文</b>算。
+ *  返回 [{from,to,type:'u'|'ud'}]：u＝有一行或多行是改出来/新加的，ud＝纯删除（边界画在这一行上方）。 */
+function edEditHunks(aText, bText) {
+  const a = edPlain(aText).split('\n'), b = edPlain(bText).split('\n');
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const x = a.slice(p, a.length - s), y = b.slice(p, b.length - s);
+  if (!x.length && !y.length) return [];
+  if (!x.length) return [{ from: p + 1, to: p + y.length, type: 'u' }];       // 纯新增
+  if (!y.length) return [{ from: p + 1, to: p + 1, type: 'ud' }];             // 纯删除
+  if (x.length * y.length > 250000) return [{ from: p + 1, to: p + y.length, type: 'u' }];
+  const n = x.length, m = y.length, W = m + 1;
+  const dp = new Uint16Array((n + 1) * W);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * W + j] = x[i] === y[j] ? dp[(i + 1) * W + j + 1] + 1
+        : Math.max(dp[(i + 1) * W + j], dp[i * W + j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0, j = 0, run = -1;
+  const flush = (endJ) => { if (run >= 0) { out.push({ from: p + run + 1, to: p + endJ, type: 'u' }); run = -1; } };
+  while (j < m) {
+    if (i < n && x[i] === y[j]) { flush(j); i++; j++; continue; }
+    if (i < n && dp[(i + 1) * W + j] >= dp[i * W + j + 1]) i++;      // 这一行只留在旧版里（被删）
+    else { if (run < 0) run = j; j++; }                              // 这一行是新版里多出来的
+  }
+  flush(m);
+  return out;
+}
+/** 把两套改动摆到标尺上。位置按行号比例算，摊开多少行、滚到哪儿都不影响它——
+ *  它回答的是「改动在这份文件的哪一段」，不用滚来滚去找。 */
+function edRailPaint() {
+  const rail = $('#edRail');
+  if (!rail) return;
+  const t = edCur(), wrap = $('#edWrap');
+  if (!t || !t.loaded || !wrap || wrap.hidden || t.view !== 'edit') { rail.hidden = true; rail.innerHTML = ''; return; }
+  const total = Math.max(1, edPlain(t.text).split('\n').length);
+  const pos = (ln) => Math.min(100, Math.max(0, ((Math.min(Math.max(1, ln), total) - 1) / Math.max(1, total - 1)) * 100));
+  const items = [];
+  ((t.chg && t.chg.ranges) || []).forEach(r => items.push({ ln: r.from, type: r.type, stale: !!t.chgStale,
+    tip: (r.type === 'a' ? '未提交新增' : r.type === 'm' ? '未提交修改' : '未提交删除（内容在这一行上方）')
+      + ' · 第 ' + r.from + (r.to > r.from ? '–' + r.to : '') + ' 行' + (t.chgStale ? '（正文动过，位置可能过时）' : '') }));
+  (t._uh || []).forEach(r => items.push({ ln: r.from, type: r.type,
+    tip: '本页还没保存 · 第 ' + r.from + (r.to > r.from ? '–' + r.to : '') + ' 行' }));
+  if (!items.length) { rail.hidden = true; rail.innerHTML = ''; return; }
+  items.sort((x, y) => x.ln - y.ln);
+  rail.hidden = false;
+  rail.innerHTML = items.map(it => '<i class="' + it.type + (it.stale ? ' stale' : '') + '" data-ln="' + it.ln
+    + '" style="top:' + pos(it.ln).toFixed(2) + '%" title="' + escA(it.tip + ' · 点这里跳过去') + '"></i>').join('');
+}
+$('#edRail').onclick = (e) => {
+  const i = e.target.closest('i');
+  if (!i) return;
+  const t = edCur();
+  if (!t || !t.loaded) return;
+  edJumpLine(t, Number(i.dataset.ln) || 1);
+  $$('#edRail i.on').forEach(x => x.classList.remove('on'));
+  i.classList.add('on');
+};
+
 /* 输入时先同步正文（保存随时可用），行数比对与查找计数合并到下一拍：
    大文件上每敲一个字就 split 两遍正文会跟手，这里最多一帧算一次。 */
 let edDirtyTimer = 0, edFindTimer = 0;
@@ -9168,6 +9286,7 @@ function edDirtyPaint() {
   $('#edSave').disabled = n === 0 || !t.meta.editable || t.saving;
   edPaintTabs();
   mdPrevSync();
+  edRailSoon();      // 正文一动：标尺上的「本页未保存」刻度跟着重算（200ms 防抖，连打不卡）
   if ($('#edFq').value.trim()) edFindSoon();
   // 查找替换弹层开着的：正文变了计数要跟（节流同一拍，保留现在停的那处序号）
   if (!$('#edRepModal').hidden && $('#repQ').value.trim()) edRepScanSoon();
@@ -9374,15 +9493,21 @@ $('#edTreeReload').onclick = () => {
    清单里的行点击与「推送…／取消 commit」等动作都走 document 委托，不在 #edTree 里也认。 */
 function edFlatEnter() {
   if (!EDFLAT.on) return;
-  const same = EDFLAT.dir === (gsDir() || '') && EDFLAT.data;
-  if (same && EDFLAT.at && Date.now() - EDFLAT.at <= FS_FRESH_MS) { edFlatLoad(); return; }
+  // 同一工作区、清单已经在屏上：什么都不做。
+  // 以前这里会走 edFlatLoad() → edFlatPaint()，把整段 HTML 重建一遍——点开一个文件就
+  // 展开的仓库组收回去、滚动位置也跳一下。用户点名「点哪个文件都别刷新、别收缩」。
+  // 真要最新清单的场合各有自己的入口且都带 fresh：平台动盘/一轮结束走 fsInvalidate、
+  // 头部「重读」按钮、换工作区走 edTreeFollowWs —— 不会漏掉。
+  if (EDFLAT.dir === (gsDir() || '') && EDFLAT.data) return;
   edFlatLoad(true);
 }
 function edFlatPaint() {
   const box = $('#edFlat');
   if (!box || !EDFLAT.data) return;
+  const openMap = fsFlatCollectOpen(box);
   box.innerHTML = fsFlatHtml(EDFLAT.data, 'ed:');
   fsApplySel(box);
+  fsFlatRestoreOpen(box, openMap);
 }
 async function edFlatLoad(fresh) {
   const box = $('#edFlat');
@@ -10278,6 +10403,7 @@ function edPaint() {
   edEnginePaint();
   edLocateSync();
   edFoldSync();
+  edRailSoon();          // 切页/换视图：标尺按这一页重算（隐藏与否由 edRailPaint 自己判）
   const note = $('#fileNote'), body = $('#fileBody'), wrap = $('#edWrap');
   if (!t) {
     edPathPaint(null);
@@ -10399,12 +10525,16 @@ function edFoot(t) {
     dirty.className = 'pill readonly';
     dirty.textContent = '未改动';
     save.disabled = true;
-    const byBtn0 = $('#edByte');
+    const byBtn0 = $('#edByte'), cpBtn0 = $('#edCopy');
     if (byBtn0) byBtn0.hidden = true;
+    if (cpBtn0) cpBtn0.hidden = true;
     asBtn.hidden = true; reBtn.hidden = true;
     return;
   }
   const m = t.meta;
+  // 「复制内容」：有正文就露出来（只读的也能复制——看不了改动不代表不能拿走原文）
+  const cpBtn = $('#edCopy');
+  if (cpBtn) cpBtn.hidden = !t.loaded;
   // 着色是哪一种、有没有因为文件太大而关掉，跟编码一样属于「这一页现在是什么状态」，恒显在底栏
   const lang = edCMOn() && t.cmLang ? ` · 着色 ${t.cmLang}` : '';
   // 「看字节码 / 看反编译」切换钮：只在反编译页签上露出来（第五十七批）
@@ -11271,19 +11401,14 @@ async function edDefRun(tok) {
   edDefPaint(r, tok);
 }
 
-/** 跳到那一条定义，并在这一页顶上留一句恒显回执：从哪儿来、按什么口径匹配、这不是 LSP。 */
-async function edDefJump(p, line, why) {
-  const from = (edCur() || {}).path || '';
-  const tok = EDDEF.tok;
+/** 跳到那一条定义。顶上不再留「按名字匹配、不是 LSP」的回执条（用户点名不要）。 */
+async function edDefJump(p, line) {
   EDDEF.timer = 0;
   edDefHide();
   await edOpen(p, line);
   const t = edCur();
   if (!t) return;
-  t.defNote = `找定义跳过来的（按名字匹配，不是 LSP）：「${tok}」→ ${baseName(p)}`
-    + (line ? ` 第 ${line} 行` : '') + (why ? `（${why}）` : '')
-    + (from ? `　来源文件：${baseName(from)}` : '')
-    + '　同一名字有多处时只按形状排了序，这一版不读语义，所以这一条未必是它。';
+  t.defNote = '';
   // 回执要把这一页重画一遍，重画时行号得停在那一行：把 jump 再挂回去，否则药丸会被 edGutter 改回「共 N 行」
   if (line) t.jump = line;
   edPaint();
@@ -11493,13 +11618,11 @@ function edLensClick(key, x, y) {
     if (!row) return;
     e.preventDefault();
     const p = row.dataset.usep, line = Number(row.dataset.usel) || 0;
-    const tok = $('#edUseName').textContent;
     edUseHide();
     await edOpen(p, line);
     const t = edCur();
     if (t) {
-      t.defNote = `从行尾徽标跳过来的（按名字统计，不是 LSP）：「${tok}」→ ${baseName(p)}`
-        + (line ? ` 第 ${line} 行` : '') + '　这一条未必就是你要的那一处：同名多处时按角色排了序，没读语义。';
+      t.defNote = '';                    // 同一口径：跳过来不留顶上那段说明条
       if (line) t.jump = line;
       edPaint();
     }
@@ -11668,6 +11791,24 @@ async function edSave(saveAsPath) {
 }
 
 $('#edSave').onclick = () => edSave('');
+/* 复制内容：把这一页的完整正文塞进剪贴板（t.text 与 CM6／文本框恒同步，所以拿到的就是你此刻看到的这一版，
+   没保存的改动也照复制）。只读文件同样能复制——「不能改」不影响「能拿走」。 */
+$('#edCopy').onclick = async () => {
+  const t = edCur();
+  if (!t || !t.loaded) return;
+  const txt = String(t.text == null ? '' : t.text);
+  if (!txt) { edSetSt('这一页是空的，没有可复制的内容', 'err'); return; }
+  let ok = false;
+  try { await navigator.clipboard.writeText(txt); ok = true; } catch {
+    // 剪贴板接口被拦（非安全上下文等）时走老路：借一个透明 textarea + execCommand
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove();
+    } catch { ok = false; }
+  }
+  edSetSt(ok ? `已复制全文（${txt.length} 个字符）` : '复制没成：浏览器拦了剪贴板，可以用 Ctrl+A、Ctrl+C', ok ? '' : 'err');
+};
 /* 反编译页签的两档切换（第五十七批）：「看字节码」＝javap -p -c 的助记符，「看反编译」＝回到源码级。
    换档就是重新问一次 /api/fs/decompile（引擎由参数点名，缓存按 mtime+size+engine 各存各的，二次切换零成本）。 */
 $('#edByte').onclick = async () => {
@@ -11737,6 +11878,12 @@ function edCloseMany(paths, keep) {
   if (!ED.tabs.length) { edCmDestroy(); edPaint(); return; }
   edPaint();
 }
+/** 把这一屏开着的所有标签页一次关掉——复用 edCloseMany，keep 传空就一页都不留；
+ *  关完窗口留在空态（用户单独点名"全部关完也不关窗"），要关整扇窗走右上角的 ✕。 */
+function edCloseAll() {
+  if (!ED.tabs.length) return;
+  edCloseMany(ED.tabs.map(t => t.path), '');
+}
 /** 标签页右键：按屏上从左到右那一排算「左边 / 右边 / 其它」（ED.tabs 的渲染顺序就是数组顺序）。
  *  三条一起摆，凑不够的那条不藏、置灰，并在悬停里说清是「左边没页」还是「只剩这一页」。 */
 $('#edTabs').addEventListener('contextmenu', (e) => {
@@ -11761,6 +11908,9 @@ $('#edTabs').addEventListener('contextmenu', (e) => {
     { label: `关闭其它（${others.length}）`, disabled: !others.length,
       title: others.length ? one(others.length, '除「' + baseName(p) + '」以外的') : '只剩这一页，没有其它可关',
       run: () => edCloseMany(others, p) },
+    { label: `关闭所有（${ED.tabs.length}）`, disabled: !ED.tabs.length,
+      title: '把这一屏开着的所有标签页一次关掉（有关没保存的会先问），不关窗',
+      run: () => edCloseAll() },
   ], e.clientX, e.clientY);
 });
 function edDirtyCount() { return ED.tabs.filter(t => t.loaded && t.text !== t.orig).length; }

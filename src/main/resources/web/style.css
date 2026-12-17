@@ -1537,6 +1537,27 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 .edcm .cm-content.chg-stale .cm-line.chg-m { background: rgba(210, 153, 34, .07); box-shadow: inset 3px 0 0 rgba(210, 153, 34, .35); }
 .edcm .cm-content.chg-stale .cm-line.chg-d { background: linear-gradient(to bottom, rgba(248, 81, 73, .22) 0 2px, transparent 2px);
   box-shadow: inset 3px 0 0 rgba(248, 81, 73, .35); }
+/* 本页还没保存的改动：蓝。与上面那三档（未提交，比的是磁盘 vs 已提交版本）同时存在时不打架，
+   蓝压在上层——用户此刻最关心的是「我刚敲的这几行在哪」。 */
+.edcm .cm-line.chg-u { background: rgba(56, 139, 253, .16); box-shadow: inset 3px 0 0 rgba(56, 139, 253, .9); }
+.edcm .cm-line.chg-ud { background: linear-gradient(to bottom, rgba(56, 139, 253, .6) 0 2px, rgba(56, 139, 253, .08) 2px);
+  box-shadow: inset 3px 0 0 rgba(56, 139, 253, .9); }
+
+/* ---------- 改动标尺：正文右边那一窄条 ----------
+   一处改动一根短横，位置按它在整份文件里的行数比例摆；点一根就跳到那一行。
+   配色沿用上面四档：绿＝未提交新增、黄＝未提交修改、红＝删除边界、蓝＝本页未保存。 */
+.edrail { position: absolute; top: 8px; bottom: 10px; right: 13px; width: 10px; z-index: 7;
+  pointer-events: none; }
+.edrail i { position: absolute; right: 0; width: 9px; height: 3px; border-radius: 2px;
+  cursor: pointer; pointer-events: auto; transition: width .12s, height .12s; }
+.edrail i:hover { width: 12px; height: 5px; }
+.edrail i.a { background: rgba(63, 185, 80, .95); }
+.edrail i.m { background: rgba(210, 153, 34, .95); }
+.edrail i.d { background: rgba(248, 81, 73, .95); }
+.edrail i.u { background: rgba(56, 139, 253, .95); }
+.edrail i.ud { background: rgba(56, 139, 253, .95); height: 2px; }
+.edrail i.stale { opacity: .4; }
+.edrail i.on { box-shadow: 0 0 0 2px var(--acc); }
 /* 行号槽与编辑区必须同一套字号与行高，否则跳一行就错位；两边上内边距也一样（10px） */
 .edgut { flex: 0 0 auto; margin: 0; padding: 10px 8px 10px 10px; min-width: 46px; text-align: right;
   font-family: var(--mono); font-size: 12px; line-height: 1.55; white-space: pre; overflow: hidden;
@@ -1573,6 +1594,10 @@ html.ed-dock-l .edsplit { left: calc(var(--ed-dock-w, 600px) - 5px); right: auto
 .edfind label { font-size: 12.5px; color: var(--fg2); flex: 0 0 auto; }
 .edfind input[type="search"] { width: 260px; }
 .edfind .muted { font-size: 11.5px; }
+/* 编辑器正文顶上那条说明条只留「硬错误」（读不出来 / 存不进去）。
+   只读原因、行尾混写、跳转回执、CM6 没加载这类解释不再占屏——用户点名「不管编辑什么文件都不要这种说明」；
+   编码、行尾、只读态在底栏 #edMeta 胶囊里恒显，悬停有完整口径。 */
+#fileNote.box.info, #fileNote.box.warn { display: none; }
 .edfoot { flex: 0 0 auto; flex-wrap: wrap; row-gap: 6px; }
 .edfoot #edPos { flex: 1 1 auto; min-width: 0; font-size: 12px; }
 /* 保存后的回执里那条备份路径很长，要能折得下，不然整条 foot 被撑出横向滚动 */
