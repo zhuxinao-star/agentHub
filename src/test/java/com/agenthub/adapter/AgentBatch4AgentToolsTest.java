@@ -43,7 +43,7 @@ public final class AgentBatch4AgentToolsTest {
 
     private static AgentAdapter.RunContext ctx(Path base, Sink sink, List<String> extraDirs, boolean allowWrite) {
         return new AgentAdapter.RunContext("probe-b4", null, "", base.toString(), true, allowWrite,
-            sink, null, null, null, null, null, null, extraDirs);
+            sink, null, null, null, null, null, null, null, extraDirs);
     }
 
     private static GatewayChat.ToolUse use(String name, String args) {

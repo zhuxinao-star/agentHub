@@ -41,7 +41,7 @@ public final class AgentBatch3Test {
 
     private static AgentAdapter.RunContext ctx(String taskId, Sink sink, Path dir) {
         return new AgentAdapter.RunContext(taskId, null, "", dir.toString(), false, true,
-            sink, null, null, null, null, null, null, null);
+            sink, null, null, null, null, null, null, null, null);
     }
 
     private static void waitDone(AgentBackgroundJobs.Job job, long ms) throws Exception {
