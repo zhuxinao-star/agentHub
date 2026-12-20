@@ -5,12 +5,20 @@
    清掉（防截图/转发时把凭证一起发出去）。本机使用地址里从来没有 t，这段等于没跑。 */
 (function () {
   try {
-    const t = new URLSearchParams(location.search).get('t');
+    const q = new URLSearchParams(location.search);
+    const t = q.get('t');
     if (t) {
       document.cookie = 'ah_t=' + encodeURIComponent(t) + '; path=/; SameSite=Lax; max-age=31536000';
       history.replaceState(null, '', location.pathname + location.hash);
     }
-  } catch (e) { /* 本机使用没有 t，这里永远不会走 */ }
+    // 密码登录页跳回来带的 ?st=会话：存进 sessionStorage（之后每个请求走请求头），并把地址栏清干净。
+    // 不依赖 Cookie——手机侧的浏览器不一定存 Cookie，只靠它后面的接口会全部 403。
+    const st = q.get('st');
+    if (st) {
+      try { sessionStorage.setItem('ah_s', st); } catch (e) { /* 存不进就只剩 Cookie 那一路 */ }
+      history.replaceState(null, '', location.pathname + location.hash);
+    }
+  } catch (e) { /* 本机使用没有 t，这段永远不会走 */ }
 })();
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -171,6 +179,14 @@ function reqTimeoutFor(u, opts) {
   for (const [re, ms] of REQ_LONG) if (re.test(p)) return ms;
   return REQ_TIMEOUT_MS;
 }
+/* 手机访问密码的会话（密码闸）：登录后存在 sessionStorage，每个请求走请求头带上去——本机使用时这里是空的，什么都不带。
+   SSE 连接没法带请求头，那两处改走 URL 参数 st（见 hubStreamUrl）。 */
+function lanSession() { try { return sessionStorage.getItem('ah_s') || ''; } catch (e) { return ''; } }
+/* /api/tasks/<id>/stream 这类 SSE 地址统一从这里出：带了会话就挂上 st，否则原样。 */
+function hubStreamUrl(u) {
+  const s = lanSession();
+  return s ? hubUrl(u) + (u.includes('?') ? '&' : '?') + 'st=' + encodeURIComponent(s) : hubUrl(u);
+}
 async function jreq(u, method, body, opts) {
   const url = hubUrl(u);
   const timeoutMs = reqTimeoutFor(url, opts);
@@ -182,7 +198,10 @@ async function jreq(u, method, body, opts) {
     let r, text;
     try {
       const init = { method, signal: ctl.signal };
-      if (body !== undefined) { init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(body || {}); }
+      init.headers = {};
+      if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
+      const ss = lanSession();
+      if (ss) init.headers['X-AgentHub-Session'] = ss;
       if (opts && opts.headers) init.headers = Object.assign(init.headers || {}, opts.headers);
       r = await fetch(url, init);
       text = await r.text();
@@ -200,6 +219,9 @@ async function jreq(u, method, body, opts) {
     clearTimeout(timer);
     let data = null;
     if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+    // 密码闸：会话没了（过期 / 平台重启 / 换了密码）或者这个标签页从没登录过——弹密码框，登录成功后整页重载。
+    // 只弹一次：并发的几十个请求同时 403 时，其余的静默返回这个错误，不叠出一摞弹层。
+    if (r.status === 403 && data && data.needLogin) { lanLoginAsk(); return data; }
     if (r.ok) {
       if (data !== null) return data;
       if (!text) return {};
@@ -215,6 +237,40 @@ async function jreq(u, method, body, opts) {
 }
 /** 高危写操作确认头：只有用户在某层确认弹窗里点过「确定」的那一发才带上这个头。 */
 function riskHdr(scope) { return { headers: { 'X-AH-Confirm': scope } }; }
+/* 手机访问密码框（密码闸）：页面已打开但会话没了——接口回 403 + needLogin 时弹出来；登录成功存会话、整页重载。
+   这一层不走 jreq（那会再撞一次 403 又弹一层），直接 fetch 登录接口；同一时刻只弹一扇。 */
+let lanLoginBox = false;
+function lanLoginAsk() {
+  if (lanLoginBox) return;
+  const el = document.getElementById('lanLoginModal');
+  if (!el) return;
+  lanLoginBox = true;
+  const inp = document.getElementById('lanLoginPw'), msg = document.getElementById('lanLoginMsg'), btn = document.getElementById('lanLoginOk');
+  inp.value = ''; msg.textContent = ''; btn.disabled = false; btn.textContent = '进入';
+  const go = async () => {
+    const v = inp.value;
+    if (!v) { msg.textContent = '请输入密码'; return; }
+    btn.disabled = true; btn.textContent = '验证中…'; msg.textContent = '';
+    try {
+      const r = await fetch(hubUrl('/api/lan/login'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: v }) });
+      const j = await r.json();
+      if (j && j.ok && j.session) {
+        try { sessionStorage.setItem('ah_s', j.session); } catch (e) { /* 存不进就只剩 Cookie 那一路 */ }
+        location.reload();
+        return;
+      }
+      btn.disabled = false; btn.textContent = '进入'; inp.value = '';
+      msg.textContent = (j && (j.error || j.hint)) || '密码不对';
+    } catch (e) {
+      btn.disabled = false; btn.textContent = '进入'; msg.textContent = '网络没通，再试一次';
+    }
+  };
+  btn.onclick = go;
+  inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
+  showModal(el);
+  setTimeout(() => inp.focus(), 60);
+}
 async function jget(u, opts) { return jreq(u, 'GET', undefined, opts); }
 async function jpost(u, body, opts) { return jreq(u, 'POST', body === undefined ? {} : body, opts); }
 async function jdel(u, opts) { return jreq(u, 'DELETE', undefined, opts); }
@@ -1052,12 +1108,14 @@ function renderAgentSelect() {
   updateWriteHint();
 }
 
-function renderAgentsTable(list) {
-  const off = list.filter(a => !a.enabled).length;
+function renderAgentsTable(list0) {
+  // 启用的排前面（用户点单）：两组各自保持配置里的先后，停用的沉底、一眼看得出谁在用
+  const list = list0.filter(a => a.enabled).concat(list0.filter(a => !a.enabled));
+  const off = list.length - list0.filter(a => a.enabled).length;
   // 紧凑版（第六十一批改，用户实报「列表太不好看，说明全摊开」）：一行一条单行高，
   // 长说明全部收进 title（悬停可见）；「只读/写档」整列并进「文件」列的悬停。
   $('#agentsTable').innerHTML = `<table class="tb agenttb"><tr>
-      <th>Agent</th><th>通道</th><th>档</th><th>能力</th><th>文件</th><th>模型</th><th>带图</th><th>探活</th><th>维护</th></tr>
+      <th>Agent</th><th>通道</th><th>档</th><th>能力</th><th>文件</th><th>模型</th><th>自定义模型</th><th>带图</th><th>探活</th><th>维护</th><th>关联模型</th></tr>
     ${list.map(a => {
       const up = a.health === 'UP' || String(a.health).startsWith('UP(');
       const fileTxt = a.agentLoop ? '代办' : a.writer ? '代写' : (a.fileAccess ? '读写' : '对话');
@@ -1084,6 +1142,12 @@ function renderAgentsTable(list) {
             ? `<span class="pill free">可换</span>`
             : '<span class="pill readonly">固定</span>'}
           ${a.configModels && a.configModels.length ? `<span class="muted small">${a.configModels.length} 个</span>` : ''}</td>
+        <td title="${escA(a.customModelWhy || '')}">${a.customModel === 'platform'
+            ? '<span class="pill free">支持 · 走模型平台</span>'
+            : a.customModel === 'cli' ? '<span class="pill free">支持 · 可注入</span>'
+            : a.customModel === 'acp' ? '<span class="pill free">支持 · 可关联</span>'
+            : '<span class="pill readonly">不支持</span>'}
+          ${a.boundModels && a.boundModels.length ? `<span class="muted small">已关联 ${a.boundModels.length}</span>` : ''}</td>
         <td title="${escA(imgDetail + (a.imageMax ? ' · 一次最多 ' + a.imageMax + ' 张' : ''))}">${a.imageTakes
             ? `<span class="pill free">吃图</span>${a.imageMax ? ` <span class="muted small">×${a.imageMax}</span>` : ''}`
             : '<span class="pill readonly">没实测</span>'}</td>
@@ -1095,7 +1159,11 @@ function renderAgentsTable(list) {
                   ? '暂时不用这一家：只把 config/agents.yaml 里这一条的 enabled 改成 false，条目、本机 CLI、历史任务都不动。之后点同一枚「启用」随时回来'
                   : '重新启用这一家：它回到下发名单里（改的就是那一行 enabled）'}">${a.enabled ? '停用' : '启用'}</button>
               <button class="ghost mini" data-adel="${esc(a.id)}"
-                title="从 config/agents.yaml 里摘掉这一条（本机那个命令行工具不动，之后随时能再接回来）。点开会先摊开要砍掉哪几行，确认才写盘">移除</button>`}</td></tr>`;
+                title="从 config/agents.yaml 里摘掉这一条（本机那个命令行工具不动，之后随时能再接回来）。点开会先摊开要砍掉哪几行，确认才写盘">移除</button>`}</td>
+        <td>${a.customModel && a.customModel !== 'none'
+            ? `<button class="ghost mini" data-am="${esc(a.id)}"
+                title="把「模型平台」上的模型（本机 8317 网关 + 各登记平台）手动关联到这一家的模型下拉里">${a.boundModels && a.boundModels.length ? '关联模型 ' + a.boundModels.length : '关联模型'}</button>`
+            : '<button class="ghost mini" disabled title="' + escA(a.customModelWhy || '这一家不支持关联模型') + '">—</button>'}</td></tr>`;
     }).join('')}</table>
     <div class="hint">注册表 <b>${list.length}</b> 家 · 在用 <b>${list.length - off}</b> 家 · <b>已停用 ${off}</b> 家${off
       ? '（点行上的「启用」就回来）' : ''}。各列的完整说明悬停在对应单元格上；下方的字段说明折叠着，点开看。</div>
@@ -1124,7 +1192,106 @@ function renderAgentsTable(list) {
     openAgentDelModal(b.dataset.adel, a ? a.name : b.dataset.adel);
   });
   $$('#agentsTable [data-atog]').forEach(b => b.onclick = () => toggleAgentEnabled(b));
+  $$('#agentsTable [data-am]').forEach(b => b.onclick = () => amOpen(b.dataset.am));
 }
+
+/* ---------- Agent ← 模型平台 的手动关联（用户点单「把支持自定义大模型的列出来，能手动把模型平台的模型注入到 agent」） ----------
+   弹层把可选来源按平台分组摊开（本机 8317 网关 + 「模型平台」页各登记平台），勾完「保存关联」才写盘；
+   写盘、校验、备份、热加载全在后端（/api/agent-models），前端只负责把勾选原样交上去。
+   支不支持注入（platform / cli / none）由后端 AgentModels.support 一处判，这里不按 kind 自己猜。 */
+const AM = { agent: '', data: null, picked: new Map(), busy: false, seq: 0 };
+
+async function amOpen(agentId) {
+  AM.agent = agentId; AM.picked = new Map();
+  $('#amQ').value = ''; $('#amOnlyOn').checked = false;
+  $('#amSt').textContent = '';
+  $('#amList').innerHTML = '<div class="muted">正在读取模型来源…</div>';
+  $('#amWhy').textContent = ''; $('#amWho').textContent = '';
+  const a = agents.find(x => x.id === agentId);
+  $('#amWho').textContent = a ? `${a.name}（${a.id}）` : agentId;
+  showModal($('#amModal'));
+  const seq = ++AM.seq;
+  let r;
+  try { r = await jget('/api/agent-models'); }
+  catch (e) { r = { error: '读取失败：' + ((e && e.message) || e) }; }
+  if (seq !== AM.seq || $('#amModal').hidden) return;     // 关得早或换了人：旧回包不灌
+  if (r.error) { $('#amList').innerHTML = '<div class="err">' + esc(r.error) + '</div>'; return; }
+  AM.data = r;
+  const me = (r.agents || []).find(x => x.id === agentId) || {};
+  $('#amWhy').textContent = me.why || '';
+  (me.bound || []).forEach(b => AM.picked.set(b.model + '\u0001' + (b.provider || 'default'), b));
+  amRender();
+}
+
+function amRender() {
+  const q = $('#amQ').value.trim().toLowerCase(), onlyOn = $('#amOnlyOn').checked;
+  const plats = (AM.data && AM.data.platforms) || [];
+  let total = 0, shown = 0, html = '';
+  for (const p of plats) {
+    const rows = (p.models || []).filter(m => {
+      total++;
+      const on = AM.picked.has(m.id + '\u0001' + p.id);
+      return (!q || m.id.toLowerCase().includes(q)) && (!onlyOn || on);
+    });
+    if (!rows.length) continue;
+    shown += rows.length;
+    html += `<div class="amgrp"><div class="amgrphd"><b>${esc(p.name)}</b><span class="muted small">${esc(p.id)} · ${rows.length} 个${p.note ? ' · ' + esc(p.note) : ''}</span>
+        <a class="tlink" data-amall="${escA(p.id)}" title="把这一组的模型全部勾上">全选本组</a></div>`
+      + rows.map(m => {
+        const k = m.id + '\u0001' + p.id, on = AM.picked.has(k);
+        return `<label class="amrow${on ? ' on' : ''}"><input type="checkbox" data-amk="${escA(k)}" ${on ? 'checked' : ''}>
+          <span class="amid" title="${escA(m.id + '@' + p.id)}">${esc(m.id)}</span>
+          ${m.label && m.label !== m.id ? `<span class="muted small">${esc(m.label)}</span>` : ''}</label>`;
+      }).join('') + '</div>';
+  }
+  $('#amList').innerHTML = html || '<div class="muted">没有匹配的模型</div>';
+  $('#amCount').textContent = `已勾 ${AM.picked.size} / 可选 ${total}`;
+  $$('#amList [data-amk]').forEach(cb => cb.onchange = () => {
+    const k = cb.dataset.amk;
+    if (cb.checked) { const i = k.lastIndexOf('\u0001'); AM.picked.set(k, { model: k.slice(0, i), provider: k.slice(i + 1) }); }
+    else AM.picked.delete(k);
+    cb.closest('.amrow').classList.toggle('on', cb.checked);
+    $('#amCount').textContent = `已勾 ${AM.picked.size} / 可选 ${total}`;
+  });
+  $$('#amList [data-amall]').forEach(el => el.onclick = (e) => {
+    e.preventDefault();
+    const pid = el.dataset.amall, q2 = $('#amQ').value.trim().toLowerCase();
+    for (const m of (plats.find(p => p.id === pid) || {}).models || []) {
+      if (q2 && !m.id.toLowerCase().includes(q2)) continue;      // 筛着的时候「全选」只选看得见的
+      const k = m.id + '\u0001' + pid;
+      AM.picked.set(k, { model: m.id, provider: pid });
+    }
+    amRender();
+  });
+}
+
+async function amSave(clearAll) {
+  if (AM.busy) return;
+  AM.busy = true;
+  $('#amSave').disabled = true; $('#amClear').disabled = true;
+  $('#amSt').textContent = '保存中…';
+  const picked = clearAll ? [] : [...AM.picked.values()];
+  let r;
+  try { r = await jpost('/api/agent-models/' + encodeURIComponent(AM.agent), { models: picked }); }
+  catch (e) { r = { ok: false, error: '保存失败：' + ((e && e.message) || e) }; }
+  AM.busy = false;
+  $('#amSave').disabled = false; $('#amClear').disabled = false;
+  if ($('#amModal').hidden) { refreshHeader(); return; }
+  if (!r.ok) { $('#amSt').textContent = r.error || '保存失败'; return; }
+  AM.picked = new Map((r.bound || []).map(b => [b.model + '\u0001' + (b.provider || 'default'), b]));
+  const me = (AM.data.agents || []).find(x => x.id === AM.agent);
+  if (me) me.bound = r.bound || [];
+  amRender();
+  $('#amSt').textContent = (r.note || '') + ' · 已热加载，模型下拉里即可见';
+  refreshHeader();          // 列表那一行的「已关联 N」与各处模型下拉当场跟上
+}
+
+$('#amClose').onclick = () => hideModal($('#amModal'));
+$('#amQ').oninput = () => amRender();
+$('#amOnlyOn').onchange = () => amRender();
+$('#amSave').onclick = () => amSave(false);
+// 「全部取消」只清界面上的勾，不直接写盘：写盘永远只走「保存关联」那一个出口，误点一下不会丢关联
+$('#amClear').onclick = () => { AM.picked.clear(); amRender(); $('#amSt').textContent = '已全部取消勾选，点「保存关联」才生效'; };
 
 /* 停用/启用一家通道（第四十二批）。与「移除」同一条纪律：先 GET 预演，把「改哪一行、从什么改成什么」
    原样摊出来再动手——那一句是后端 Integrations.enabledPreview 算的（与真改共用行定位），界面不许自己拼一份
@@ -1140,10 +1307,10 @@ async function toggleAgentEnabled(b) {
   catch (e) { r = { error: '预演请求失败：' + e.message }; }
   if (r.error) {
     b.disabled = false;
-    alert(`不能${on ? '启用' : '停用'}「${name}」：\n` + r.error);
+    await ahAlert(`不能${on ? '启用' : '停用'}「${name}」：\n` + r.error);
     return;
   }
-  const ok = confirm(`确认${on ? '启用' : '停用'}通道「${name}」（${id}）？\n`
+  const ok = await ahConfirm(`确认${on ? '启用' : '停用'}通道「${name}」（${id}）？\n`
     + `只改 config/agents.yaml 第 ${r.lineNo} 行：\n`
     + `  - ${String(r.before).trim()}\n  + ${String(r.after).trim()}\n`
     + (r.note || '') + '\n（写之前整份备份进 runtime/data/integrations/，改完热加载，不用重启）');
@@ -1154,7 +1321,7 @@ async function toggleAgentEnabled(b) {
   catch (e) { w = { error: '请求失败：' + e.message }; }
   if (w.error) {
     b.textContent = on ? '启用' : '停用'; b.disabled = false;
-    alert('没改成：' + w.error + '\n（原文件已整份退回，注册表没变）');
+    await ahAlert('没改成：' + w.error + '\n（原文件已整份退回，注册表没变）');
     return;
   }
   await refreshHeader();   // 顶栏每 10 秒重画这张表：立刻重取一次，那一行的样子当场跟着变
@@ -1424,10 +1591,10 @@ function pvPaint() {
 /* 拉模型：一次 POST 把平台的 /models 读回来写进 providers.yaml（save=true），回完重画。 */
 async function pvProbe(id) {
   const p = (pvData.providers || []).find(x => x.id === id);
-  if (!confirm(`从「${p ? p.name : id}」拉取模型清单？\n会用它配的 base-url + key 发一个 GET /models（15 秒超时），读到的名单直接写回 providers.yaml（先备份）。`)) return;
+  if (!await ahConfirm(`从「${p ? p.name : id}」拉取模型清单？\n会用它配的 base-url + key 发一个 GET /models（15 秒超时），读到的名单直接写回 providers.yaml（先备份）。`)) return;
   const r = await jpost(`/api/providers/${encodeURIComponent(id)}/probe?save=true`, {});
-  if (r.error) { alert('拉取失败：' + r.error); return; }
-  alert(`拉到 ${r.count} 个模型 id，已写回 providers.yaml。`);
+  if (r.error) { await ahAlert('拉取失败：' + r.error); return; }
+  await ahAlert(`拉到 ${r.count} 个模型 id，已写回 providers.yaml。`);
   pvLoad();
 }
 
@@ -1437,17 +1604,17 @@ async function pvSetDefault(id) {
   if (!await ahConfirm(`把「${p ? p.name : id}」设为默认平台？\n\n不点名模型、没绑通道的对话都默认打向这家（providers.yaml 根键 default:，当场热加载）。`,
     { title: '设为默认模型平台' })) return;
   const r = await jpost('/api/providers/default', { id }, riskHdr('providers.default'));
-  if (r.error) { alert('设置失败：' + r.error); return; }
+  if (r.error) { await ahAlert('设置失败：' + r.error); return; }
   pvLoad();
 }
 
 /* 生成对话通道：走后端的 create-channel（追加 agents.yaml + 热加载，失败自动退回原文）。 */
 async function pvChannel(id) {
   const p = (pvData.providers || []).find(x => x.id === id);
-  if (!confirm(`给「${p ? p.name : id}」生成一条对话通道（${id}-chat）？\n会追加进 config/agents.yaml 并热加载；有任务没跑完时后端会拦住。`)) return;
+  if (!await ahConfirm(`给「${p ? p.name : id}」生成一条对话通道（${id}-chat）？\n会追加进 config/agents.yaml 并热加载；有任务没跑完时后端会拦住。`)) return;
   const r = await jpost(`/api/providers/${encodeURIComponent(id)}/create-channel`, {});
-  if (r.error) { alert('生成失败：' + r.error); return; }
-  alert(`已生成通道 ${r.channelId}，会话页「执行 Agent」下拉里现在就能选。`);
+  if (r.error) { await ahAlert('生成失败：' + r.error); return; }
+  await ahAlert(`已生成通道 ${r.channelId}，会话页「执行 Agent」下拉里现在就能选。`);
   pvLoad();
 }
 
@@ -1456,7 +1623,7 @@ async function pvDelete(id) {
   if (!await ahConfirm(`删除平台「${p ? p.name : id}」（${id}）？\n\n绑着通道时删不掉；配置文件会先备份。`,
     { title: '删除模型平台', danger: true, ok: '删除' })) return;
   const r = await jdel('/api/providers/' + encodeURIComponent(id), riskHdr('providers.delete'));
-  if (r.error) { alert('删除失败：' + r.error); return; }
+  if (r.error) { await ahAlert('删除失败：' + r.error); return; }
   pvLoad();
 }
 
@@ -1468,7 +1635,7 @@ async function pvToggle(id) {
   const body = { id, name: p.name, baseUrl: p.baseUrl, keyFile: p.keyFile || '',
     model: p.model || '', models: p.models || [], note: p.note || '', enabled: to };
   const r = await jpost('/api/providers', body);
-  if (r.error) { alert((to ? '启用' : '停用') + '失败：' + r.error); return; }
+  if (r.error) { await ahAlert((to ? '启用' : '停用') + '失败：' + r.error); return; }
   pvLoad();
 }
 
@@ -1723,7 +1890,7 @@ function igUpdateRow(e) {
 async function igRunUpdate(id) {
   const e = (igData && igData.entries || []).find(x => x.id === id) || {};
   const up = e.update || {};
-  if (!up.cmd) { alert('这一家没登记更新命令'); return; }
+  if (!up.cmd) { await ahAlert('这一家没登记更新命令'); return; }
   if (igUpdRun[id] && igUpdRun[id].running) return;
   igOpenCards.add(id);
   igUpdRun[id] = { running: true, command: up.cmd, output: '', ok: false, at: Date.now() };
@@ -2111,7 +2278,7 @@ async function igMakeDraft(id) {
 }
 
 async function igApply(id, btn) {
-  if (!confirm('要把这一条写进 config/agents.yaml 并热加载注册表吗？\n原文件会先备份到 runtime/data/integrations/，解析失败会自动退回原文。')) return;
+  if (!await ahConfirm('要把这一条写进 config/agents.yaml 并热加载注册表吗？\n原文件会先备份到 runtime/data/integrations/，解析失败会自动退回原文。')) return;
   const stat = $(`#igList [data-apstat="${cssEsc(id)}"]`);
   btn.disabled = true;
   if (stat) { stat.textContent = '写入中…'; stat.className = 'sttxt off'; }
@@ -2488,10 +2655,12 @@ function renderChain(pack) {
     // 会话那一栏标了 data-prose=hover，前半进悬停，屏上只留后半——勾没勾本来就在上面那颗勾上。
     const prose = `<b>串联（${pack.where}）</b> ${on ? '<span class="sttxt ok">已勾选</span>' : '<span class="sttxt">未勾选</span>'}`
       + ` · 审查段：<b>${esc(r.name)}</b>（${esc(r.source)}）· 只读复核，不改文件`
+      // 审查段与执行是同一家这件事（用户点单「这个文字说明不要」）：不再单独占一行警告，
+      // 并进这份悬停说明里——想看交叉复核该改哪儿，仍能查到，屏上不多这一行。
+      + (sameAsDev ? ' · 与执行 Agent 是同一家（自己审自己），想要交叉复核就把执行 Agent 或审查段换成别家' : '')
       + ` · 简报预算 ${cfg.chainReviewChars} 字符/段（超出会在简报里写明截掉多少）`;
-    const state = (sameAsDev
-        ? '<div class="sttxt warn">审查段与开发段是同一家（自己审自己）：想看交叉复核就把「执行 Agent」或上面的审查段改成别家。</div>' : '')
-      + (on && fanCb && fanCb.checked
+    const state =
+        (on && fanCb && fanCb.checked
         ? '<div class="sttxt err">与「多 Agent 赛马对比」互斥：两个都勾时下面会拦，先取消一个。</div>' : '')
       + (on && $(pack.write) && $(pack.write).checked
         ? '<div class="sttxt">写权限：开发段照旧按「允许改文件」执行；审查段固定只读，不会跟着放开写。</div>' : '');
@@ -3281,7 +3450,7 @@ async function skAct(ev) {
     return;
   }
   if (act === 'remove') {
-    if (!confirm(`删除技能「${name}」？\nSKILL.md 目录与登记一起删；删了可以重建，但正文要重写。`)) return;
+    if (!await ahConfirm(`删除技能「${name}」？\nSKILL.md 目录与登记一起删；删了可以重建，但正文要重写。`)) return;
     let r;
     try { r = await jpost('/api/skills/remove', { name }); }
     catch (e) { ahSay('删不掉：' + e.message); return; }
@@ -3404,7 +3573,7 @@ async function mkAct(ev) {
     return;
   }
   if (act === 'remove') {
-    if (!confirm(`从市场名单移除 ${repo}？\n已装进技能库的技能不受影响；克隆缓存一并删掉。`)) return;
+    if (!await ahConfirm(`从市场名单移除 ${repo}？\n已装进技能库的技能不受影响；克隆缓存一并删掉。`)) return;
     let r;
     try { r = await jpost('/api/skills/market/repos/remove', { repo }); }
     catch (e) { ahSay('移除失败：' + e.message); return; }
@@ -3418,7 +3587,7 @@ async function mkInstall(repo) {
   const picks = [...document.querySelectorAll(`#mkList .mkPick[data-repo="${CSS.escape(repo)}"]:checked`)];
   if (!picks.length) { ahSay('一个都没勾。'); return; }
   const names = picks.map(p => p.value);
-  if (!confirm(`从 ${repo} 安装 ${names.length} 条技能进技能库？\n同名技能会被拒（提示先删旧的）；装完默认全局启用，在上方「技能库」里管。`)) return;
+  if (!await ahConfirm(`从 ${repo} 安装 ${names.length} 条技能进技能库？\n同名技能会被拒（提示先删旧的）；装完默认全局启用，在上方「技能库」里管。`)) return;
   let r;
   try { r = await jpost('/api/skills/market/install', { repo, names, scope: 'global', workspaces: [] }); }
   catch (e) { ahSay('安装失败：' + e.message); return; }
@@ -3476,6 +3645,31 @@ function syncModalZ() {
   modalStack.forEach((el, i) => { el.style.zIndex = String(Math.min(MODAL_Z_TOP, 50 + (i + 1) * 10)); });
   histSyncZ();
 }
+/* 弹框关闭钮统一成右上角 X（用户点单「所有弹框的关闭按钮都做成右上角加 X 的形式」）。
+   只换画法不换骨头：给按钮挂 .mclose（文字由 CSS 归零、::before 画 ✕），它所在的 .modal-head 挂 .hasx
+   （X 绝对定位钉右上角、头部右侧让出位置）。id 一个不改，所以各处按 id 绑的 onclick、运行时切换的
+   「取消 / 关闭」、忙碌期 disabled 全是原样——这里不碰任何关闭逻辑。
+   HEAD＝弹框头部那枚关闭/取消；FLOW＝小面板头部的「关闭/收起」，在流内原地换 ✕，不抽出来定位。
+   「收起」里只收弹屏那一枚（#rmMin）：它是「只留标题栏」的折叠开关，不是关闭。 */
+(function ahCloseXApply() {
+  const HEAD = ['pvClose', 'srClose', 'tplAutoClose', 'tplClose', 'ahPromptCancel', 'ahConfirmX', 'sCfgClose',
+    'dirClose', 'brClose', 'edRepClose', 'upClose', 'mvnClose', 'wsClose', 'adClose', 'delClose', 'fsDelClose',
+    'vcsRvClose', 'fsPasteClose', 'encClose', 'vcClose', 'rmClose', 'fdClose', 'amClose'];
+  const FLOW = ['gsClose', 'gsScopeClose', 'edResClose', 'edAskClose', 'resClose', 'edUseClose', 'edDefClose', 'edLintClose'];
+  let missing = [];
+  HEAD.forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) { missing.push(id); return; }
+    b.classList.add('mclose');
+    const head = b.parentElement;
+    if (head && head.classList.contains('modal-head')) head.classList.add('hasx');
+  });
+  FLOW.forEach(id => { const b = document.getElementById(id); if (b) b.classList.add('mclose'); else missing.push(id); });
+  if (missing.length) console.warn('[agenthub] 关闭钮没找到，仍是文字样式：', missing.join(', '));
+  // 确认框头上的 X 等同于「取消」：走它原来那颗按钮，Promise 的 resolved(false) 语义不变
+  const cx = document.getElementById('ahConfirmX');
+  if (cx) cx.onclick = () => { const c = document.getElementById('ahConfirmCancel'); if (c) c.click(); };
+})();
 function showModal(el) {
   if (!el) return;
   const i = modalStack.indexOf(el);
@@ -4644,6 +4838,7 @@ function renderSessEmpty() {
   $('#sAgent').disabled = true;
   syncSAgentOff();
   fillModelSelect('#sModel', '', '', '#sModelHint', true);
+  fillModeSelect('', '');
   // 这行以前不清：从「工作区」点「去会话」进来，它还挂着上一条打开过的会话属于哪个目录，
   // 看着像"我已经在目标工作区了"，于是问题问进了别的会话。改成恒显"下一句会落到哪"。
   proseSplit($('#sessMeta'), '', `未选中会话 · 「+ 新会话」会开在：<b>${esc(selWs || '（不绑定目录 · 纯对话）')}</b>
@@ -4657,11 +4852,18 @@ function renderSessTree() {
   }
   box.innerHTML = sessTree.map(g => {
     const folded = wsFolded.has(g.path);
+    // 侧栏精简（用户点单「工作区信息和会话信息都保留一个标题，其余做成 tips，按钮不能省」）：
+    // 屏上只留工作区名字，路径/会话条数/未登记/记忆药丸全进 .wsi 的悬停提示（DOM 还在，由 #sessTree.lean 的样式收起）。
+    const gTips = [g.name,
+      g.registered ? '' : '未登记：这个目录没登记成工作区，但只要有过对话就照样列在这里',
+      g.memory ? '有工作区记忆：每次任务原文带上' : '',
+      '路径：' + (g.path || '（不绑定目录 · 纯对话）'),
+      `${g.sessions.length} 会话 · ${g.msgTotal} 条${folded ? ' · 已收起' : ''}`].filter(Boolean).join('\n');
     return `
     <div class="wsg ${selWs === g.path ? 'on' : ''} ${folded ? 'folded' : ''}" data-ws="${esc(g.path)}">
       <button class="fold" data-fold="${esc(g.path)}"
         title="${folded ? '展开：列出这个工作区下的会话' : '收起：把这个工作区下的会话折起来（只影响这一组，别的组不动）'}">${folded ? '▸' : '▾'}</button>
-      <div class="wsi">
+      <div class="wsi" title="${escA(gTips)}">
         <div class="n"><b>${esc(g.name)}</b>
           ${g.registered ? '' : '<span class="pill" title="这个目录没登记成工作区，但只要有过对话就照样列在这里">未登记</span>'}
           ${g.memory ? `<span class="pill free" title="这个工作区有你写的长期记忆，每次任务原文带上">有工作区记忆</span>` : ''}
@@ -4669,26 +4871,36 @@ function renderSessTree() {
         <div class="p" title="${esc(g.path)}">${esc(g.path || '（不绑定目录 · 纯对话）')}</div>
         <div class="cnt">${g.sessions.length} 会话 · ${g.msgTotal} 条${folded ? ' · 已收起' : ''}</div>
       </div>
-      <button class="primary mini" data-newws="${esc(g.path)}"
-        title="就在这个工作区开一条空白新会话并切过去（不用先点工作区再点上面的按钮）">+ 新会话</button>
-      ${g.registered && g.workspaceId ? `<button class="ghost mini" data-wshide="${esc(g.workspaceId)}"
+      <button class="ghost mini wact" data-newws="${esc(g.path)}" data-ic="＋" aria-label="新会话"
+        title="新会话：就在这个工作区开一条空白新会话并切过去（不用先点工作区再点上面的按钮）">+ 新会话</button>
+      ${g.registered && g.workspaceId ? `<button class="ghost mini wact" data-wshide="${esc(g.workspaceId)}" data-ic="◐" aria-label="隐藏"
         title="隐藏这个工作区：会话页侧栏与顶栏下拉不再列它，名下的会话跟着收着（登记、记忆、会话与档案一条不动，随时可回）。
         想让它回来：去「工作区」页点那一条的「恢复显示」。">藏</button>` : ''}
-      <button class="ghost mini" data-wsdel="${esc(g.path)}"
+      <button class="ghost mini wact" data-wsdel="${esc(g.path)}" data-ic="🗑" aria-label="删除"
         title="${g.registered
-          ? '删掉这个工作区的登记：默认只删登记行，勾上「连带删除」才会删它名下的轮次与运行档案'
-          : '这个目录没登记成工作区（只是在这里跑过对话），所以没有「只删登记」可退——删它就是删掉它名下的会话与轮次，连运行档案。先给你看预演清单再动手，工程目录本身不动。'}">删</button>
+          ? '删除：删掉这个工作区的登记，默认只删登记行，勾上「连带删除」才会删它名下的轮次与运行档案'
+          : '删除：这个目录没登记成工作区（只是在这里跑过对话），所以没有「只删登记」可退——删它就是删掉它名下的会话与轮次，连运行档案。先给你看预演清单再动手，工程目录本身不动。'}">删</button>
     </div>
-    ${folded ? '' : g.sessions.map(s => `
+    ${folded ? '' : g.sessions.map(s => {
+      // 会话行同理：屏上只留标题；条数/通道/时间/可写档/模型/会话号全进这一行的悬停提示
+      const sTips = [s.title || '新会话',
+        `会话号 ${s.id} · ${s.msgCount} 条 · ${fmtT(s.updatedAt)}`,
+        '通道：' + (s.agentId || '自动路由'),
+        s.allowWrite ? (channelWriteOk(s.agentId) === false
+          ? '可写·仅对话：这条会话默认勾了「允许改文件」，但它绑的是纯对话通道（fileAccess=false），下一轮也只会回文本，不会动文件'
+          : '可写：这条会话的默认档勾了「允许改文件」，且绑的通道确实有文件能力') : '',
+        s.model ? '模型：' + s.model : '',
+        '点开接着问（记忆只在会话内串，换一条就是新对话）'].filter(Boolean).join('\n');
+      return `
       <div class="srow ${s.id === selSession ? 'sel' : ''}" data-s="${esc(s.id)}" data-id="${esc(s.id)}"
-        title="会话号 ${esc(s.id)} · 点开接着问（记忆只在会话内串，换一条就是新对话）">
+        title="${escA(sTips)}">
         <div class="t">${esc(s.title || '新会话')}</div>
         <div class="m"><span>${s.msgCount} 条</span><span>${esc(s.agentId || '自动路由')}</span><span>${fmtT(s.updatedAt)}</span>
           ${s.allowWrite ? (channelWriteOk(s.agentId) === false
             ? '<span class="pill nofile" title="这条会话默认勾了「允许改文件」，但它绑的是纯对话通道（fileAccess=false）：下一轮也只会回文本，不会动文件">可写·仅对话</span>'
             : '<span class="pill write" title="这条会话的默认档：勾了「允许改文件」，且绑的通道确实有文件能力">可写</span>') : ''}${s.model ? `<span class="pill">${esc(s.model)}</span>` : ''}</div>
         <div class="sid">${esc(s.id)}</div>
-      </div>`).join('')}`;
+      </div>`; }).join('')}`;
   }).join('');
   $$('#sessTree [data-ws]').forEach(el => el.onclick = (e) => {
     if (e.target.closest('[data-fold]') || e.target.closest('[data-newws]') || e.target.closest('[data-wshide]')
@@ -4741,7 +4953,7 @@ function renderSessTree() {
 
 /** 在指定工作区开一条新会话并切过去。「+ 新会话」（顶部，跟随当前落点）和分组右边那个按钮共用这一份。 */
 async function newSessionIn(ws) {
-  if (!ws && !confirm('没有选中工作区：这条会话不绑定目录（纯对话，任何写文件都会被拦住）。\n'
+  if (!ws && !await ahConfirm('没有选中工作区：这条会话不绑定目录（纯对话，任何写文件都会被拦住）。\n'
     + '确定＝就这样开一条；取消＝先在左边点一个工作区名字（或去「工作区」视图点「去会话」）。')) return;
   const r = await jpost('/api/sessions', { workspace: ws || undefined });
   if (r.error) {
@@ -4939,7 +5151,7 @@ function isPomPath(p) { return /(^|[\\/])pom\.xml$/i.test(String(p || '')); }
  *  点开只是预检（工具链只读），真要写盘还得在面板里再按一次「执行」。 */
 function mvnBtnHtml(path) {
   if (!isPomPath(path)) return '';
-  return `<button class="ghost vcsbtn mvnbtn" type="button" data-vcs-act="mvn-open" data-path="${escA(path)}"
+  return `<button class="ghost vcsbtn mvnbtn fssec" type="button" data-vcs-act="mvn-open" data-path="${escA(path)}"
     aria-label="跑 Maven"`
     + ` title="跑 Maven：clean / compile / package / install…（点开先念清用哪把 mvn 与 JDK，再按一次才执行；会写 target/ 与 ~/.m2）">`
     + vcsIconHtml('mvn') + '</button>';
@@ -4966,7 +5178,7 @@ function ahSay(msg, ok) {
 /** 一枚「在资源管理器中打开这个文件夹」：挂在<b>没有被 git/svn 纳管</b>的文件夹行末。
  *  仓库行上不挂——那一行已经有一枚可点的「git / svn 仓库」标签，同一件事不摆两个入口。 */
 function openDirBtnHtml(path) {
-  return `<button class="ghost vcsbtn openbtn" type="button" data-reveal="${escA(path)}" aria-label="在资源管理器中打开这个文件夹"`
+  return `<button class="ghost vcsbtn openbtn fssec" type="button" data-reveal="${escA(path)}" aria-label="在资源管理器中打开这个文件夹"`
     + ` title="在资源管理器中打开这个文件夹（只开一个窗口，不读也不写里面的文件）">${vcsIconHtml('folder')}</button>`;
 }
 /* ---------- 第五十六批⑤：「加入版本管理」就地那一枚 ----------
@@ -5038,7 +5250,7 @@ function upBtnHtml(path, vcs, perDir) {
     ? 'git pull --ff-only：把远端最新的提交拿到当前分支（只快进，不 rebase、不 --force；会改本地文件，点开来还要再按一次才执行）'
     : perDir ? 'svn update 这一个目录：只把服务器最新的文件拿到这个目录里，工作副本里别的目录不动（会改本地文件，点开来还要再按一次才执行）'
       : 'svn update 这个工作副本：把服务器最新的文件拿下来（会改本地文件，点开来还要再按一次才执行）';
-  return `<button class="ghost vcsbtn" type="button" data-up="${escA(path)}" aria-label="更新远程代码" title="${escA(t)}">`
+  return `<button class="ghost vcsbtn fssec" type="button" data-up="${escA(path)}" aria-label="更新远程代码" title="${escA(t)}">`
     + vcsIconHtml('update') + '</button>';
 }
 /** 一行要挂的动作。仓库根：git 两枚（切分支＋更新）、svn 一枚（更新）。
@@ -5049,7 +5261,7 @@ function upBtnHtml(path, vcs, perDir) {
 function fsActsHtml(path, vcs, inVcs) {
   if (vcs) {
     const br = vcs === 'git'
-      ? `<button class="ghost vcsbtn" type="button" data-br="${escA(path)}" aria-label="切分支"`
+      ? `<button class="ghost vcsbtn fssec" type="button" data-br="${escA(path)}" aria-label="切分支"`
         + ` title="切这个 git 仓库的分支：本地与远程分开列；未纳管文件不挡切换，会打架的文件点开来逐个处理。不 stash、不 --force。">`
         + vcsIconHtml('branch') + '</button>'
       : '';
@@ -5058,6 +5270,27 @@ function fsActsHtml(path, vcs, inVcs) {
   if (inVcs === 'svn') return `<span class="fsacts">${upBtnHtml(path, 'svn', true)}${histBtnHtml(path)}</span>`;
   return `<span class="fsacts">${histBtnHtml(path)}</span>`;
 }
+/* ---------- 树行「更多」（用户点单「右边按钮太多，默认只留仓库标签/历史/⊕，其余点 >> 再显示」） ----------
+   带.fssec 的那几枚（切分支、更新远程代码、在资源管理器中打开、跑 Maven）在树行里默认不画，
+   收进行尾这一枚 » 里：点开是一张带名字的菜单，选一条就等于点了那枚按钮本身（原按钮与其事件绑定一个没动）。
+   这一行一枚 .fssec 都没有时 » 也不画（样式里按 :has 判）。
+   抽屉树与编辑器树两处的行模板各挂一枚；仓库根那条横条（.fsroot）不是树行，那几枚照旧全显示。 */
+function fsMoreBtnHtml() {
+  return '<button class="ghost vcsbtn fsmore" type="button" aria-label="更多操作"'
+    + ' title="更多操作：切分支 / 更新远程代码 / 在资源管理器中打开 / 跑 Maven / 查看历史 / 加入版本管理">»</button>';
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest && e.target.closest('.fsn .fsmore');
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const row = b.closest('.fsn');
+  // 行上默认不画的都在这儿：.fssec 四枚 + 历史 + ⊕（改动清单的行带 data-open，它的 ⊕ 是画着的，不算）
+  const items = [...row.querySelectorAll('.fssec, .histbtn, .addvcsbtn')].filter(x => !x.disabled && !x.hidden)
+    .map(x => ({ label: x.getAttribute('aria-label') || x.title || '操作', title: x.title || '', run: () => x.click() }));
+  if (!items.length) return;
+  ctxMenuShow(items, e.clientX, e.clientY);
+}, true);
 /** 路径这一行现在有两处：横条上恒显的那条（窄了就省略号收尾）与展开块里的完整路径。
  *  同一个函数写两处，切工作区时不会漏掉横条那一份（画着上一个目录的路径最骗人）。 */
 function fsPaintPath(dir) {
@@ -5735,7 +5968,7 @@ function fsEntriesHtml(list, top) {
       <div class="fsn dir" data-d="${escA(e.path)}" title="${escA(e.path + (st ? ' · ' + (VST_ZH[st] || st) : '') + (e.readable ? '' : '（不可读）'))}">
         <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>
         ${fsStatusPill(st, e.statusCount || 0)}
-        ${badge}${badge || pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}${e.readable ? '' : '<span class="fsNote">无权限</span>'}</div>
+        ${badge}${badge || pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}${fsMoreBtnHtml()}${e.readable ? '' : '<span class="fsNote">无权限</span>'}</div>
       <div class="fsKids" hidden></div>`;
     }
     // jar/war/ear（第八十二批）：包文件行也挂 .fsKids，点行首的 ▸（或双击整行）展开包内条目——
@@ -5748,7 +5981,7 @@ function fsEntriesHtml(list, top) {
         + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 或双击展开包内条目；包内只读，class 条目点开自动反编译）')}">
         <span class="tw jarx" role="button" tabindex="0" aria-label="展开包内条目" title="${escA('展开这个包里的文件与目录（包内只读；点包名其余部分仍是选中/勾选）')}">▸</span>${st ? `<span class="cpick ${on ? 'on' : ''}" role="checkbox" tabindex="0" aria-checked="${on}"
           data-vcs-act="pick" data-scope="fs" data-p="${escA(e.path)}" title="勾选这个文件，稍后在下面一起提交"></span>` : ''}<span class="nm">${esc(e.name)}</span>
-        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     // Maven 工程的 pom.xml（第八十三批）：也挂 .fsKids 与 ▸——点开是「Maven 依赖」那一层
@@ -5761,7 +5994,7 @@ function fsEntriesHtml(list, top) {
         + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 展开 Maven 依赖 jar 清单，依赖可继续点开看类；双击仍是打开这个 pom）')}">
         <span class="tw jarx" role="button" tabindex="0" aria-label="展开 Maven 依赖" title="${escA('列出这个工程引用的依赖 jar（问 mvn 要 classpath）；依赖 jar 可继续点开看类（自动反编译）。第一次要跑一次 mvn，可能要等几秒')}">▸</span>${st ? `<span class="cpick ${on ? 'on' : ''}" role="checkbox" tabindex="0" aria-checked="${on}"
           data-vcs-act="pick" data-scope="fs" data-p="${escA(e.path)}" title="勾选这个文件，稍后在下面一起提交"></span>` : ''}<span class="nm">${esc(e.name)}</span>
-        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     const on = fsSel.has(normAbs(e.path));
@@ -5770,7 +6003,7 @@ function fsEntriesHtml(list, top) {
       + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（双击打开看正文；单击选中，可勾选一起提交）')}">
         <span class="tw">·</span>${st ? `<span class="cpick ${on ? 'on' : ''}" role="checkbox" tabindex="0" aria-checked="${on}"
           data-vcs-act="pick" data-scope="fs" data-p="${escA(e.path)}" title="勾选这个文件，稍后在下面一起提交"></span>` : ''}<span class="nm">${esc(e.name)}</span>
-        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>`;
+        ${fsStatusPill(st, 0)}<span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>`;
   }).join('');
 }
 /** 一层目录下面那几行说明。第二十八批改了口径：展开子层不再逐层重复「N 个文件夹 · M 个文件」，
@@ -7039,7 +7272,11 @@ function fsFlatHtml(r, prefix = 'fs:') {
     changed, 'changed'));
   out.push(section('未进行版本管理', '这些还没加入 git / svn：先点「加入 VCS」把它们登记上（只在本地，不提交、不推送），再决定提不提交。',
     untracked, 'untracked'));
-  const notes = (r.notes || []).map(x => `<div class="box warn"><b>有的仓库没列进来</b><div class="muted small">${esc(x)}</div></div>`);
+  // 「有的仓库没列进来」不再铺一个大警告框（用户点单「这个说明不要」）：收成一行灰字，原因全进 tips——
+  // 「没扫全」这件事仍然说在明面上，只是不占屏。
+  const notes = (r.notes || []).length
+    ? [`<div class="fsnote" title="${escA('有的仓库没列进来：\n' + (r.notes || []).map(x => '· ' + x).join('\n'))}">⚠ ${(r.notes || []).length} 条清单口径说明（没列全的仓库与原因，悬停看）</div>`]
+    : [];
   if (!out.filter(Boolean).length) {
     notes.push(`<div class="muted">${repos.length
       ? (pending ? '这些仓库没有未提交的改动；上面那几条已提交、还没推送——不用撤销提交，点「推送…」即可。'
@@ -9347,7 +9584,7 @@ function edTreeEntriesHtml(list, top) {
       const expBtn = top ? expBtnHtml() : '';
       // 这一栏没有仓库标签，所以每一行都挂一枚「打开目录」（第五十一批）：跟抽屉那份同一个口子，只是入口形状不同。
       return `<div class="fsn dir" data-d="${escA(e.path)}" title="${escA(e.path + (e.readable ? '' : '（不可读）'))}">
-        <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>${fsStatusPill(st, e.statusCount || 0)}${pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}</div>
+        <span class="tw">▸</span><span class="nm">${esc(e.name)}</span>${fsStatusPill(st, e.statusCount || 0)}${pseudo ? '' : openDirBtnHtml(e.path)}${pseudo ? '' : fsActsHtml(e.path, e.vcs, e.vcsIn)}${pseudo ? '' : vcsAddDirBtnHtml(e.path)}${expBtn}${fsMoreBtnHtml()}</div>
       <div class="fsKids" hidden></div>`;
     }
     // jar/war/ear（第八十二批）：包文件行挂 .fsKids，点行首的 ▸（或双击整行）展开包内条目——
@@ -9356,7 +9593,7 @@ function edTreeEntriesHtml(list, top) {
       return `<div class="fsn file jarfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}"
       title="${escA(e.path + ' · ' + fmtSize(e.size) + '（点 ▸ 或双击展开包内条目；双击文件名仍是开成标签页）')}">
       <span class="tw jarx" role="button" tabindex="0" aria-label="展开包内条目" title="${escA('展开这个包里的文件与目录（包内只读；双击包名其余部分仍是开成标签页）')}">▸</span><span class="nm">${esc(e.name)}</span>
-      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     // Maven 工程的 pom.xml（第八十三批）：也挂 ▸ 与 .fsKids——点开是「Maven 依赖」那一层（后端问 mvn
@@ -9365,13 +9602,13 @@ function edTreeEntriesHtml(list, top) {
       return `<div class="fsn file pomfile" data-f="${escA(e.path)}" data-d="${escA(e.path)}"
       title="${escA(e.path + (st ? ' · ' + (VST_ZH[st] || st) : '') + '（点 ▸ 展开 Maven 依赖 jar 清单；双击仍是打开这个 pom）')}">
       <span class="tw jarx" role="button" tabindex="0" aria-label="展开 Maven 依赖" title="${escA('列出这个工程引用的依赖 jar（问 mvn 要 classpath）；依赖 jar 可继续点开看类（自动反编译）。第一次要跑一次 mvn，可能要等几秒')}">▸</span><span class="nm">${esc(e.name)}</span>
-      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>
+      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>
       <div class="fsKids" hidden></div>`;
     }
     return `<div class="fsn file ${st ? 'vcs-' + escA(st) : ''}" data-f="${escA(e.path)}"
       title="${escA(e.path + ' · ' + fmtSize(e.size) + '（双击打开成标签页；单击只选中）')}">
       <span class="tw">·</span><span class="nm">${esc(e.name)}</span>
-      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}</span></div>`;
+      <span class="fsacts">${st === 'untracked' ? vcsAddBtnHtml(e.path) : ''}${mvnBtnHtml(e.path)}${histBtnHtml(e.path)}${fsMoreBtnHtml()}</span></div>`;
   }).join('');
 }
 
@@ -11837,7 +12074,7 @@ edEnginePaint();
 $('#edReload').onclick = async () => {
   const t = edCur();
   if (!t) return;
-  if (t.text !== t.orig && !confirm('这一页有没保存的改动（' + edChangedLines(t.orig, t.text)
+  if (t.text !== t.orig && !await ahConfirm('这一页有没保存的改动（' + edChangedLines(t.orig, t.text)
     + ' 行）。「重读磁盘版」会丢掉这些改动，改成显示盘上的那一份。确定？')) return;
   t.loaded = false; t.err = ''; t.conflict = false;
   edSetSt('还没保存', '');
@@ -11861,11 +12098,11 @@ $('#edTabs').addEventListener('click', (e) => {
 /** 批量关页（右键「关闭左边 / 右边 / 其它」用）。
  *  有没保存的一次问清、点取消整组都不动——和 edDropAll 同一口径，不搞成一页弹一次确认。
  *  keep 是右键点中的那一页：整组关完它还留着，就把当前页交给它，别跳回数组末尾那页。 */
-function edCloseMany(paths, keep) {
+async function edCloseMany(paths, keep) {
   const drop = new Set(paths.map(edTabOf).filter(Boolean));
   if (!drop.size) return;
   const dirty = [...drop].filter(t => t.loaded && t.text !== t.orig);
-  if (dirty.length && !confirm(`要关掉 ${drop.size} 页，其中 ${dirty.length} 页还有没保存的改动，关掉就丢了（盘上还是原来的样子）。确定？`)) return;
+  if (dirty.length && !await ahConfirm(`要关掉 ${drop.size} 页，其中 ${dirty.length} 页还有没保存的改动，关掉就丢了（盘上还是原来的样子）。确定？`)) return;
   ED.tabs = ED.tabs.filter(t => !drop.has(t));
   if (!edTabOf(ED.active)) {
     const nt = edTabOf(keep) || ED.tabs[ED.tabs.length - 1];
@@ -11914,11 +12151,11 @@ $('#edTabs').addEventListener('contextmenu', (e) => {
   ], e.clientX, e.clientY);
 });
 function edDirtyCount() { return ED.tabs.filter(t => t.loaded && t.text !== t.orig).length; }
-function edClose(p) {
+async function edClose(p) {
   const t = edTabOf(p);
   if (!t) return;
   if (t.loaded && t.text !== t.orig
-    && !confirm(`「${t.name}」还有 ${edChangedLines(t.orig, t.text)} 行没保存。关掉就丢了，确定？`)) return;
+    && !await ahConfirm(`「${t.name}」还有 ${edChangedLines(t.orig, t.text)} 行没保存。关掉就丢了，确定？`)) return;
   ED.tabs = ED.tabs.filter(x => x !== t);
   edRecentPush(p);
   if (ED.active === p) {
@@ -11961,10 +12198,10 @@ function edEmptyTree() {
 }
 /** 把这一批标签页整批丢掉（盘上不动）；有没保存的改动先问一句，用户点取消就什么都不做。
  *  收起弹屏＝这一批看完了：再打开文件不该先看见上一个工作区的那几页（用户点名的口径）。 */
-function edDropAll(ask) {
+async function edDropAll(ask) {
   if (!ED.tabs.length) return true;
   const n = edDirtyCount();
-  if (n && ask && !confirm(`还有 ${n} 页没保存，收起会把它们的正文一起丢掉（盘上还是原来的样子）。确定？`)) return false;
+  if (n && ask && !await ahConfirm(`还有 ${n} 页没保存，收起会把它们的正文一起丢掉（盘上还是原来的样子）。确定？`)) return false;
   ED.tabs = []; ED.active = '';
   edMemSave();
   $('#edRes').hidden = true;
@@ -11975,7 +12212,7 @@ function edDropAll(ask) {
 }
 /** 换了工作区：不在新落点下面的标签页全部丢掉——上一棵目录里的文件留在这一层，
  *  既点不动（文件树已经是新的）又占着标签栏。带改动的先问一句，别悄悄丢。 */
-function edSyncWsTabs(root) {
+async function edSyncWsTabs(root) {
   if (!ED.tabs.length) return;
   const r = normAbs(root || '');
   const out = ED.tabs.filter(t => {
@@ -11984,7 +12221,7 @@ function edSyncWsTabs(root) {
   });
   if (out.length === ED.tabs.length) return;
   const dirty = ED.tabs.filter(t => !out.includes(t) && t.loaded && t.text !== t.orig);
-  if (dirty.length && !confirm(`换了工作区：另外 ${dirty.length} 页还有没保存的改动，跟着一起关掉（盘上不变）。确定？`)) return;
+  if (dirty.length && !await ahConfirm(`换了工作区：另外 ${dirty.length} 页还有没保存的改动，跟着一起关掉（盘上不变）。确定？`)) return;
   ED.tabs = out;
   if (!edTabOf(ED.active)) {
     ED.active = out.length ? out[out.length - 1].path : '';
@@ -11997,8 +12234,8 @@ function edSyncWsTabs(root) {
   // 窗口与左栏留着，正文回到「没有打开的文件」，在新工作区里点文件就能接着看。
   edPaint();
 }
-$('#fileClose').onclick = () => {
-  if (!edDropAll(true)) return;
+$('#fileClose').onclick = async () => {
+  if (!await edDropAll(true)) return;
   hideModal($('#fileModal'));
 };
 // 「关闭全部」那一枚原来挂的是同一段代码（edDropAll + 收窗），两枚并排是把同一件事摆两次，已并成一枚「关闭」。
@@ -12590,8 +12827,8 @@ $('#edMin').onclick = edMinimize;
 $('#edDockBack').onclick = () => { edRestore(); };
 $('#edEdgeBack').onclick = () => { edRestore(); };
 // 竖条 / 胶囊上那枚 × 才是「真放下这一批」：和底部「关闭」同一条 edDropAll，没保存的照样先问一句
-const edDockCloseAll = () => {
-  if (!edDropAll(true)) return;
+const edDockCloseAll = async () => {
+  if (!await edDropAll(true)) return;
   EDOCK.min = false;
   edDockPaint();
 };
@@ -13571,6 +13808,7 @@ async function openSession(id) {
   $('#sAgent').disabled = false;      // 未选中会话时它是灰的，选中后必须恢复可改
   syncSAgentOff();                    // 这条会话绑的那家若已停用，当场挂出来
   fillModelSelect('#sModel', d.agentId || '', d.model || '', '#sModelHint', true);
+  fillModeSelect(d.agentId || '', d.mode || '');
   $('#sBudget').checked = !!d.budgetZero;
   $('#sWrite').checked = !!d.allowWrite;
   // 赛马/串联档回填：这条会话上一次勾的是什么，顶栏现在就得显示什么——不能看着首页那套用一遍就以为它没存
@@ -14132,7 +14370,7 @@ async function livePrEnsure(taskId) {
     livePrPaintSoon();
     if (DONE_STATE.includes(t.state)) { liveEta(taskId); livePr.closed = true; return; }
   }
-  const es = new EventSource(hubUrl('/api/tasks/' + taskId + '/stream?after=' + livePr.seq));
+  const es = new EventSource(hubStreamUrl('/api/tasks/' + taskId + '/stream?after=' + livePr.seq));
   livePr.es = es;
   EV_LIVE.forEach(name => es.addEventListener(name, (ev) => {
     if (livePr.taskId !== taskId || livePr.es !== es) return;
@@ -14339,8 +14577,7 @@ function roundMd(d, r, i, t) {
   return L.join('\n');
 }
 
-/** 大屏／还原这一档只有一个入口：打开时默认铺满整屏（看全貌就是要一次看多轮，小窗等于白开），
-    右下角那颗按钮仍在——想收回小窗随时按得回去，不因为默认全屏就收走这个手动能力。 */
+/** 大屏／还原：铺满整屏，或收回那扇居中的大窗。右下角那颗按钮一直留着，随时切得回去。 */
 function rmMaxSet(on) {
   const box = $('#roundModal .rmbox');
   if (on) rmMinSet(false);
@@ -14351,7 +14588,7 @@ function rmMaxSet(on) {
     box.style.left = ''; box.style.top = ''; box.style.width = ''; box.style.height = '';
   }
   $('#rmMax').textContent = on ? '还原' : '大屏';
-  $('#rmMax').title = on ? '收回成原来那一个小窗（内容不用重新取）' : '铺满整屏看这一份全貌';
+  $('#rmMax').title = on ? '收回成居中的那一扇大窗，框外又能操作主页面了（内容不用重新取）' : '铺满整屏看这一份全貌（铺满后主页面会被挡住，再点一下还原）';
 }
 
 /** 收起＝只留一条标题栏（正文不丢、不重新取）；大屏与收起互斥，展开回小窗再拽。 */
@@ -14368,11 +14605,16 @@ async function openRoundModal(key) {
   rmCtx.key = key || '';
   $('#rmBody').innerHTML = '<div class="muted">正在整理这一轮的全貌…</div>';
   $('#rmCopySt').hidden = true;
-  // 每次打开都回默认档：铺满整屏、没收起、没被上一次拽到屏角（拖动只活在这一次打开里）。
+  // 每次打开都回默认档：居中的一扇大窗、没收起、没被上一次拽到屏角（拖动只活在这一次打开里）。
+  // 默认不再铺满整屏（用户点单「弹屏也要能操作后面的主页内容」）：这一层是非模态的（.float，遮罩不接事件），
+  // 框外的点击全部落到主页面上；框挡住要操作的地方就拽标题挪开，要全屏再点「大屏」。
   const box = $('#roundModal .rmbox');
-  box.classList.remove('rmfloat', 'rmmin');
+  box.classList.remove('rmfloat', 'rmmin', 'rmmax');
   box.style.left = ''; box.style.top = ''; box.style.width = ''; box.style.height = '';
-  rmMaxSet(true);
+  $('#rmMax').textContent = '大屏';
+  $('#rmMax').title = '铺满整屏看这一份全貌（铺满后主页面会被挡住，再点一下还原）';
+  $('#rmMin').textContent = '收起';
+  $('#rmMin').title = '只留一条标题栏，先腾出屏幕；内容不重新取';
   showModal($('#roundModal'));
   await paintRoundModal();
 }
@@ -14613,11 +14855,40 @@ $('#sAgent').onchange = async () => {
   await patchSession({ agent: $('#sAgent').value || null });
   syncSAgentOff();
   fillModelSelect('#sModel', $('#sAgent').value || '', '', '#sModelHint', true);
+  fillModeSelect($('#sAgent').value || '', '');
   $('#sModel').value = '';
-  await patchSession({ model: null });
+  await patchSession({ model: null, mode: null });
   renderChain(PACK_SESS);   // 「审查段与开发段是同一家」这行跟着换的执行者说
 };
 $('#sModel').onchange = () => patchSession({ model: $('#sModel').value || null });
+/* 会话模式（第七十九批）：只有 ACP 通道自报了 configOptions[id=mode]（如华为 DevEco 的 build/plan/goal）
+   才摆这个下拉；名单读自 /api/agents/{id}/models 的 modes 字段（探测成功那轮落盘的 modes.json）。
+   没报的通道整只藏——宁可不给选，也不摆一个永远空的下拉，更绝不现编模式名。 */
+async function fillModeSelect(agentId, keep) {
+  const sel = $('#sMode');
+  if (!sel) return;
+  sel.innerHTML = '';
+  if (!agentId) { sel.hidden = true; sel.disabled = true; return; }
+  let modes = [];
+  try {
+    const c = await jget('/api/agents/' + encodeURIComponent(agentId) + '/models');
+    if (c && Array.isArray(c.modes)) modes = c.modes;
+  } catch (e) { /* 读不到当没报 */ }
+  if (!modes.length) { sel.hidden = true; sel.disabled = true; return; }
+  const o0 = document.createElement('option');
+  o0.value = ''; o0.textContent = '模式: (通道默认)';
+  sel.appendChild(o0);
+  for (const mo of modes) {
+    const o = document.createElement('option');
+    o.value = mo.value;
+    o.textContent = '模式: ' + (mo.name || mo.value);
+    if (mo.desc) o.title = mo.desc;
+    sel.appendChild(o);
+  }
+  sel.value = modes.some(m => m.value === keep) ? keep : '';
+  sel.hidden = false; sel.disabled = false;
+}
+$('#sMode').onchange = () => patchSession({ mode: $('#sMode').value || null });
 $('#sBudget').onchange = () => {
   patchSession({ budgetZero: $('#sBudget').checked });
   renderFanoutStat(PACK_SESS);   // 免费通道会滤掉非 free 档：勾了几家 ≠ 真跑几家，这行要立刻改口
@@ -14757,6 +15028,14 @@ function ahPrompt(msg, val) {
   });
 }
 
+/** 统一的「只知悉」提示（第八十六批补③，用户点单）：全站残留的原生 alert() 一律改走这里——
+ *  和 ahConfirm 同一个弹层、同一套样式，只是不摆取消钮、确定钮不走红。await 可等、不等也行。 */
+function ahAlert(msg, opts) {
+  opts = Object.assign({ title: '提示', ok: '知道了', danger: false }, opts || {});
+  opts.noCancel = true;
+  return ahConfirm(msg, opts);
+}
+
 function ahConfirm(msg, opts) {
   opts = opts || {};
   return new Promise((resolve) => {
@@ -14767,6 +15046,7 @@ function ahConfirm(msg, opts) {
     const okBtn = $('#ahConfirmOk'), cancelBtn = $('#ahConfirmCancel');
     okBtn.textContent = opts.ok || opts.okText || '确定';
     cancelBtn.textContent = opts.cancel || opts.cancelText || '取消';
+    cancelBtn.hidden = !!opts.noCancel;       // ahAlert：只知悉，不摆取消（X 与 Esc 照旧能关）
     const danger = opts.danger !== false;
     okBtn.style.background = danger ? 'var(--err)' : '';
     okBtn.style.borderColor = danger ? 'var(--err)' : '';
@@ -15726,7 +16006,7 @@ async function refreshTasks() {
       { title: '删除任务记录', danger: true, ok: '删除' })) return;
     b.disabled = true;
     const r = await jdel('/api/tasks/' + id, riskHdr('tasks.delete'));
-    if (r.error) { b.disabled = false; b.textContent = '删除失败'; alert('删除失败：' + r.error + '\n' + (r.errorAdvice || '')); return; }
+    if (r.error) { b.disabled = false; b.textContent = '删除失败'; await ahAlert('删除失败：' + r.error + '\n' + (r.errorAdvice || '')); return; }
     if (selId === id) { selId = null; $('#detail').innerHTML = '<div class="muted">这一轮已删除</div>'; $('#detailTitle').textContent = '这一轮的过程'; if (es) { es.close(); es = null; } }
     lastTaskListHtml = '';
     await refreshTasks(); refreshHeader();
@@ -15791,6 +16071,7 @@ async function openTask(id, fresh) {
       <span class="k">指令</span><span class="v">${esc(t.prompt)}</span>
       <span class="k">执行</span><span class="v">${esc(t.agentId)}${t.stage ? '（' + STAGE_ZH[t.stage] + '）' : ''}${t.parentId && !t.stage ? '（赛马子任务）' : ''}${t.children && t.children.length ? (isChain(t) ? '（串联父任务 · ' + t.children.length + ' 段）' : '（父任务 · ' + t.children.length + ' 个参赛席）') : ''}
         ${t.model ? `<span class="pill" title="这条任务点名指定的模型（不是通道默认）">模型 ${esc(t.model)}</span>` : ''}
+        ${t.mode ? `<span class="pill" title="这条任务点名指定的会话模式（如华为 DevEco 的 build/plan/goal；不是通道默认）">模式 ${esc(t.mode)}</span>` : ''}
         ${t.sessionId ? `<a class="tlink" href="#/session/${esc(t.sessionId)}" title="回到提问它的那个会话继续">会话 ${esc(t.sessionId)}</a>` : ''}
         ${t.stage ? `<a class="tlink" href="#/task/${esc(t.parentId)}" title="这一段属于串联任务 ${esc(t.parentId)}：整条链的结论（两段并成一份）在那一页">回到整条链</a>` : ''}</span>
       <span class="k">工作区</span><span class="v">${t.workdir ? esc(t.workdir) : '（未给目录，纯对话）'}</span>
@@ -15905,7 +16186,7 @@ async function openTask(id, fresh) {
     b.textContent = '重跑中…';
     const r = await jpost('/api/tasks/' + cid + '/retry', {});
     if (!isCurrent()) return;
-    if (r.error) { alert('重跑这一段失败：' + r.error); openTask(id); return; }
+    if (r.error) { await ahAlert('重跑这一段失败：' + r.error); openTask(id); return; }
     await refreshTasks();
     if (isCurrent()) openTask(id);          // 原地重跑＝同一个段号，留在父任务页看整条链最清楚
   });
@@ -15960,7 +16241,7 @@ async function openTask(id, fresh) {
   };
   const cb = $('#cancelBtn');
   if (cb) cb.onclick = async () => {
-    if (!confirm('取消这条任务？会终止它的子进程/会话，档案保留。')) return;
+    if (!await ahConfirm('取消这条任务？会终止它的子进程/会话，档案保留。')) return;
     cb.disabled = true;
     await jpost('/api/tasks/' + t.id + '/cancel', {});
     if (!isCurrent()) return;
@@ -16007,7 +16288,7 @@ async function openTask(id, fresh) {
     }
     liveFromTask(t, t.events);
     const lastSeq = (t.events || []).reduce((m, e) => Math.max(m, e.seq || 0), 0);
-    const stream = es = new EventSource(hubUrl('/api/tasks/' + id + '/stream?after=' + lastSeq));
+    const stream = es = new EventSource(hubStreamUrl('/api/tasks/' + id + '/stream?after=' + lastSeq));
     // 订阅名单就从那张中文事件表派生（EV_LIVE）：以前这里手写了一份名单，
     // 后来新增的 channel_ready／progress（还有 project_brief、worktree 那几条）没补进来，
     // 结果是"回放时看得见、直播时收不到"——正在跑的任务恰恰最需要这两条，界面就成了开盲盒。
@@ -17513,7 +17794,7 @@ async function vcUndoCommit(repo, ahead) {
   const n = Number(ahead) || 0;
   if (!n) { ahSay('这个仓库没读清「还有几个提交没推送」，先刷新一次再取消'); return; }
   const name = baseName(repo);
-  const ok = window.confirm('取消 ' + name + ' 上 ' + n + ' 个还没推送的提交？\n\n'
+  const ok = await ahConfirm('取消 ' + name + ' 上 ' + n + ' 个还没推送的提交？\n\n'
     + '执行：git reset --soft <上游>\n'
     + '改动不会丢：提交撤销后，文件改动全部留在暂存区，可以改说明重新提交。\n'
     + '已经推上去的提交不受影响，也不会碰别人的提交。');
@@ -18613,7 +18894,7 @@ $('#purgeBtn').onclick = async () => {
   const btn = $('#purgeBtn'); btn.disabled = true; btn.textContent = '清理中…';
   const r = await jpost('/api/tasks/purge', { confirm: true }, riskHdr('tasks.purge'));
   btn.disabled = false; btn.textContent = '清理已结束';
-  if (r.error) { alert('清理失败：' + r.error); return; }
+  if (r.error) { await ahAlert('清理失败：' + r.error); return; }
   selId = null; if (es) { es.close(); es = null; }
   $('#detail').innerHTML = '<div class="muted">已清理 ' + (r.deleted || 0) + ' 条任务</div>';
   await refreshTasks(); refreshHeader();
@@ -19013,7 +19294,7 @@ async function tlSvcRefresh() {
   });
   box.querySelectorAll('[data-svcdel]').forEach(b => b.onclick = async () => {
     const name = b.dataset.svcdel;
-    if (!confirm('从服务名单里删掉「' + name + '」？（只删名单，不碰盘上的文件）')) return;
+    if (!await ahConfirm('从服务名单里删掉「' + name + '」？（只删名单，不碰盘上的文件）')) return;
     const my = ++tlSvcSaveSeq, oldName = $('#tlSvcName').value, oldCmd = $('#tlSvcCmd').value;
     const current = () => my === tlSvcSaveSeq && tlSvcWs() === ws && view === 'tools';
     let lr;
@@ -19175,10 +19456,14 @@ async function tlLanLoad() {
     // 只有本机请求才拿得到 token（后端按 Host+remoteAddr 判）。手机/外网打开本卡时 token 为空，
     // 这时"完整地址"没有可展示的东西——直接给当前地址栏这条（它本身就是能用的公网地址）。
     const local = !!j.token;
-    const lanUrl = 'http://' + ips[0] + ':' + (j.port || 8317) + entry + '?t=' + (j.token || '（令牌为空——检查 lan-token.txt）');
+    // 设了密码：地址不带令牌，手机打开先输密码（页面能开、接口靠会话过闸——不再依赖手机浏览器存不存 Cookie）。
+    // 没设密码：仍是老口径，地址里带 ?t=令牌。
+    const tk = j.passSet ? '' : (j.token || '');
+    const tkWhy = j.passSet ? '' : (j.token ? '' : '（令牌为空——检查 lan-token.txt）');
+    const lanUrl = 'http://' + ips[0] + ':' + (j.port || 8317) + entry + (tk ? '?t=' + tk : tkWhy);
     // 隧道地址同样要带 /hub 前缀：不带的话落到平台门户页（那边没有 app.js，令牌不会写进 cookie），
     // 再点进 AgentHub 就是无令牌 403。直接落到 /hub/ 才是一次打开、令牌记住。
-    const tunnelUrl = tunnel ? tunnel + entry + '?t=' + (j.token || '') : '';
+    const tunnelUrl = tunnel ? tunnel + entry + (tk ? '?t=' + tk : '') : '';
     // 从外网/手机上看这张卡：地址栏那条就是能用的一条（可能是隧道，也可能是 Tailscale 的 100.x）。
     // 不再回落到局域网地址——那串 IP 在手机上根本不通，展示出来只会误导。
     const primary = tunnelUrl || (local ? lanUrl : location.origin + entry);
@@ -19194,15 +19479,46 @@ async function tlLanLoad() {
       <div class="hgrp" style="margin:8px 0"><input id="tlLanUrl" class="mini" style="flex:1" readonly value="${escA(primary)}">
         <button id="tlLanCopy" class="ghost mini">复制地址</button></div>
       <div class="muted small">${esc(kind)}${ipSel}</div>
+      ${local ? `
+      <div class="hgrp" style="margin:10px 0 4px;align-items:center;gap:6px">
+        <b style="font-size:12.5px">访问密码</b>
+        <span class="pill ${j.passSet ? 'free' : ''}" id="tlLanPassSt">${j.passSet ? '已设置' : '未设置'}</span>
+        <input id="tlLanPass" class="mini" type="password" autocomplete="new-password" placeholder="${j.passSet ? '输入新密码即修改' : '设置后手机打开地址先输密码'}" style="flex:1;min-width:120px">
+        <button id="tlLanPassSave" class="ghost mini">${j.passSet ? '修改密码' : '设置密码'}</button>
+        ${j.passSet ? '<button id="tlLanPassClear" class="ghost mini" title="清除密码：手机访问回到只靠地址令牌的口径（已登录的会话全部失效）">清除</button>' : ''}
+      </div>
+      <div class="muted small" id="tlLanPassNote">${j.passSet
+        ? '手机/外网打开上面的地址会先要求输入密码，输对后 12 小时内免输；换密码或平台重启后要重输。本机使用从不需要密码。'
+        : '未设密码时仍靠地址里的令牌放行（手机浏览器不存 Cookie 时会出现页面能开、操作发不出去）。建议设一个。'}</div>` : ''}
       ${(tunnel || !local) ? '' : `<div class="hint">要在外面（手机不在同一 WiFi）也能用：什么都不用装，保持 Cloudflare 隧道跑着即可
         （D:\\ah_tools\\cloudflared\\ 下的启停脚本会自动读当前端口建隧道，开机自启也跟着）——隧道一跑，这条卡里出现的
         https://…trycloudflare.com 地址就是公网地址，纯血鸿蒙的浏览器直接开；快速隧道地址随重启会变，以这条卡里显示的最新地址为准。</div>`}`;
     const rebuild = () => {
       const ip = ips.length > 1 && !tunnel ? ($('#tlLanIp') || {}).value : ips[0];
       const inp = $('#tlLanUrl');
-      if (inp && !tunnel) inp.value = 'http://' + ip + ':' + (j.port || 8317) + entry + '?t=' + (j.token || '');
+      if (inp && !tunnel) inp.value = 'http://' + ip + ':' + (j.port || 8317) + entry + (tk ? '?t=' + tk : tkWhy);
     };
     if (ips.length > 1 && !tunnel) { const sel = $('#tlLanIp'); if (sel) sel.onchange = rebuild; }
+    // 密码维护（只在本机看得到）：设置 / 修改 / 清除，回执与新的状态当场重画这一张卡
+    const passSave = $('#tlLanPassSave');
+    if (passSave) passSave.onclick = async () => {
+      const v = ($('#tlLanPass') || {}).value || '';
+      if (v.length && v.length < 4) { ahSay('密码至少 4 位'); return; }
+      passSave.disabled = true;
+      const r = await jpost('/api/lan/pass', { password: v });
+      passSave.disabled = false;
+      ahSay(r.ok ? (r.note || '已保存') : ('没保存：' + (r.error || '原因未知')), !!r.ok);
+      if (r.ok) tlLanLoad();
+    };
+    const passClear = $('#tlLanPassClear');
+    if (passClear) passClear.onclick = async () => {
+      const okv = await ahConfirm('清除手机访问密码？清除后手机访问回到只靠地址令牌的口径，已登录的会话全部失效。', { title: '清除访问密码', ok: '清除' });
+      if (!okv) return;
+      passClear.disabled = true;
+      const r = await jpost('/api/lan/pass', { password: '' });
+      ahSay(r.ok ? (r.note || '已清除') : ('没清除：' + (r.error || '原因未知')), !!r.ok);
+      if (r.ok) tlLanLoad();
+    };
     $('#tlLanCopy').onclick = async () => {
       const v = $('#tlLanUrl').value;
       try { await navigator.clipboard.writeText(v); const b = $('#tlLanCopy'); if (b) b.textContent = '已复制'; setTimeout(() => { const b2 = $('#tlLanCopy'); if (b2) b2.textContent = '复制地址'; }, 1500); }

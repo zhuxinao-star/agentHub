@@ -147,7 +147,10 @@ public final class TaskService {
                           /** 这条任务点名要带的技能（第六十三批）：技能库里的名字，运行时把 SKILL.md 全文
                            *  在预算内注入；null/空＝只带技能目录（老行为）。它会随任务落库、随重试/续轮/
                            *  赛马子任务/串联两段一起传递，所以「重跑一遍」与「当初那一遍」是同一套点名。 */
-                          List<String> skills) {
+                          List<String> skills,
+                          /** ACP 会话模式点名（第七十九批，deveco 的 build/plan/goal）：null/空＝通道默认。
+                           *  只有自报 configOptions[id=mode] 的 ACP 通道认它，其余通道带着会在下发处明说被忽略。 */
+                          String mode) {
 
         /** 老调用点（还没接技能点名的）：skills 一律空表，与第六十二批行为完全一致。 */
         public NewTask(String prompt, String agent, String workdir, boolean budgetZero,
@@ -155,7 +158,7 @@ public final class TaskService {
                        String model, String sessionId, String context, boolean chain,
                        String reviewer, Boolean injectBrief, List<AgentAdapter.Image> attachments) {
             this(prompt, agent, workdir, budgetZero, fanout, fanoutAgents, allowWrite, model,
-                sessionId, context, chain, reviewer, injectBrief, attachments, List.of());
+                sessionId, context, chain, reviewer, injectBrief, attachments, List.of(), null);
         }
     }
 
@@ -181,6 +184,7 @@ public final class TaskService {
         parent.id = "t-" + UUID.randomUUID().toString().substring(0, 8);
         parent.prompt = prompt; parent.workdir = normalizeDir(workdir); parent.budgetZero = budgetZero;
         parent.allowWrite = allowWrite; parent.model = blankToNull(req.model());
+        parent.mode = blankToNull(req.mode());
         parent.sessionId = blankToNull(req.sessionId());
         parent.createdAt = System.currentTimeMillis();
         parent.injectBrief = req.injectBrief();
@@ -346,7 +350,7 @@ public final class TaskService {
             child.parentId = parent.id;
             child.sessionId = parent.sessionId;
             child.prompt = prompt; child.workdir = parent.workdir; child.budgetZero = budgetZero;
-            child.allowWrite = allowWrite; child.model = parent.model;
+            child.allowWrite = allowWrite; child.model = parent.model; child.mode = parent.mode;
             child.injectBrief = parent.injectBrief;
             child.skills = parent.skills;   // 点名技能跟着子任务落库：重发/回看都能看出这一遍按哪几条跑
             child.agentId = aid; child.createdAt = System.currentTimeMillis();
@@ -462,7 +466,7 @@ public final class TaskService {
             c = new Task();
             c.id = id; c.parentId = parent.id; c.sessionId = parent.sessionId; c.stage = stage;
             c.prompt = parent.prompt; c.workdir = parent.workdir; c.budgetZero = parent.budgetZero;
-            c.allowWrite = allowWrite; c.agentId = agentId; c.model = parent.model;
+            c.allowWrite = allowWrite; c.agentId = agentId; c.model = parent.model; c.mode = parent.mode;
             c.injectBrief = parent.injectBrief;
             c.skills = parent.skills;   // 分段也带着点名技能：时间线/重跑都按同一份硬要求
             c.createdAt = System.currentTimeMillis();
@@ -705,7 +709,8 @@ public final class TaskService {
             AttachRead chainCarry = attachmentsForRetry(old);
             Task chain = createAndStart(new NewTask(old.prompt, dev, old.workdir, old.budgetZero,
                 false, null, old.allowWrite, model, null, null, true,
-                prevReview == null ? null : prevReview.agentId, old.injectBrief, chainCarry.images(), old.skills));
+                prevReview == null ? null : prevReview.agentId, old.injectBrief, chainCarry.images(), old.skills,
+                old.mode));
             if (chainCarry.shortfall() != null) {
                 db.appendEvent(chain.id, "attachments", "图没能全带过来：" + chainCarry.shortfall()
                     + "。这一轮实发 " + chainCarry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -736,7 +741,7 @@ public final class TaskService {
             AttachRead carry = attachmentsForRetry(old);
             Task t = createAndStart(new NewTask(old.prompt, null, old.workdir, old.budgetZero,
                 true, null, old.allowWrite, model, null, null,
-                false, null, old.injectBrief, carry.images(), old.skills));
+                false, null, old.injectBrief, carry.images(), old.skills, old.mode));
             if (carry.shortfall() != null) {
                 db.appendEvent(t.id, "attachments", "图没能全带过来：" + carry.shortfall()
                     + "。这一轮实发 " + carry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -752,7 +757,7 @@ public final class TaskService {
         // 上一轮那批图从它的运行档案里读回来再发一次：重发＝同一条指令再来一遍，悄悄少了图等于换了道题。
         AttachRead carry = attachmentsForRetry(old);
         Task t = createAndStart(new NewTask(old.prompt, agent, old.workdir, old.budgetZero,
-            false, null, old.allowWrite, model, old.sessionId, context, false, null, old.injectBrief, carry.images(), old.skills));
+            false, null, old.allowWrite, model, old.sessionId, context, false, null, old.injectBrief, carry.images(), old.skills, old.mode));
         if (carry.shortfall() != null) {
             db.appendEvent(t.id, "attachments", "图没能全带过来：" + carry.shortfall()
                 + "。这一轮实发 " + carry.images().size() + " 张，跟上一轮不是同一道题了——"
@@ -1087,6 +1092,7 @@ public final class TaskService {
                 List<String> extraDirs = extraDirsForTask(taskId, p, sink);
                 adapter.execute(new AgentAdapter.RunContext(
                     taskId, p, prompt, runDir, budgetZero, allowWrite, sink, approvals, ar, cfg.root, useModel,
+                    t == null ? null : t.mode,
                     t == null ? null : t.sessionId,
                     images == null ? List.of() : images,
                     extraDirs));
@@ -1444,7 +1450,7 @@ public final class TaskService {
         // 但上一轮确实带过的话必须在时间线上说清，不能让用户以为模型还看着那张图作答。
         AttachRead had = attachmentsForRetry(old);
         Task next = createAndStart(new NewTask(body, old.agentId, old.workdir, old.budgetZero,
-            false, null, old.allowWrite, old.model, old.sessionId, context, false, null, old.injectBrief, List.of(), old.skills));
+            false, null, old.allowWrite, old.model, old.sessionId, context, false, null, old.injectBrief, List.of(), old.skills, old.mode));
         sink.emit("relay_question", "问卷收齐（" + answers.size() + " 题），已按你的答案在同一会话自动发出下一轮 "
             + next.id + "（同通道同模型同目录，权限档跟着上一轮）"
             + (had.declared() > 0 ? "。注意：上一轮带过 " + had.declared() + " 张图，这一轮不带图——"
@@ -1928,7 +1934,7 @@ public final class TaskService {
             Collector col = new Collector();
             TaskArchive ar = new TaskArchive(cfg.taskArchive(archiveTag), cfg.verbose);
             adapters.get(Kind.OPENAI_COMPAT).execute(new AgentAdapter.RunContext(
-                archiveTag, gw, prompt, null, true, false, col, approvals, ar, cfg.root, null, null,
+                archiveTag, gw, prompt, null, true, false, col, approvals, ar, cfg.root, null, null, null,
                 // 后台润色（赛马汇总、会话摘要）永远不带图：它读的是已经落成文字的轮次
                 List.of(),
                 // 也不带附加可读目录：这条通道没有文件工具，登记了也用不上

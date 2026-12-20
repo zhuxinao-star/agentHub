@@ -202,6 +202,39 @@ public class SqController {
         return out;
     }
 
+    /** 执行计划（第八十七批，用户点单）：只读、不执行语句。回包沿用 /api/db-test 的形状（ok/error/diag/columns/rows/latencyMs），
+     *  结果区照旧能画；多带 plan/dbType/sent——界面上要说清「实际发进库的是哪一句」。不留 sq_runs 痕（它不是一次执行）。 */
+    @PostMapping("/api/db-explain")
+    public Map<String, Object> dbExplain(@RequestBody Map<String, Object> body) {
+        long envId;
+        try {
+            envId = ((Number) body.get("envId")).longValue();
+        } catch (Exception e) {
+            return Map.of("ok", false, "error", "没带 envId（先在上面选一条数据源）");
+        }
+        String sql = body.get("sql") == null ? null : String.valueOf(body.get("sql"));
+        List<Object> values;
+        try {
+            @SuppressWarnings("unchecked")
+            List<Object> v = body.get("values") instanceof List<?> l ? (List<Object>) l : List.of();
+            values = v;
+        } catch (ClassCastException e) {
+            values = List.of();
+        }
+        DbExecutorService.DbResult r = dbExecutor.explain(envId, sql, values);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", r.ok());
+        out.put("error", r.error());
+        out.put("diag", diagOf(r.diag()));
+        out.put("notice", r.notice());
+        out.put("columns", r.columns() == null ? List.of() : r.columns());
+        out.put("rows", r.rows() == null ? List.of() : r.rows());
+        out.put("latencyMs", r.latencyMs());
+        out.put("plan", true);
+        out.put("envId", envId);
+        return out;
+    }
+
     /** 留痕里的报错要带完整驱动报错链：只存主错，事后回看又回到「只知道存储过程报错了」。 */
     private static String errorForRun(DbExecutorService.DbResult r) {
         String err = r.error();

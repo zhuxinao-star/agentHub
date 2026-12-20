@@ -96,6 +96,19 @@ public final class Errors {
     static final Classified AGENT_FAILED =
         new Classified("agent_failed", "Agent 进程执行失败",
             "处理：优先看详情页的原始报错与 runtime/data/tasks/任务id/ 里的 argv.txt、stderr.log（那里是子进程真实输出）。多数是登录态、模型额度或指令过长。");
+    /**
+     * 空轮：Agent 回 stopReason=end_turn，可这一轮一个字新内容都没有（usage 也常是 0/0/0）。
+     * 必须与 agent_failed 分开——进程没失败、退出码 0、帧数上千，真正哑掉的是上游模型调用：
+     * 实测华为 deveco 在内置模型服务过载时就这样收口，报错只写进它自己的 deveco.log，
+     * ACP 帧里一句都不给。混进 agent_failed，用户会去查进程和登录，方向全错。
+     */
+    static final Classified EMPTY_TURN =
+        new Classified("empty_turn", "Agent 这一轮一句话都没回（上游模型调用哑了，不是进程失败）",
+            "这一轮 Agent 正常收口（stopReason=end_turn、退出码 0），但正文是空的、token 计数 0——平台已自动重发过两次仍是空。"
+                + "最常见原因是上游模型服务过载/限流：华为 deveco 这时只在自己的日志里写 "
+                + "\"Built-in model service is currently overloaded\"（~/.local/share/deveco/log/deveco.log），"
+                + "ACP 帧里不报。处理：①过几分钟重发这一轮（过载是临时的）；②把这一轮拆小，别让它一次回放整段历史；"
+                + "③换一家通道先把活干了。");
     static final Classified ROUTING_FAILED =
         new Classified("routing_failed", "路由找不到可用 Agent",
             "处理：检查 config/agents.yaml 里 enabled: true，以及 config/routes.yaml 的规则是否覆盖当前组合；界面上下发时也可直接指定 Agent 绕过规则。"
@@ -238,6 +251,10 @@ public final class Errors {
         // 回包体检是我们自己抛的，文案里带"模型"两字，必须排在通用规则之前免得被归成 gateway_http/agent_failed
         if (contains(s, "回包体检未通过", "不是对话模型"))
             return MODEL_NOT_CHAT;
+        // 必须排在下面「stopreason= → agent_failed」之前：空轮的回包里就是 stopReason=end_turn，
+        // 晚一步就被归成「进程失败」，用户会去查进程和登录，而真正哑掉的是上游模型调用。
+        if (contains(s, "空轮", "一句新内容都没有"))
+            return EMPTY_TURN;
         if (contains(s, "exit=", "进程失败", "stoppedreason=", "stopreason=", "exit code"))
             return AGENT_FAILED;
         if (contains(s, "fanout 候选全部不可用", "无可用 agent", "已停用", "已禁用", "未知 agent"))

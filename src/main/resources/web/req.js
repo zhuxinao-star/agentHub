@@ -77,7 +77,8 @@
       </div>
 
       <div class="modal" id="reqNewModal" hidden>
-        <div class="modal-box narrow">
+        <div class="modal-box narrow xrel">
+          <button type="button" class="ghost mini mclose" id="rqX" title="关闭">关闭</button>
           <h2>新需求</h2>
           <div class="rt-help">先把客户/产品的原话原样贴进来。标题留空就取第一行；来源只给自己看，方便回头找人对口径。</div>
           <label for="rqWs">落到哪个工作区（系统事实从这里查）</label>
@@ -104,7 +105,8 @@
       </div>
 
       <div class="modal" id="rqGroundModal" hidden>
-        <div class="modal-box narrow">
+        <div class="modal-box narrow xrel">
+          <button type="button" class="ghost mini mclose" id="rqGX" title="关闭">关闭</button>
           <h2 id="rqGTitle">发起调研</h2>
           <div class="rt-help">先选这次用哪家 Agent、哪个模型。留空＝平台自动路由 / 通道默认。选择会记在这条需求自己的会话上，后面的「查这一问」也按它走。</div>
           <label for="rqGAgent">Agent（执行通道）</label>
@@ -124,6 +126,9 @@
     host.querySelector('#rqCancel').onclick = () => hideModal(host.querySelector('#reqNewModal'));
     host.querySelector('#rqCreate').onclick = createReq;
     host.querySelector('#rqGCancel').onclick = () => hideModal(host.querySelector('#rqGroundModal'));
+    // 右上角的 X 等同于底部那颗「取消」
+    host.querySelector('#rqX').onclick = () => host.querySelector('#rqCancel').click();
+    host.querySelector('#rqGX').onclick = () => host.querySelector('#rqGCancel').click();
     host.querySelector('#rqGo').onclick = startGround;
     host.querySelector('#rqGAgent').onchange = () => {
       const md = host.querySelector('#rqGModel');
@@ -314,7 +319,7 @@
       btn.textContent = '已复制，直接粘给客户';
       setTimeout(() => { if (btn.isConnected) btn.textContent = '复制给客户的清单'; }, 1600);
     } catch (e) {
-      window.prompt('浏览器不让自动复制，手动复制下面这段：', txt);
+      ahAlert('浏览器不让自动复制，手动复制下面这段：\n\n' + txt, { title: '复制给客户的清单' });
     }
   }
 

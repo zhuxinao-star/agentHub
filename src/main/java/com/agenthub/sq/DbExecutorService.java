@@ -346,6 +346,168 @@ public class DbExecutorService {
                     System.currentTimeMillis() - begin, null, List.of(), diag);
         }
     }
+
+    // ---------------------------------------------------------------- 执行计划（第八十七批）
+    /** 计划最多回这么多行：大计划的算子行数远多于普通查询结果，500 会把树尾截掉 */
+    public static final int PLAN_MAX_ROWS = 2000;
+    /** 只放行查询形状：计划本身不执行语句，但 INSERT/UPDATE/DELETE 前面加 EXPLAIN 在各家库上行为不一
+     *  （有的只是不执行、有的照样跑），这里一律不放行，界面照实说。 */
+    private static final java.util.Set<String> PLAN_HEADS = java.util.Set.of("SELECT", "WITH", "EXPLAIN");
+    /** 各库型「在这条语句前面加什么」才回执行计划。SQL Server 不走前缀（见 explain 里单独那一步）。 */
+    private static final Map<String, String> PLAN_PREFIX = Map.of(
+            "oracle", "EXPLAIN PLAN FOR ",
+            "dm", "EXPLAIN ",
+            "mysql", "EXPLAIN ", "tidb", "EXPLAIN ", "gauss-mysql", "EXPLAIN ",
+            "opengauss", "EXPLAIN ",
+            "sqlite", "EXPLAIN QUERY PLAN ",
+            "sqlserver", "");
+    /** Oracle 的 EXPLAIN PLAN 只是把计划写进本会话的 PLAN_TABLE，正文要再读一次才看得见（固定语句，不含任何外部输入）。 */
+    private static final String ORACLE_PLAN_READ =
+            "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'TYPICAL'))";
+    /** 达梦：EXPLAIN 的结果集里不回行，计划落在 SYSDBA.##PLAN_TABLE；取本会话里最新那一份（固定语句，不含任何外部输入）。 */
+    private static final String DM_PLAN_READ = "SELECT LEVEL_ID, OPERATION, TAB_NAME, IDX_NAME, SCAN_TYPE, SCAN_RANGE,"
+            + " ROW_NUMS, COST, FILTER, JOIN_COND FROM SYSDBA.##PLAN_TABLE"
+            + " WHERE PLAN_ID = (SELECT MAX(PLAN_ID) FROM SYSDBA.##PLAN_TABLE) ORDER BY LEVEL_ID";
+
+    /** 取一条查询的执行计划：只读、不执行语句、收尾必回滚。
+     *  绑定值按 ? 位原样绑进去（和执行走同一份绑定表），Oracle 那一步写 PLAN_TABLE 的动作随事务一起回滚。 */
+    public DbResult explain(long envId, String sql, List<Object> params) {
+        long begin = System.currentTimeMillis();
+        sql = SqlConsoleService.stripTrailingDelimiter(sql);
+        if (sql == null || sql.isBlank()) {
+            return new DbResult(false, "语句为空，没向库发任何东西", null, null, 0, false, 0, null);
+        }
+        String kw = LEAD_BLANK.matcher(sql).replaceFirst("").toUpperCase(java.util.Locale.ROOT)
+                .split("[\\s(]", 2)[0];
+        if (!PLAN_HEADS.contains(kw)) {
+            return new DbResult(false, "执行计划只看 SELECT／WITH 开头的查询（这一条以「" + kw + "」开头）："
+                    + "计划不执行语句，但增删改前面加 EXPLAIN 各家库行为不一，这里不放行", null, null, 0, false, 0, null);
+        }
+        EnvRef er = envRef(envId);
+        if (er.error() != null) {
+            return new DbResult(false, er.error(), null, null, 0, false, System.currentTimeMillis() - begin, null);
+        }
+        Map<String, Object> env = er.env();
+        String dbUrl = (String) env.get("db_url");
+        String dbType = SqlConsoleService.dbTypeOf(env);
+        if (dbType == null || !PLAN_PREFIX.containsKey(dbType)) {
+            return new DbResult(false, "这家库（" + (dbType == null ? "未识别库类型" : dbType)
+                    + "）还没接执行计划的写法：目前认 oracle、dm、mysql、tidb、gauss-mysql、opengauss、sqlserver、sqlite",
+                    null, null, 0, false, System.currentTimeMillis() - begin, null);
+        }
+        String prefix = PLAN_PREFIX.get(dbType);
+        // 前缀是按库型写死的常量，后面跟的就是你选中的那条语句本身
+        String sent = prefix + sql;
+        String stoppedBeforeDb = null;
+        try (Connection conn = DriverManager.getConnection(dbUrl, (String) env.get("db_user"), er.password())) {
+            conn.setAutoCommit(false);
+            // Oracle 的 EXPLAIN PLAN 要往 PLAN_TABLE 写一行，只读事务会直接报 ORA-01456；达梦不设（实测它的计划走驱动
+            // 专用通道）。语句形状已经在进门时卡成查询，这两家不开只读开关也落不下任何写操作。
+            if (!"oracle".equals(dbType) && !"dm".equals(dbType)) {
+                try { conn.setReadOnly(true); } catch (Exception ignore) { /* 这家库不认只读开关：语句形状已经卡成查询了 */ }
+            }
+            List<String> columns = new ArrayList<>();
+            List<List<Object>> rows = new ArrayList<>();
+            int[] bigCells = new int[1];
+            boolean truncated = false;
+            String dmNote = null;   // 达梦这一趟实际从哪拿到计划（结果集／消息链／计划表），取不到时照实说
+            if ("oracle".equals(dbType)) {
+                stoppedBeforeDb = "把计划写进 PLAN_TABLE";
+                try (PreparedStatement ps = conn.prepareStatement(sent)) {
+                    bind(ps, params);
+                    ps.setQueryTimeout(QUERY_TIMEOUT_SEC);
+                    ps.execute();
+                }
+                stoppedBeforeDb = "读 PLAN_TABLE 里的计划正文";
+                try (ResultSet rs = conn.createStatement().executeQuery(ORACLE_PLAN_READ)) {
+                    truncated = readResultSet(rs, columns, rows, bigCells);
+                }
+            } else {
+                if ("sqlserver".equals(dbType)) {
+                    // SQL Server 没有 EXPLAIN 前缀：开关一开，下一条语句不执行、只回计划
+                    stoppedBeforeDb = "打开 SHOWPLAN 开关";
+                    try (var st = conn.createStatement()) { st.execute("SET SHOWPLAN_ALL ON"); }
+                }
+                // 达梦的 EXPLAIN 不走预编译通道（实测「执行未准备SQL语句」）：没有绑定值就用普通语句对象发；
+                // 发完结果集里没回行时，再从它自己的计划表读这一份（固定语句，不含任何外部输入）
+                if ("dm".equals(dbType) && params.isEmpty()) {
+                    stoppedBeforeDb = "准备这条语句";
+                    String dmHow = null;
+                    try (var st = conn.createStatement()) {
+                        st.setQueryTimeout(QUERY_TIMEOUT_SEC);
+                        stoppedBeforeDb = null;
+                        st.execute(sent);
+                        // 达梦的计划正文不走结果集：驱动自己的 DmdbStatement.getExplain() 才拿得到（驱动是运行时
+                        // 动态加载的 jar，不在编译类路径上，只能反射调）；取不到再退到消息链
+                        String text = dmExplainText(st);
+                        if (text != null && !text.isBlank()) {
+                            columns.add("PLAN");
+                            for (String line : text.split("\\r?\\n")) rows.add(new ArrayList<>(List.of(line)));
+                        }
+                        if (rows.isEmpty()) {
+                            java.sql.SQLWarning w = st.getWarnings();
+                            for (int wn = 0; w != null && wn < PLAN_MAX_ROWS; w = w.getNextWarning(), wn++) {
+                                if (columns.isEmpty()) columns.add("PLAN");
+                                rows.add(new ArrayList<>(List.of(w.getMessage())));
+                            }
+                        }
+                    }
+                    if (rows.isEmpty()) {
+                        // 驱动方法也没给：再试它自己的计划表（不同账号对它的可见性不一样，读不到不算失败）
+                        try (var st = conn.createStatement(); ResultSet rs = st.executeQuery(DM_PLAN_READ)) {
+                            truncated = readResultSet(rs, columns, rows, bigCells);
+                        } catch (Exception e) {
+                            dmHow = "计划表没读到（" + rootMessage(e) + "）";
+                        }
+                    }
+                    if (dmHow != null) dmNote = dmHow;
+                } else {
+                stoppedBeforeDb = "准备这条语句";
+                try (PreparedStatement ps = conn.prepareStatement(sent)) {
+                    ps.setQueryTimeout(QUERY_TIMEOUT_SEC);
+                    ps.setMaxRows(PLAN_MAX_ROWS);
+                    bind(ps, params);
+                    stoppedBeforeDb = null;
+                    boolean hasRs = ps.execute();
+                    if (hasRs) {
+                        try (ResultSet rs = ps.getResultSet()) {
+                            truncated = readResultSet(rs, columns, rows, bigCells);
+                        }
+                    }
+                }
+                }
+            }
+            conn.rollback();
+            long latency = System.currentTimeMillis() - begin;
+            String notice = truncated ? "⚠ 计划超过 " + PLAN_MAX_ROWS + " 行，这里只回了前 " + PLAN_MAX_ROWS + " 行"
+                    : rows.isEmpty() ? "库没有回计划行（语句本身没报错）" : null;
+            if (dmNote != null) notice = mergeNotice(notice, dmNote);
+            return new DbResult(true, null, columns, rows, -1, false, latency, notice, List.of(), Diag.NONE);
+        } catch (Exception e) {
+            String msg = bindStageNote(stoppedBeforeDb, readableDriverError(rootMessage(e), e));
+            if ("dm".equals(dbType) && params != null && !params.isEmpty()) {
+                msg += "（达梦的 EXPLAIN 不认 ? 绑定位：先把值写进语句里再看计划）";
+            }
+            return new DbResult(false, msg,
+                    null, null, 0, false, System.currentTimeMillis() - begin, null, List.of(), collectDiag(e));
+        }
+    }
+
+    private static void bind(PreparedStatement ps, List<Object> params) throws java.sql.SQLException {
+        int n = 1;
+        for (Object p : params) ps.setObject(n++, p);
+    }
+
+    /** 达梦驱动的 getExplain()：不在编译类路径上，反射调；驱动没有这个方法、或它自己出错，都回 null（调用处照实说取不到）。 */
+    private static String dmExplainText(java.sql.Statement st) {
+        try {
+            Object text = st.getClass().getMethod("getExplain").invoke(st);
+            return text == null ? null : String.valueOf(text);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** 一条数据源在「发进库之前」要用的三件事实：环境行、解密后的口令、或一句人话的不可用原因。 */
     private record EnvRef(Map<String, Object> env, String password, String error) {}
     private EnvRef envRef(long envId) {

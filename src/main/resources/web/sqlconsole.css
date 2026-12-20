@@ -4,6 +4,11 @@
    与 PreFlight 那份浅色 CSS 的差别：结果表把浅色写死的 #f1f5f9/#dbeafe 换成主题档；
    其余尺寸口径（表头钉顶、行号钉左、双向滚动）原样保留。 */
 
+/* 执行计划页：只有一列正文时按原样缩进排（Oracle 的 DBMS_XPLAN／openGauss 的 QUERY PLAN 树靠空格缩进） */
+#v-sqlconsole .cs-plan { margin: 8px 0 0; padding: 10px 12px; max-height: 60vh; overflow: auto;
+  font: 12px/1.55 ui-monospace, Consolas, "Courier New", monospace; white-space: pre;
+  background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; }
+
 /* 迁来的代码里有一批内联 style 写着 PreFlight 的色名（--red/--amber/--green/--ink/--amber-soft）。
    AgentHub 没有这几个变量，不映射的话会静默退回正文色——「已提交，永久生效」这类警示就看不见了。
    只在 SQL 台自己的容器上做别名，改一处全对上，也不往全站渗。 */

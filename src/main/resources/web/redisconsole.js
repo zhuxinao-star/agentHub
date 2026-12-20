@@ -214,7 +214,7 @@ async function connCheck(id, btn) {
 }
 
 async function connDel(id, name) {
-  if (!confirm(`删除 Redis 连接「${name}」（#${id}）？只是不再登记，不会动 Redis 里的任何键。`)) return;
+  if (!await ahConfirm(`删除 Redis 连接「${name}」（#${id}）？只是不再登记，不会动 Redis 里的任何键。`)) return;
   const r = await api(`/api/redis/connections/${id}`, null, "DELETE");
   if (!r || r.ok === false) {
     connMsg(`<span class="rd-err">✗ 没删成：${esc((r && r.error) || "接口没回")}</span>`);
@@ -767,7 +767,7 @@ async function setTtl(key, apply) {
 }
 
 async function deleteKey(key) {
-  if (!confirm(`删除 key「${key}」？值会一起没有，不能撤销。`)) return;
+  if (!await ahConfirm(`删除 key「${key}」？值会一起没有，不能撤销。`)) return;
   const r = await api("/api/redis/key/delete", keyBody(key));
   if (!r || r.ok === false) { toast((r && r.error) || "删除失败", true); return; }
   toast("✓ 已删除");

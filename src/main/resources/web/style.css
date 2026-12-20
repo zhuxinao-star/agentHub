@@ -2500,3 +2500,89 @@ button:focus-visible, .btnlink:focus-visible, .nav:focus-visible, .tab:focus-vis
 .rqimp #rqDocMsg { font-size: 12px; line-height: 1.45; flex: 1; min-width: 220px; }
 .rqcount { text-align: right; font-size: 12px; margin-top: 2px; }
 .rqcount .over { color: var(--err); font-weight: 600; }
+
+/* ---------- 弹框关闭钮统一成 X（用户点单「所有弹框的关闭按钮都做成右上角加 X」） ----------
+   文字不动、只换画法：有的关闭钮运行时会在「取消 / 关闭」之间切字（删除预演、粘贴、回退那几个），
+   改 textContent 会被那些代码盖回去，所以这里把字号归零、用 ::before 画 ✕——id、事件绑定、禁用态全部照旧。 */
+.ghost.mclose { flex: none; width: 26px; height: 26px; padding: 0; margin: 0; font-size: 0; line-height: 24px;
+  text-align: center; user-select: none; }
+.ghost.mclose::before { content: "✕"; font-size: 14px; }
+.ghost.mclose:not(:disabled):hover { background: var(--hover); border-color: var(--line); color: var(--fg); }
+.ghost.mclose:disabled { opacity: .45; }
+/* 头部有 X 的弹框：X 绝对定位钉在右上角（头部折成几行它都留在第一行右角），头部右侧留出它的位置。 */
+.modal-head.hasx { position: relative; padding-right: 40px; }
+.modal-head.hasx > .mclose { position: absolute; top: -3px; right: 0; margin: 0; z-index: 4;
+  border-color: transparent; background: transparent; color: var(--fg2); }
+/* 头部不是 .modal-head 的弹框（需求台那两个是 h2 开头）：框自己当定位基准。 */
+.modal-box.xrel { position: relative; padding-top: 18px; }
+.modal-box.xrel > .mclose { position: absolute; top: 9px; right: 12px; border-color: transparent;
+  background: transparent; color: var(--fg2); }
+
+/* ---------- 弹屏看全貌：改成非模态 ----------
+   以前是模态遮罩 + 默认铺满整屏，后面的主页面一步都点不了。现在遮罩透明不接事件（.float），
+   默认是一扇居中的大窗，框外的点击全部落到主页面上；想腾地方就拽标题（⠿）把窗拖走，
+   「大屏」那档照旧留着想要全屏的时候用。 */
+#roundModal .rmbox { width: min(1280px, 82vw); max-height: 90vh; }
+#roundModal .rmbox.rmmax { width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh; }
+
+/* ---------- 改动清单：没列进来的仓库只留一行提示，详情进 tips（原来的大警告框不要） ---------- */
+.fsnote { font-size: 12px; color: var(--muted); margin: 6px 0; cursor: help;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- 会话侧栏精简：工作区分组与会话行只留标题，路径/条数/时间/药丸进 tips，按钮全留 ---------- */
+#sessTree.lean .wsg { align-items: center; }
+#sessTree.lean .wsg .n { flex-wrap: nowrap; min-width: 0; }
+#sessTree.lean .wsg .n b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sessTree.lean .wsg .n .pill, #sessTree.lean .wsg .p, #sessTree.lean .wsg .cnt { display: none; }
+#sessTree.lean .wsi { min-width: 0; }
+#sessTree.lean .srow .m, #sessTree.lean .srow .sid { display: none; }
+/* 会话行精简后只剩一行标题，条与条之间看不出界线（用户实报「会话之间也要有样式，像工作区一样分明」）：
+   每条会话画成一张独立的小卡——四边描边、圆角、条间留间距，与上面的工作区卡同一套观感；
+   选中的那条强调色描边 + 左侧粗条，悬停只亮描边。 */
+#sessTree.lean .srow { border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 6px;
+  padding: 7px 10px; margin: 0 0 6px 16px; background: var(--card); text-align: left; }
+#sessTree.lean .srow:last-child { margin-bottom: 2px; }
+#sessTree.lean .srow:hover { border-color: var(--acc); background: var(--card2); }
+#sessTree.lean .srow.sel { border-color: var(--acc); border-left-width: 3px; background: var(--sel); font-weight: 600; }
+#sessTree.lean .srow.sel .t { font-weight: 600; }
+/* 工作区分组右上的三枚按钮改成小图标（用户点单：尽量把工作区名字完整显示出来）。
+   文字仍在按钮里（读屏、按属性找按钮的逻辑都不变），只是字号归零、由 ::before 画 data-ic 那个图标；
+   悬停提示照旧写明各自做什么。 */
+#sessTree.lean .wsg .wact { flex: none; width: 24px; height: 24px; padding: 0; margin: 0; font-size: 0; line-height: 22px;
+  text-align: center; border-color: var(--line); background: var(--card); color: var(--fg2); user-select: none; }
+#sessTree.lean .wsg .wact::before { content: attr(data-ic); font-size: 13px; }
+#sessTree.lean .wsg .wact[data-newws] { color: var(--acc); }
+#sessTree.lean .wsg .wact:hover { border-color: var(--acc); color: var(--acc); background: var(--hover); }
+
+/* ---------- Agent 列表「关联模型」弹层：来源按平台分组，每组一列可勾的模型 ---------- */
+.ambar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 8px; }
+.ambar input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.ambar label { display: flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.amlist { max-height: 56vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--input); }
+.amgrp { padding: 4px 0; }
+.amgrp + .amgrp { border-top: 1px solid var(--line); }
+.amgrphd { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 10px; position: sticky; top: 0; z-index: 1;
+  background: var(--chip); }
+.amgrphd .muted { flex: 1 1 auto; min-width: 0; }
+.amrow { display: flex; align-items: center; gap: 8px; padding: 3px 10px; cursor: pointer; font-size: 12.5px; }
+.amrow:hover { background: var(--hover); }
+.amrow.on { background: var(--sel); }
+.amrow .amid { font-family: var(--mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 树行按钮精简：默认只画「仓库标签」与行尾那枚 ×（展开/收起全部节点） ----------
+   其余全部收进行尾的 »：切分支、更新远程代码、在资源管理器中打开、跑 Maven（带 .fssec）、历史、⊕ 加入版本管理。
+   点 » 弹菜单，选一条等于点那枚按钮。这一行一枚可收的都没有时 » 也不画（:has）。
+   改动清单里的行（带 data-open）不在此列——那里的 ⊕ 是主要动作，照旧画；仓库根横条（.fsroot）也不是树行，照旧全显示。 */
+.fsn .fssec, .fsn .histbtn, .fsn .addvcsbtn { display: none; }
+.fsn[data-open] .addvcsbtn { display: inline-block; }
+.fsn:not(:has(.fssec, .histbtn, .addvcsbtn)) .fsmore { display: none; }
+.fsn .vcsbtn.fsmore { color: var(--muted); border-color: transparent; font-size: 15px; line-height: 16px; }
+.fsn .vcsbtn.fsmore:not(:disabled):hover { color: var(--fg); background: var(--hover); }
+/* 行尾这一簇（仓库标签 · × · »）之间收紧（用户实报「间隔太宽松」）：行本身的 6px 间距不动（名字那一侧要留白），
+   只在这一簇的成员上各吃掉 3px，并把两枚图标钮从 20px 收到 18px。 */
+.fsn > .fsacts { gap: 2px; }
+/* 目录行里 .fsacts 这一簇已经整簇收进 »（视觉宽度 0）：它两侧的行间距照样占位，一并吃掉，标签 → × 只留 3px */
+.fsn.dir > .fsacts { margin: 0 -6px 0 -3px; }
+.fsn > .expbtn { width: 18px; }
+.fsn > .expbtn + .fsmore { margin-left: -3px; }
+.fsn .vcsbtn.fsmore { width: 18px; }

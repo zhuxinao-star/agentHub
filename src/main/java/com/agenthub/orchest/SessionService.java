@@ -76,12 +76,12 @@ public final class SessionService {
     private final Map<String, ArrayDeque<QueuedAsk>> askQueues = new HashMap<>();
     private final Object askQueueLock = new Object();
 
-    /** 一条排队的问句。images 是用户当时贴的图，等到真下发才随任务走；agent/model 是「这一次用」那两点名（空串＝跟会话）。 */
+    /** 一条排队的问句。images 是用户当时贴的图，等到真下发才随任务走；agent/model/mode 是「这一次用」那几点名（空串＝跟会话）。 */
     public record QueuedAsk(String id, String prompt, List<AgentAdapter.Image> images,
-                            String agent, String model, long createdAt) {}
+                            String agent, String model, String mode, long createdAt) {}
 
     /** 给界面看的排队条目：不出图片字节、不出上下文，只出用户认得出的那几样。 */
-    public record QueuedView(String id, String prompt, int images, String agent, String model, long createdAt) {}
+    public record QueuedView(String id, String prompt, int images, String agent, String model, String mode, long createdAt) {}
 
 
     // ---------- 会话生命周期 ----------
@@ -95,7 +95,7 @@ public final class SessionService {
         long now = System.currentTimeMillis();
         Session s = new Session("s-" + UUID.randomUUID().toString().substring(0, 8), path,
             title == null || title.isBlank() ? "新会话" : cut(title, 60),
-            emptyToNull(agentId), emptyToNull(model), null, 0,
+            emptyToNull(agentId), emptyToNull(model), null, null, 0,
             budgetZero, allowWrite, fanout,
             fanoutAgents == null ? List.of() : List.copyOf(fanoutAgents),
             chain, emptyToNull(reviewAgent), 0, now, now);
@@ -177,15 +177,18 @@ public final class SessionService {
         return db.sessionsByWorkspace(PathKey.of(workspacePath, cfg.root));
     }
 
-    /** 改会话的标题/通道/模型/权限档/赛马/串联（记忆与摘要水位不动）。title 传空＝保持原标题。 */
-    public void updateConfig(String id, String title, String agentId, String model,
+    /** 改会话的标题/通道/模型/模式/权限档/赛马/串联（记忆与摘要水位不动）。title 传空＝保持原标题。
+     *  mode 传 null＝不动这一档（与 model 同一套语义）；传空串＝清掉点名、回到通道默认。 */
+    public void updateConfig(String id, String title, String agentId, String model, String mode,
                              boolean budgetZero, boolean allowWrite,
                              boolean fanout, List<String> fanoutAgents, boolean chain, String reviewAgent) {
         Session s = db.getSession(id);
         if (s == null) throw new IllegalArgumentException("会话不存在: " + id);
         db.updateSessionConfig(new Session(s.id(), s.workspacePath(),
             title == null || title.isBlank() ? s.title() : cut(title, 60),
-            emptyToNull(agentId), emptyToNull(model), s.memory(), s.sumUpto(),
+            emptyToNull(agentId), emptyToNull(model),
+            mode == null ? s.mode() : emptyToNull(mode),
+            s.memory(), s.sumUpto(),
             budgetZero, allowWrite, fanout,
             fanoutAgents == null ? List.of() : List.copyOf(fanoutAgents),
             chain, emptyToNull(reviewAgent), s.msgCount(), s.createdAt(), s.updatedAt()));
@@ -277,7 +280,7 @@ public final class SessionService {
             Task t = tasks.createAndStart(new TaskService.NewTask(req.prompt(), req.agent(), req.workdir(),
                 req.budgetZero(), req.fanout(), req.fanoutAgents(), req.allowWrite(), req.model(),
                 s.id(), context, req.chain(), req.reviewer(), req.injectBrief(), req.attachments(),
-                req.skills()));
+                req.skills(), req.mode()));
             log.info("下发即会话 {}（目录={}）← 指令 {} 字符，上下文 {} 字符 → 任务 {}", s.id(),
                 s.workspacePath().isEmpty() ? "(不绑定目录)" : s.workspacePath(),
                 req.prompt().length(), context.length(), t.id);
@@ -301,7 +304,7 @@ public final class SessionService {
     }
 
     public Task ask(String sessionId, String promptOverride, List<AgentAdapter.Image> images) {
-        return ask(sessionId, promptOverride, images, null, null);
+        return ask(sessionId, promptOverride, images, null, null, null);
     }
 
     /**
@@ -329,25 +332,28 @@ public final class SessionService {
      * @param modelOverride 这一条点名哪个模型；null／空串＝跟随会话自己配的那个
      */
     public Task ask(String sessionId, String promptOverride, List<AgentAdapter.Image> images,
-                    String agentOverride, String modelOverride) {
+                    String agentOverride, String modelOverride, String modeOverride) {
         Session s = db.getSession(sessionId);
         if (s == null) throw new IllegalArgumentException("会话不存在: " + sessionId);
         String prompt = promptOverride == null ? "" : promptOverride.trim();
         if (prompt.isEmpty()) throw new IllegalArgumentException("指令不能为空");
         String agOv = nz(agentOverride).trim();
         String mdOv = nz(modelOverride).trim();
+        String moOv = nz(modeOverride).trim();
         if (!agOv.isEmpty() && s.fanout()) throw new IllegalArgumentException(
             "这条会话开的是赛马：发出去的是「参赛的那几家」各跑一遍，这里点名的通道轮不到。"
                 + "要单独问这一家，先把这条会话顶栏的赛马取消再发。");
         String agent = agOv.isEmpty() ? s.agentId() : agOv;
         String model = mdOv.isEmpty() ? s.model() : mdOv;
+        // 模式（第七十九批）与会话绑定的通道是一对：只有 ACP 通道认它，别的通道带着也只是摆设（下发处会说明）
+        String mode = moOv.isEmpty() ? s.mode() : moOv;
 
         // 「上一轮没跑完」与「哪条先下发」必须是一把锁里判的：两个标签页同时发问时，
         // 不锁会出现两条都看见"空闲"、各起一条，排队就白做了。
         synchronized (askQueueLock) {
             if (db.hasLiveRootTask(sessionId)) {
                 QueuedAsk q = new QueuedAsk("q-" + UUID.randomUUID().toString().substring(0, 8), prompt,
-                    images == null ? List.of() : List.copyOf(images), agOv, mdOv, System.currentTimeMillis());
+                    images == null ? List.of() : List.copyOf(images), agOv, mdOv, moOv, System.currentTimeMillis());
                 ArrayDeque<QueuedAsk> qq = askQueues.computeIfAbsent(sessionId, k -> new ArrayDeque<>());
                 qq.addLast(q);
                 log.info("会话 {} 上一轮还没跑完，这条先排队（现在第 {} 条待发）：{}",
@@ -360,6 +366,7 @@ public final class SessionService {
                 stub.prompt = prompt;
                 stub.agentId = agent;
                 stub.model = model;
+                stub.mode = mode;
                 stub.workdir = nz(s.workspacePath()).isBlank() ? null : s.workspacePath();
                 stub.state = TaskState.queued;
                 stub.createdAt = q.createdAt();
@@ -367,13 +374,13 @@ public final class SessionService {
                 stub.allowWrite = s.allowWrite();
                 return stub;
             }
-            return startNow(s, prompt, images, agent, model, agOv, mdOv);
+            return startNow(s, prompt, images, agent, model, mode, agOv, mdOv);
         }
     }
 
     /** 真下发这一问（直接问与排队轮到的都走这里）：组上下文、落消息、建任务；被拒撤回刚写的那一行。 */
     private Task startNow(Session s, String prompt, List<AgentAdapter.Image> images,
-                          String agent, String model, String agOv, String mdOv) {
+                          String agent, String model, String mode, String agOv, String mdOv) {
         String sessionId = s.id();
         String context = contextFor(sessionId, prompt);
         long userMsg = db.appendMessage(sessionId, "user", null, prompt + imageMark(images));
@@ -387,7 +394,7 @@ public final class SessionService {
         try {
             t = tasks.createAndStart(new TaskService.NewTask(prompt, agent, workdir,
                 s.budgetZero(), s.fanout(), s.fanoutAgents(), s.allowWrite(), model, sessionId, context,
-                s.chain(), s.reviewAgent(), null, images));
+                s.chain(), s.reviewAgent(), null, images, List.of(), mode));
         } catch (RuntimeException e) {
             try {
                 db.deleteMessage(userMsg);
@@ -418,7 +425,7 @@ public final class SessionService {
             if (q == null || q.isEmpty()) return List.of();
             List<QueuedView> out = new ArrayList<>(q.size());
             for (QueuedAsk a : q) {
-                out.add(new QueuedView(a.id(), a.prompt(), a.images().size(), a.agent(), a.model(), a.createdAt()));
+                out.add(new QueuedView(a.id(), a.prompt(), a.images().size(), a.agent(), a.model(), a.mode(), a.createdAt()));
             }
             return out;
         }
@@ -462,6 +469,7 @@ public final class SessionService {
                 Task t = startNow(s, next.prompt(), next.images(),
                     next.agent().isEmpty() ? s.agentId() : next.agent(),
                     next.model().isEmpty() ? s.model() : next.model(),
+                    next.mode().isEmpty() ? s.mode() : next.mode(),
                     next.agent(), next.model());
                 log.info("会话 {} 上一轮已收尾，自动下发排队的那条（队列 {}）→ 任务 {}",
                     sessionId, next.id(), t.id);

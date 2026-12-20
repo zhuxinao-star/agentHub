@@ -47,6 +47,8 @@ public final class Config {
      * 各平台自己的 model 字段已经说了用哪个，这里只决定「平台」这一级。
      */
     public volatile String defaultProviderId = "default";
+    /** Agent ← 模型平台 的手动关联登记表（config/agent-models.yaml）：Agent 列表「关联模型」写的就是这一份。 */
+    public final AgentModels agentModels;
     public final List<RouteRule> rules = new ArrayList<>();
     public List<String> fanoutDefaults = List.of();
 
@@ -325,6 +327,8 @@ public final class Config {
                 str(main, "paths.logs-dir", "runtime/logs"))).normalize();
         this.patchDir = dataDir.resolve("patches");
         this.archiveDir = dataDir.resolve("tasks");
+        // Agent ← 模型平台 的关联登记表（配置在 config/ 下，改前备份落数据目录 agent-models/）
+        this.agentModels = new AgentModels(root.resolve("config/agent-models.yaml"), dataDir.resolve("agent-models"));
         // 子进程要落临时回执的地方（通知通道的 stdout/stderr）。以前用 File.createTempFile
         // → 落在 %TEMP%（C 盘），跟「所有东西都在运行目录」这条要求相反，而且删不掉时就在 C 盘攒垃圾。
         this.tmpDir = dataDir.resolve("tmp");
@@ -661,6 +665,9 @@ public final class Config {
             }
         }
         this.agentProvider = Map.copyOf(bindings);
+
+        // 关联登记表：读不了不拦启动（只影响下拉里多几个选项），AgentModels.load 里记错误后按空表走
+        this.agentModels.load();
 
         for (Map<String, Object> r : listOf(yaml(root.resolve("config/routes.yaml")), "rules")) {
             Map<String, Object> when = asMap(r.get("when"));

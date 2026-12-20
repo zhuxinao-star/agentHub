@@ -75,6 +75,8 @@ public class ApiController {
     /** 连接器宿主（第七批）：平台托管 MCP 连接器的进程与工具清单，统一桥从它取所有连接器工具。 */
     private final com.agenthub.cfg.ConnectorHub connectors;
     private final FsBrowser fs = new FsBrowser();
+    /** 手机访问密码与会话（密码闸）：设置/清除只认本机来源，登录接口给手机用。 */
+    private final com.agenthub.authz.LanAuth lanAuth;
     private final ObjectMapper om = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
     /** 版本只有一处真相源：pom.xml 的 version → build-info.properties。读不到时（IDE 直跑）退化 dev。 */
@@ -86,13 +88,14 @@ public class ApiController {
                          SessionService sessions, ModelCatalog models,
                          com.agenthub.notify.Notifier notifier, com.agenthub.orchest.Purge purge,
                          com.agenthub.cfg.Integrations integrations, com.agenthub.cfg.UpdateCheck updates,
-                         com.agenthub.cfg.ConnectorHub connectors,
+                         com.agenthub.cfg.ConnectorHub connectors, com.agenthub.authz.LanAuth lanAuth,
                          ObjectProvider<BuildProperties> build,
                          @org.springframework.beans.factory.annotation.Value("${agenthub.allow-shutdown:true}") boolean allowShutdown) {
         this.cfg = cfg; this.db = db; this.tasks = tasks; this.approvals = approvals;
         this.sessions = sessions; this.models = models; this.notifier = notifier; this.purge = purge;
         this.integrations = integrations; this.updates = updates;
         this.connectors = connectors;
+        this.lanAuth = lanAuth;
         this.allowShutdown = allowShutdown;
         BuildProperties bp = build.getIfAvailable();
         this.version = bp != null && bp.getVersion() != null ? bp.getVersion() : "dev";
@@ -214,6 +217,7 @@ public class ApiController {
             m.put("sessionId", t.sessionId);
             m.put("agentId", t.agentId);
             m.put("model", t.model);
+        m.put("mode", t.mode);
             m.put("state", t.state.name());
             String p = String.valueOf(t.prompt == null ? "" : t.prompt).replaceAll("\\s+", " ").trim();
             m.put("prompt", p.length() > 160 ? p.substring(0, 160) + "…" : p);
@@ -322,7 +326,8 @@ public class ApiController {
                 // 三态：界面没这个字段＝跟随配置；给了 true/false＝这条任务点名
                 body.containsKey("injectBrief") && body.get("injectBrief") != null
                     ? Boolean.TRUE.equals(body.get("injectBrief")) : null,
-                imagesFrom(body.get("attachments")), strListOrEmpty(body.get("skills")));
+                imagesFrom(body.get("attachments")), strListOrEmpty(body.get("skills")),
+                strOrNull(body.get("mode")));
             // 没带 sessionId 的下发（工作台、CLI、赛马、串联）一律先落一条会话：任务即会话，
             // 跑得完能回看历史、能接着追问。带着 sessionId 进来的（会话里问的）不重复建。
             Task t = req.sessionId() == null ? sessions.spawnWithSession(req) : tasks.createAndStart(req);
@@ -1207,6 +1212,13 @@ public class ApiController {
             row.put("modelSelectable", p.modelSelectable());
             row.put("modelArgs", p.modelArgs());
             row.put("configModels", p.models());
+            // 支不支持「关联模型平台的模型」（platform / cli / none）与理由只有 AgentModels.support 一处判，
+            // 界面照抄：这一列回答「哪些 Agent 能配自定义大模型」，不自己按 kind 再猜一套
+            com.agenthub.cfg.AgentModels.Support sup = com.agenthub.cfg.AgentModels.support(p);
+            row.put("customModel", sup.kind());
+            row.put("customModelWhy", sup.why());
+            row.put("boundModels", cfg.agentModels.of(p.id()).stream()
+                .map(b -> b.model() + "@" + b.provider()).toList());
             row.put("parallelSafe", p.parallelSafe());
             // 带图能力（第四十四批）：原样带注册表里那份逐家实测的声明，界面不许自己按 kind 猜一套。
             // imageInput 为空＝这家还没验过传图，前端就该在贴图那一刻说清楚，而不是等下发报错。
@@ -1222,6 +1234,83 @@ public class ApiController {
             row.put("fanoutBlock", Router.fanoutBlock(p));
             row.put("fanoutEligible", Router.fanoutBlock(p) == null);
             out.add(row);
+        }
+        return out;
+    }
+
+    /* ================= Agent ← 模型平台 的手动关联（Agent 列表「关联模型」） ================= */
+
+    /**
+     * 关联弹层一次要的全部数据：每家 Agent 支不支持注入（与理由）、已关联了哪些；以及可供挑选的模型来源——
+     * 本机 8317 网关的实时清单 + 「模型平台」页各启用平台登记的静态名单。只读，不带任何 key。
+     */
+    @GetMapping("/api/agent-models")
+    Map<String, Object> agentModelsView() {
+        List<Map<String, Object>> ags = new ArrayList<>();
+        for (AgentProfile p : cfg.agents.values()) {
+            var sup = com.agenthub.cfg.AgentModels.support(p);
+            Map<String, Object> a = new LinkedHashMap<>();
+            a.put("id", p.id()); a.put("name", p.name()); a.put("kind", p.kind().name());
+            a.put("support", sup.kind()); a.put("why", sup.why());
+            a.put("bound", cfg.agentModels.of(p.id()).stream().map(b -> Map.of("model", b.model(), "provider", b.provider())).toList());
+            ags.add(a);
+        }
+        List<Map<String, Object>> plats = new ArrayList<>();
+        ModelCatalog.Catalog gw = models.gatewayModels(false);
+        plats.add(platformSource("default", "本机 8317 网关", true,
+            gw.models() == null ? List.of() : gw.models(), gw.reason()));
+        for (var pv : cfg.providers.values()) {
+            List<ModelCatalog.Model> ms = new ArrayList<>();
+            for (String id : pv.models()) ms.add(new ModelCatalog.Model(id, id, "paid", "「模型平台」页登记的模型", true, "", null));
+            plats.add(platformSource(pv.id(), pv.name(), pv.enabled(), ms,
+                "「模型平台」页登记的静态名单（" + pv.models().size() + " 个）" + (pv.enabled() ? "" : "；这个平台已停用")));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("agents", ags);
+        out.put("platforms", plats);
+        out.put("file", cfg.root.resolve("config/agent-models.yaml").toString());
+        return out;
+    }
+
+    private static Map<String, Object> platformSource(String id, String name, boolean enabled,
+                                                     List<ModelCatalog.Model> ms, String note) {
+        List<Map<String, Object>> list = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        for (ModelCatalog.Model m : ms) {
+            // 同一个平台拉回来的名单偶尔有重复项，去重后再给界面勾
+            if (m.id() == null || m.id().isBlank() || !seen.add(m.id())) continue;
+            list.add(Map.of("id", m.id(), "label", m.label() == null ? m.id() : m.label()));
+        }
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("id", id); p.put("name", name); p.put("enabled", enabled); p.put("note", note);
+        p.put("models", list);
+        return p;
+    }
+
+    /**
+     * 整份替换某一家的关联名单（界面上勾完点保存）。校验、备份、原子落盘、热加载都在
+     * {@link com.agenthub.cfg.AgentModels#replace} 里；保存后这家缓存里的名单不用动——
+     * 注入是在每次读名单时现并的（ModelCatalog.inject）。
+     */
+    @PostMapping("/api/agent-models/{agentId}")
+    Map<String, Object> agentModelsBind(@PathVariable String agentId, @RequestBody Map<String, Object> body) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            List<com.agenthub.cfg.AgentModels.Bound> next = new ArrayList<>();
+            if (body.get("models") instanceof List<?> ls) for (Object o : ls) {
+                if (!(o instanceof Map<?, ?> m)) continue;
+                next.add(new com.agenthub.cfg.AgentModels.Bound(
+                    strOrNull(m.get("model")) == null ? "" : String.valueOf(m.get("model")),
+                    m.get("provider") == null ? "default" : String.valueOf(m.get("provider"))));
+            }
+            List<com.agenthub.cfg.AgentModels.Bound> saved = cfg.agentModels.replace(agentId, next, cfg);
+            out.put("ok", true);
+            out.put("count", saved.size());
+            out.put("bound", saved.stream().map(b -> Map.of("model", b.model(), "provider", b.provider())).toList());
+            out.put("note", saved.isEmpty() ? "已取消这一家的全部关联" : "已关联 " + saved.size() + " 个模型");
+        } catch (Exception ex) {
+            out.put("ok", false);
+            out.put("error", TaskService.rootMsg(ex));
         }
         return out;
     }
@@ -2815,6 +2904,70 @@ public class ApiController {
      * 令牌与完整 URL <b>只对本机来源返回</b>——「本机」双重判定：remoteAddr 回环
      * <b>且</b> Host 头是回环名。后者不可省：Cloudflare Tunnel 的源站转发从本机发起，
      * 经隧道的公网请求 remoteAddr 恒为回环，只看 remoteAddr 会把令牌漏给公网来源（实测被击穿过）。
+    /* ================= 手机访问密码（用户点单「访问时让我输密码 / 在工具箱里维护密码」） ================= */
+
+    /**
+     * 设置或清除手机访问密码——<b>只认本机来源</b>（回环地址 + 回环 Host，与 lan/info 给令牌同一把判尺）：
+     * 密码闸是用来挡外面来的请求的，维护它的口子本身不能对外面开。
+     * password 留空＝清除（回到只靠令牌的老口径）；设了之后已发的会话全部作废。
+     */
+    @PostMapping("/api/lan/pass")
+    Map<String, Object> lanPassSet(@RequestBody Map<String, Object> body, jakarta.servlet.http.HttpServletRequest h) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean local = isLoopbackRemote(h) && com.agenthub.api.HttpBoundary.isLoopbackHost(h.getHeader("Host"));
+        if (!local) return errorJson("设置手机访问密码只能在电脑本机操作（工具箱 → 手机访问）。");
+        String pw = strOrNull(body.get("password"));
+        try {
+            if (pw == null || pw.isEmpty()) {
+                lanAuth.clearPassword();
+                out.put("ok", true); out.put("passSet", false);
+                out.put("note", "已清除密码：手机访问回到只靠地址令牌的口径");
+            } else {
+                lanAuth.setPassword(pw);
+                out.put("ok", true); out.put("passSet", true);
+                out.put("note", "密码已保存：手机打开地址先输密码（设之前登录过的会话已全部失效）");
+            }
+            out.put("passAt", lanAuth.updatedAt());
+            return out;
+        } catch (Exception ex) {
+            return errorJson(TaskService.rootMsg(ex));
+        }
+    }
+
+    /**
+     * 手机登录：输密码换会话。开着局域网访问且设了密码时可用；HttpBoundary 对这一条路径免闸（它就是用来换会话的）。
+     * 成功回会话令牌并顺手种 Cookie（HttpOnly）——页面那边同时存进 sessionStorage、之后走请求头，不依赖 Cookie。
+     * 60 秒内连错 8 次锁 60 秒。
+     */
+    @PostMapping("/api/lan/login")
+    Map<String, Object> lanLogin(@RequestBody Map<String, Object> body, jakarta.servlet.http.HttpServletResponse res) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (!cfg.lanAccess) return errorJson("这台电脑没开局域网/远程访问（config/agenthub.yaml 的 network.lan-access）。");
+        if (!lanAuth.configured()) return errorJson("这台电脑没有设手机访问密码——用工具箱「手机访问」里带的完整地址打开即可。");
+        if (lanAuth.locked()) {
+            out.put("ok", false); out.put("error", "试错次数太多，请一分钟后再试。"); out.put("retryLater", true);
+            return out;
+        }
+        String pw = strOrNull(body.get("password"));
+        String session = lanAuth.login(pw);
+        if (session == null) {
+            out.put("ok", false);
+            out.put("error", lanAuth.locked() ? "密码不对，且试错次数太多——请一分钟后再试。" : "密码不对。");
+            return out;
+        }
+        jakarta.servlet.http.Cookie c = new jakarta.servlet.http.Cookie("ah_s", session);
+        c.setPath("/"); c.setHttpOnly(true); c.setMaxAge((int) (com.agenthub.authz.LanAuth.SESSION_MS / 1000));
+        res.addCookie(c);
+        out.put("ok", true); out.put("session", session);
+        out.put("note", "已登录：12 小时内不用再输（每次使用顺延）");
+        return out;
+    }
+
+    /**
+     * 手机/局域网访问的信息（第六十二批）：开关状态、本机局域网 IP 清单、完整地址。
+     * 令牌与完整 URL <b>只对本机来源返回</b>——「本机」双重判定：remoteAddr 回环
+     * <b>且</b> Host 头是回环名。后者不可省：Cloudflare Tunnel 的源站转发从本机发起，
+     * 经隧道的公网请求 remoteAddr 恒为回环，只看 remoteAddr 会把令牌漏给公网来源（实测被击穿过）。
      */
     @GetMapping("/api/lan/info")
     Map<String, Object> lanInfo(jakarta.servlet.http.HttpServletRequest h) {
@@ -2829,6 +2982,11 @@ public class ApiController {
         out.put("port", h.getLocalPort());
         // 前端拼手机地址要用：平台模式下界面在 /hub/ 下，不在根 /。
         out.put("pathPrefix", cfg.pathPrefix);
+        // 密码闸状态对任何来源都说（只是「设没设」这一个布尔值，不泄露任何秘密）；
+        // 设置时间只给本机看
+        out.put("passSet", lanAuth.configured());
+        if (local) out.put("passAt", lanAuth.updatedAt());
+        if (local && lanAuth.configured()) out.put("passFile", cfg.dataDir.resolve("lan-pass.json").toString());
         if (local && cfg.lanAccess && !cfg.lanToken.isBlank()) {
             out.put("token", cfg.lanToken);
             out.put("tokenFile", cfg.dataDir.resolve("lan-token.txt").toString());
@@ -5103,6 +5261,9 @@ public class ApiController {
             body.containsKey("title") ? strOrNull(body.get("title")) : s.title(),
             body.containsKey("agent") ? strOrNull(body.get("agent")) : s.agentId(),
             body.containsKey("model") ? strOrNull(body.get("model")) : s.model(),
+            // mode 的「没带键＝不动」与 model 不同：updateConfig 里 null 是哨兵（不动）、空串才是清空，
+            // 所以这里不许再用 strOrNull（它把 "" 折成 null，界面就永远清不掉点名、回不到通道默认）。
+            body.containsKey("mode") ? (body.get("mode") == null ? "" : String.valueOf(body.get("mode"))) : null,
             flag(body, "budgetZero", s.budgetZero()), flag(body, "allowWrite", s.allowWrite()),
             flag(body, "fanout", s.fanout()), strList(body, "fanoutAgents", s.fanoutAgents()),
             flag(body, "chain", s.chain()),
@@ -5117,7 +5278,8 @@ public class ApiController {
             // agent / model 是「这一次用」那一栏点名的（第五十六批①）：只有这一条跟着它们走，
             // 会话自己绑的那一对不改；不传＝跟随会话。空串按不传处理，别把「没点」当成「点了一家空的」。
             Task t = sessions.ask(id, String.valueOf(body.getOrDefault("prompt", "")),
-                imagesFrom(body.get("attachments")), strOrNull(body.get("agent")), strOrNull(body.get("model")));
+                imagesFrom(body.get("attachments")), strOrNull(body.get("agent")), strOrNull(body.get("model")),
+                strOrNull(body.get("mode")));
             return taskJson(t);
         } catch (RuntimeException e) {
             log.warn("会话 {} 提问失败: {}", id, e.toString());
@@ -5209,7 +5371,7 @@ public class ApiController {
     Map<String, Object> sessionJson(Models.Session s) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", s.id()); m.put("workspace", s.workspacePath()); m.put("title", s.title());
-        m.put("agentId", s.agentId()); m.put("model", s.model());
+        m.put("agentId", s.agentId()); m.put("model", s.model()); m.put("mode", s.mode());
         m.put("memory", s.memory()); m.put("sumUpto", s.sumUpto());
         m.put("budgetZero", s.budgetZero()); m.put("allowWrite", s.allowWrite());
         m.put("fanout", s.fanout()); m.put("fanoutAgents", s.fanoutAgents());
@@ -5240,6 +5402,15 @@ public class ApiController {
         // 默认模型由各来源自己给真相（网关=平台配的 model，ACP=session/new 回读的 currentValue），
         // 不知道就是 null——界面显示"通道/网关自己的默认"，不拿名单第一项冒充。
         m.put("defaultModel", c.defaultModel());
+        // 会话模式候选（第七十九批）：ACP 探测成功那轮顺手落盘（dataDir/modelprobe/<id>/modes.json）；
+        // 没这份文件＝这家从没报过模式，界面把「模式」下拉藏起来，而不是摆一个空的。
+        try {
+            java.nio.file.Path mf = cfg.dataDir.resolve("modelprobe").resolve(id).resolve("modes.json");
+            if (java.nio.file.Files.exists(mf)) {
+                m.put("modes", new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readValue(mf.toFile(), java.util.List.class));
+            }
+        } catch (Exception ignore) { /* 读不到就当没报，绝不为下拉编模式名 */ }
         List<Map<String, Object>> list = new ArrayList<>();
         // 分组信息（第七十一批）：group 空＝老口径平铺；"default"＝8317，其余＝模型平台 id。
         // groups 供前端拼 optgroup 标题（default→llmGateway (8317)，平台 id→平台名），顺序按名单里首次出现排。
@@ -5438,7 +5609,7 @@ public class ApiController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", t.id); m.put("parentId", t.parentId); m.put("sessionId", t.sessionId);
         m.put("prompt", t.prompt);
-        m.put("agentId", t.agentId); m.put("model", t.model); m.put("workdir", t.workdir); m.put("state", t.state.name());
+        m.put("agentId", t.agentId); m.put("model", t.model); m.put("mode", t.mode); m.put("workdir", t.workdir); m.put("state", t.state.name());
         m.put("runDir", t.runDir); m.put("isolated", t.runDir != null); m.put("stage", t.stage);
         m.put("reviewAgent", t.reviewAgent);
         m.put("injectBrief", t.injectBrief);

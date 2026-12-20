@@ -926,6 +926,7 @@ function csRender() {
       <div class="sq-top">
         <div class="cs-toolbar">
       <button id="csRunBtn" class="cs-run" data-tip="执行：选中几条就跑几条，不选中跑整框。快捷键 F8。" onclick="csRun(this)">▶</button>
+      <button id="csExplainBtn" class="ghost small" data-tip="执行计划（F5）：取选中的那一条查询（没选中＝整框），自动另开一页摆计划。只看计划、不执行语句；只认 SELECT／WITH 开头的查询，绑定值与 ▶ 同一张绑定表。" onclick="csExplain()">📊 计划</button>
       <label class="cs-tgl" data-tip="提交更改：默认勾＝执行后 COMMIT（真落库）；取消勾＝执行完回滚、库里不留痕（仅管理员）。"><input type="checkbox" id="csCommit" checked onchange="csPaintState()"><span>⤴</span></label>
       <label class="cs-tgl" data-tip="带出列中文注释：在同一条连接上多查一次字典视图，给结果集每一列带出注释。"><input type="checkbox" id="csNotes" checked onchange="csPaintState()"><span>🏷</span></label>
       <span class="cs-sep"></span>
@@ -3004,7 +3005,7 @@ function csSheetTip(sh, i) {
   const sig = sh.sig ? ({ ok: "已读到", no: "没读到", loading: "读途中", noenv: "没选数据源",
     nourl: "这条源没配 URL", nosql: "语句框空" }[sh.sig.state] || sh.sig.state) : "没读过";
   const mode = { query: "查询", procedure: "存储过程", function: "函数" }[sh.mode] || (sh.mode || "查询");
-  return `第 ${i + 1} 页｜${from}${f.enc ? ` · 编码 ${f.enc}` : ""}｜语句 ${(sh.text || "").length} 字`
+  return `第 ${i + 1} 页${sh.kind === "plan" ? "｜📊 执行计划页（F5 新开的：语句照旧在框里，要看计划再按 F5，▶ 照旧真执行）" : ""}｜${from}${f.enc ? ` · 编码 ${f.enc}` : ""}｜语句 ${(sh.text || "").length} 字`
     + `· 绑定 ${sh.binds.length} 位｜${res}｜参数签名：${sig}`
     + `｜数据源：${sh.envLost ? csEnvLabel(sh.envLost) : csEnvLabel(sh.env)}｜形态：${mode}`;
 }
@@ -3160,7 +3161,7 @@ function csPaintSheets() {
     const lost = sh.envLost && !sh.env;
     const envTxt = lost ? csEnvLabel(sh.envLost) : csEnvLabel(sh.env);
     return `<button class="ghost small" style="${cur ? "font-weight:700;border-color:var(--ink,#333)" : ""}"
-      title="${esc(csSheetTip(sh, i))}" onclick="csSheetSwitch(${i})">📄 ${esc(csSheetLabel(sh))}`
+      title="${esc(csSheetTip(sh, i))}" onclick="csSheetSwitch(${i})">${sh.kind === "plan" ? "📊 计划 · " : "📄 "}${esc(csSheetLabel(sh))}`
       + ` <span class="muted" style="font-size:11px;${lost ? "color:var(--amber)" : ""}">${lost ? "⚠ " : ""}${esc(envTxt)}</span>`
       + `${dirty ? ` <b style="color:var(--amber)">·</b>` : ""}`
       + `${list.length > 1 ? ` <span class="muted" onclick="event.stopPropagation();csSheetClose(${i})" title="关闭第 ${i + 1} 页">✕</span>` : ""}</button>`;
@@ -3961,6 +3962,59 @@ async function csSend(body, ack, sheetId) {
   csPaintResult(b, r);
 }
 
+/* ==================== 执行计划（第八十七批，用户点单）====================
+   F5 / 【📊 计划】：取选中的那一条查询（没选中＝整框），自动另开一页摆计划——原那一页的语句、结果都不动。
+   只读：后端 /api/db-explain 按库型在语句前面加 EXPLAIN，不执行语句、收尾回滚；绑定值与 ▶ 同一张绑定表。
+   回话按发起时那一页的 id 归位（切走了一样只画回计划页）。 */
+async function csExplain() {
+  const e = csSelEnv();
+  if (!e) return toast("先在最上面选一个数据源", true);
+  if (!(e.db_url || "").trim()) return toast("这条数据源没配数据库 URL，发不进库：到「工具箱 → 数据源维护」编辑补齐", true);
+  const sql = csExecText();
+  if (!sql.trim()) return toast("语句框是空的（选中的部分也没有内容）", true);
+  const stmts = csSplitStmts(sql);
+  if (stmts.length > 1 && !csWholeIsBlock(sql)) {
+    return toast(`选中的是 ${stmts.length} 条语句：执行计划一次只看一条，只选中那一条再按 F5`, true);
+  }
+  // 形状先在前端卡一道（与后端同一份口径），免得为一句增删改白开一页只有报错的页签
+  const kw = sql.replace(/^(\s|--[^\n]*\n?|\/\*[\s\S]*?\*\/)+/, "").toUpperCase().split(/[\s(]/)[0];
+  if (!["SELECT", "WITH", "EXPLAIN"].includes(kw)) {
+    return toast(`执行计划只看 SELECT／WITH 开头的查询（这一条以「${kw || "空"}」开头）`, true);
+  }
+  const built = csBuildBody();
+  if (built.error) return toast(built.error, true);
+  const src = csSheetCur();
+  const body = { envId: built.body.envId, sql, values: built.body.values,
+    plan: { dbType: e.db_type_eff || "", envName: e.name || "" } };
+  csSheetCommit();
+  const list = csSheets();
+  const sh = csSheetFresh();
+  sh.kind = "plan";                       // 页签上换图标、悬停说明这一页是干什么的；其余与普通页一样（语句在框里，▶ 照旧真执行）
+  sh.text = sql; sh.binds = (src ? src.binds || [] : []).map(b => Object.assign({}, b));
+  sh.env = String(built.body.envId); sh.envLost = ""; sh.mode = "query";
+  list.push(sh);
+  csSheetApply(list.length - 1);          // 自动切到这一页：数据源、语句、绑定表都灌成计划这一页的
+  toast("正在向库要执行计划（只看计划，语句本身不执行）…");
+  const r = await api("/api/db-explain", body);
+  if (!r) return;
+  if (csSheetId() !== sh.id) {            // 等回话这段时间你切去别的页了：计划只留在这一页，眼前的界面一字不动
+    sh.last = { body, r };
+    csPaintSheets();
+    toast(`执行计划回来了：在「计划 · ${csSheetLabel(sh)}」那一页${r.ok ? "" : "（没取到：" + (r.error || "") + "）"}`, !r.ok);
+    return;
+  }
+  csPaintResult(body, r);
+}
+
+/** 计划页结果区顶上那一行：说清这是计划不是执行结果、哪条数据源哪家库、几行计划、多久。 */
+function csPlanHead(body, r) {
+  const p = body.plan || {};
+  return `<div class="cs-state"><b>${badge("执行计划", "green")}</b><span>只看计划，语句本身没有执行</span>
+    <span>${esc(p.envName || "")}${p.dbType ? " · " + esc(p.dbType) : ""}</span>
+    <span>${(r.rows || []).length} 行计划</span>${r.latencyMs != null ? `<span>${r.latencyMs}ms</span>` : ""}</div>`
+    + (r.notice ? `<div class="mt" style="font-size:12px">${esc(r.notice)}</div>` : "");
+}
+
 /** 一档确认材料怎么说（keyword／full-table-dml／ddl-commit 三档）。单条弹屏与整批弹屏共用这一份：
     同一个事实两个出口各写一遍，迟早对不上（第 64 轮那条教训）。 */
 function csHazardBits(h, allowCommit) {
@@ -4052,7 +4106,11 @@ function csPaintResult(body, r) {
         + `绑定表那两列「方向／出参类型」此刻是你手工那份。像「参数个数或类型错误」这一类，点一下【📡】就能拿到库里逐位写的 IN／OUT。</div>`;
     }
   }
-  if (r.ok && cols.length) {
+  if (body && body.plan) h += csPlanHead(body, r);
+  // 执行计划只有一列正文（Oracle 的 DBMS_XPLAN、openGauss 的 QUERY PLAN）：树的缩进靠空格，按原样排进 pre 才不散架
+  if (r.ok && body && body.plan && cols.length === 1) {
+    h += `<pre class="cs-plan">${esc(rows.map(x => x == null ? "" : String(x[0])).join("\n"))}</pre>`;
+  } else if (r.ok && cols.length) {
     h += csTbl(cols, rows, notes);
   } else if (!r.ok) {
     // 失败且没有结果集：上面失败归因已经说了事，这里不再补一行空话
@@ -6297,6 +6355,18 @@ document.addEventListener("keydown", e => {
   e.preventDefault();
   csRun();
 });
+
+/* F5＝执行计划（第八十七批，用户点单）：取选中的那一条（没选中＝整框），自动另开一页摆计划。
+   与 F8 同一套接管条件：只在本页可见、且没有任何弹屏开着时才抢 F5。 */
+document.addEventListener("keydown", e => {
+  if (e.key !== "F5") return;
+  const host = document.getElementById("v-sqlconsole");
+  if (!host || host.hidden) return;
+  if (!$("#csRunBtn")) return;
+  if (document.querySelector(".modal:not([hidden])") || document.querySelector(".sq-modal-mask")) return;
+  e.preventDefault();
+  csExplain();
+});
 /* 窗口大小变了：右栏高度跟着变，编辑框重新量一次（CodeMirror 是像素高，不重量就留一条空白/被裁）。 */
 addEventListener("resize", () => {
   const host = document.getElementById("v-sqlconsole");
@@ -6404,6 +6474,6 @@ window.SQLConsole = { enter: enter, mountDatasources: mountDatasources };
 (window.AgentHubToolbox = window.AgentHubToolbox || []).push(() => mountDatasources());
 
 /* 迁来的页面里有大量行内 onclick/onchange：这些函数必须挂到 window 上才找得到。 */
-Object.assign(window, {__osPick, cellPanelHtml, cpCellClose, cpCellCopy, cpCellDownload, cpCellFull, cpCellSetWrap, cpCellWrap, cpSql, csAliasMap, csAutoSig, csBatchAckModal, csBatchPrecheck, csBindValue, csBrowseOpen, csBuildBody, csBuiltinCands, csBuiltinGroup, csClearErrMarks, csCmInit, csCmModeSync, csColHint, csColItems, csColsAsk, csColsCached, csColsInvalidate, csColsMemo, csCompileErrorsFill, csCompileErrorsPaint, csCompileTarget, csDdlHtml, csDdlIdle, csDdlPartHtml, csDdlStyleNote, csDecodeBytes, csDynTip, csEditorPhrase, csEnvChanged, csEnvLabel, csErrJump, csExecText, csFileDel, csFileDownload, csFileLocal, csFileOpenServer, csFilePaintState, csFileRefresh, csFileSave, csFileSaveServer, csFillEnvSelect, csFillSkeleton, csFoldAll, csFormatSql, csFoldHere, csUnfoldAll, csHasPlsqlBlock, csHazardBits, csHazardEntryHtml, csHazardModal, csHintRepop, csLoadDialects, csLoadSig, csMarkErrLines, csMarkManual, csModeChanged, csMultiAck, csMultiCallGuard, csMultiGuard, csMultiWhere, csNameHint, csObjCands, csObjIndex, csObjPrefix, csObjectsLoad, csPaintCap, csPaintColState, csPaintHint, csPaintMulti, csPaintObjState, csPaintResult, csPaintSheets, csPaintSig, csPaintState, csPullSource, csPullSourceIntoEditor, csReloadEnvs, csRender, csRepaint, csRoutineCands, csRoutinesLoad, csRtPhrase, csRun, csRunMulti, csSend, csShapeAlterPreviewHtml, csShapeCell, csShapeConsKind, csShapeEditApply, csShapeEditGridHtml, csShapeEditOpen, csShapeEditOps, csShapeEditPaint, csShapeEditPreview, csShapeGrabWord, csShapeHere, csShapeIdxConstraint, csShapeInList, csShapeOpen, csShapeOwnerHtml, csShapeSectionHtml, csShapeTripleFire, csShapeWordAtCursor, csSheetAdd, csSheetAddFrom, csSheetApply, csSheetAutoSig, csSheetById, csSheetClose, csSheetCommit, csSheetCur, csSheetEnvApply, csSheetFresh, csSheetKeepText, csSheetLabel, csSheetPaintResult, csSheetRestore, csSheetSigInvalidate, csSheetSwitch, csSheetSyncSel, csSheetTip, csSheets, csShowObjHint, csSigAlign, csSigSlot, csSortTbl, csSplitStmts, csSqlEdited, csSqlGet, csSqlSet, csSqlStripped, csSqlWords, csStaleHtml, csSyncBinds, csTab, csTableHint, csTableOf, csTbl, csTokenBefore, csUserEdited, csWholeIsBlock, openRuns, pickCell, pullSrc, showObjSource});
+Object.assign(window, {__osPick, cellPanelHtml, cpCellClose, cpCellCopy, cpCellDownload, cpCellFull, cpCellSetWrap, cpCellWrap, cpSql, csAliasMap, csAutoSig, csBatchAckModal, csBatchPrecheck, csBindValue, csBrowseOpen, csBuildBody, csBuiltinCands, csBuiltinGroup, csClearErrMarks, csCmInit, csCmModeSync, csColHint, csColItems, csColsAsk, csColsCached, csColsInvalidate, csColsMemo, csCompileErrorsFill, csCompileErrorsPaint, csCompileTarget, csDdlHtml, csDdlIdle, csDdlPartHtml, csDdlStyleNote, csDecodeBytes, csDynTip, csEditorPhrase, csEnvChanged, csEnvLabel, csErrJump, csExecText, csExplain, csFileDel, csFileDownload, csFileLocal, csFileOpenServer, csFilePaintState, csFileRefresh, csFileSave, csFileSaveServer, csFillEnvSelect, csFillSkeleton, csFoldAll, csFormatSql, csFoldHere, csUnfoldAll, csHasPlsqlBlock, csHazardBits, csHazardEntryHtml, csHazardModal, csHintRepop, csLoadDialects, csLoadSig, csMarkErrLines, csMarkManual, csModeChanged, csMultiAck, csMultiCallGuard, csMultiGuard, csMultiWhere, csNameHint, csObjCands, csObjIndex, csObjPrefix, csObjectsLoad, csPaintCap, csPaintColState, csPaintHint, csPaintMulti, csPaintObjState, csPaintResult, csPaintSheets, csPaintSig, csPaintState, csPullSource, csPullSourceIntoEditor, csReloadEnvs, csRender, csRepaint, csRoutineCands, csRoutinesLoad, csRtPhrase, csRun, csRunMulti, csSend, csShapeAlterPreviewHtml, csShapeCell, csShapeConsKind, csShapeEditApply, csShapeEditGridHtml, csShapeEditOpen, csShapeEditOps, csShapeEditPaint, csShapeEditPreview, csShapeGrabWord, csShapeHere, csShapeIdxConstraint, csShapeInList, csShapeOpen, csShapeOwnerHtml, csShapeSectionHtml, csShapeTripleFire, csShapeWordAtCursor, csSheetAdd, csSheetAddFrom, csSheetApply, csSheetAutoSig, csSheetById, csSheetClose, csSheetCommit, csSheetCur, csSheetEnvApply, csSheetFresh, csSheetKeepText, csSheetLabel, csSheetPaintResult, csSheetRestore, csSheetSigInvalidate, csSheetSwitch, csSheetSyncSel, csSheetTip, csSheets, csShowObjHint, csSigAlign, csSigSlot, csSortTbl, csSplitStmts, csSqlEdited, csSqlGet, csSqlSet, csSqlStripped, csSqlWords, csStaleHtml, csSyncBinds, csTab, csTableHint, csTableOf, csTbl, csTokenBefore, csUserEdited, csWholeIsBlock, openRuns, pickCell, pullSrc, showObjSource});
 
 })();

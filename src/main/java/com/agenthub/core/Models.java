@@ -332,12 +332,15 @@ public final class Models {
      * 原文始终存在 messages 表里——摘要是加速手段，不是唯一真相，摘要失败也不丢历史。
      */
     public record Session(String id, String workspacePath, String title, String agentId, String model,
+                          /** 会话级 ACP 会话模式（第七十九批，deveco 的 build/plan/goal 那一档）；
+                           *  null＝不点名，用通道自己的默认。只对报 configOptions[id=mode] 的通道有意义。 */
+                          String mode,
                           String memory, long sumUpto, boolean budgetZero, boolean allowWrite,
                           boolean fanout, List<String> fanoutAgents, boolean chain, String reviewAgent,
                           int msgCount, long createdAt, long updatedAt) {
         /** 只换标题，其余（执行档、记忆、水位）原样：首问给会话起名用。 */
         public Session withTitle(String newTitle) {
-            return new Session(id, workspacePath, newTitle, agentId, model, memory, sumUpto,
+            return new Session(id, workspacePath, newTitle, agentId, model, mode, memory, sumUpto,
                 budgetZero, allowWrite, fanout, fanoutAgents, chain, reviewAgent, msgCount, createdAt, updatedAt);
         }
     }
@@ -370,6 +373,7 @@ public final class Models {
         public String prompt;
         public String agentId;
         public String model;             // 用户指定的模型（null＝用通道默认）
+        public String mode;              // 用户指定的 ACP 会话模式（null＝通道默认；第七十九批）
         public String workdir;
         /** 本次真正执行用的目录：独立工作树（W2）时与工作区不同；null＝就在 workdir 里跑。 */
         public String runDir;

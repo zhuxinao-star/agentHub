@@ -54,6 +54,9 @@ public interface AgentAdapter {
         String taskId, AgentProfile profile, String prompt, String workdir,
         boolean budgetZero, boolean allowWrite, EventSink sink, ApprovalPort approvals,
         TaskArchive archive, java.nio.file.Path hubRoot, String model,
+        /** ACP 会话模式点名（第七十九批）：用户在界面上给这条任务点的 mode（deveco 的 build/plan/goal），
+         *  null/空＝不点名，用通道自报的默认。只有 configOptions 里报了 id=mode 的通道认它。 */
+        String mode,
         /** 这条任务属于哪条平台会话（不在会话里就为 null）。ACP 通道用它把 agent 侧那个会话号
          *  跨轮续上——没有它，每轮都是 session/new，Agent 每次都要从读仓库第一步重来。 */
         String sessionId,

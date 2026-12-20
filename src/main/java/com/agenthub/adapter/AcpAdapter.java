@@ -59,7 +59,12 @@ public final class AcpAdapter implements AgentAdapter {
      * current＝它现在用的默认模型（不给就空串）；models＝名单里可选项的原样信息（解析不出＝空，绝不现编模型名）；
      * configIds＝它给出的全部可选项（供界面说明"这个通道能配的是这几样"）。
      */
-    public record ModelProbe(String current, List<ModelOpt> models, List<String> configIds, String source) {}
+    public record ModelProbe(String current, List<ModelOpt> models, List<String> configIds, String source,
+                             /** 会话模式候选（第七十九批）：configOptions[id=mode] 的 options；这家没报就是空表。 */
+                             List<ModeOpt> modes) {}
+
+    /** 一个模式候选：value＝发给它的原样值（build/plan/goal）、name＝人话名、desc＝它自己写的一句说明。 */
+    public record ModeOpt(String value, String name, String desc) {}
 
     /**
      * 一个候选模型自报的三样：value＝能用来点名的值（要原样发给它）、name＝它给的人话名字、
@@ -100,11 +105,19 @@ public final class AcpAdapter implements AgentAdapter {
         if (sess == null) throw new IllegalStateException("ACP 握手没拿到 session/new 回包（子进程可能早退）");
         List<ModelOpt> models = List.of();
         List<String> configIds = new ArrayList<>();
+        List<ModeOpt> modes = new ArrayList<>();
         String current = "", source = "";
         for (JsonNode c : sess.path("configOptions")) {
             String cid = c.path("id").asText(c.path("configId").asText(""));
             if (cid.isEmpty()) continue;
             configIds.add(cid + "=" + c.path("currentValue").asText(""));
+            if (cid.equals("mode")) {
+                // 模式名单（第七十九批）：deveco 报 build/goal/plan，界面照着摆；它没报这一段就是空表
+                for (JsonNode o : c.path("options")) {
+                    String v = o.path("value").asText("");
+                    if (!v.isEmpty()) modes.add(new ModeOpt(v, o.path("name").asText(v), o.path("description").asText("")));
+                }
+            }
             if (!cid.equals("model")) continue;
             current = c.path("currentValue").asText("");
             List<ModelOpt> vs = new ArrayList<>();
@@ -131,7 +144,7 @@ public final class AcpAdapter implements AgentAdapter {
                 if (!models.isEmpty()) source = "models.availableModels";
             }
         }
-        return new ModelProbe(current, models, configIds, source);
+        return new ModelProbe(current, models, configIds, source, List.copyOf(modes));
     }
 
     /** 一个模型选项能用来点名的值：ACP 各实现给过 modelId / id / name 三种字段名，按这个顺序取第一个非空。 */
@@ -344,6 +357,7 @@ public final class AcpAdapter implements AgentAdapter {
                 }
 
                 applyModel(cand, sessionId, ctx.model());
+                applyMode(cand, sessionId, ctx.mode());
 
                 ObjectNode promptReq = om.createObjectNode().put("sessionId", sessionId);
                 var arr = promptReq.putArray("prompt");
@@ -380,25 +394,98 @@ public final class AcpAdapter implements AgentAdapter {
                         om.createObjectNode().put("sent", ctx.images().size())
                             .put("via", "acp-block").toString());
                 }
-                JsonNode resp = request("session/prompt", promptReq, true);
-
-                String stop = resp.path("stopReason").asText(resp.path("stop_reason").asText("end_turn"));
-                ctx.sink().flushDeltas();
-                log.info("[{}] ACP session/prompt 结束 stopReason={} 用时={}ms 帧数={}",
-                    ctx.taskId(), stop, System.currentTimeMillis() - t0, frames);
-                if (ctx.sink().cancelled()) throw new InterruptedException("cancelled");
-                if (stop.equals("cancelled")) {
-                    // 它自报的 cancelled 和「有人在界面上点了取消」不是一件事，绝不能走同一条路：
-                    // 点了取消的唯一入口是 sink.cancelled（上面那条已经判过），到这儿还报 cancelled
-                    // 就是 Agent 自己结束了这一轮。实测三家跑同一句「弹个问卷给我」，opencode 的
-                    // question 工具没人应答、它当场收口，平台却把三轮都写成「任务被手动取消」。
-                    ctx.sink().markAbort("agent_cancelled");
-                    throw new IllegalStateException("ACP stopReason=cancelled（agent 自行中止这一轮，平台没有点过取消）");
+                /*
+                 * 空轮（第七十七批）：Agent 回 stopReason=end_turn，可这一轮一个字新内容都没有。
+                 * 实测 deveco-code 在华为内置模型服务过载时就是这个形状：end_turn、usage 0/0/0、正文空，
+                 * 真正的报错被它写进自己的日志（"Built-in model service is currently overloaded."），
+                 * ACP 帧里一句都不给。以前这里当成功写库，界面上就是「成功但什么都没有」，用户根本看不出是上游挂了。
+                 * 口径（第七十八批，用户点单「我要的就是平台能用这条通道干活」）：
+                 * ① 同模型自动重发两次（5s、15s——过载多是临时的）；
+                 * ② 还空就换模型：从这条会话自报的候选名单里挑别的（同名优先、其次异厂商），各再试一次。
+                 *    实测华为内置哑的时候，同一条 deveco 通道换到自定义 amd 模型立刻正常；
+                 * ③ 换无可换才判失败，报错写明试过的每一档。
+                 */
+                final int[] retryWaits = {5000, 15000};
+                JsonNode resp = null;
+                String stop = "end_turn";
+                String text = "";
+                String curModel = ctx.model() == null || ctx.model().isBlank() ? currentModelOf(cand) : ctx.model();
+                List<String> alts = List.of();
+                List<String> tried = new ArrayList<>();
+                tried.add(curModel);
+                int attempt = 0;
+                while (true) {
+                    resp = request("session/prompt", promptReq, true);
+                    stop = resp.path("stopReason").asText(resp.path("stop_reason").asText("end_turn"));
+                    ctx.sink().flushDeltas();
+                    log.info("[{}] ACP session/prompt 结束 stopReason={} 用时={}ms 帧数={}（模型={}，第{}次尝试）",
+                        ctx.taskId(), stop, System.currentTimeMillis() - t0, frames, curModel, attempt + 1);
+                    if (ctx.sink().cancelled()) throw new InterruptedException("cancelled");
+                    if (stop.equals("cancelled")) {
+                        // 它自报的 cancelled 和「有人在界面上点了取消」不是一件事，绝不能走同一条路：
+                        // 点了取消的唯一入口是 sink.cancelled（上面那条已经判过），到这儿还报 cancelled
+                        // 就是 Agent 自己结束了这一轮。实测三家跑同一句「弹个问卷给我」，opencode 的
+                        // question 工具没人应答、它当场收口，平台却把三轮都写成「任务被手动取消」。
+                        ctx.sink().markAbort("agent_cancelled");
+                        throw new IllegalStateException("ACP stopReason=cancelled（agent 自行中止这一轮，平台没有点过取消）");
+                    }
+                    if (!stop.equals("end_turn")) throw new IllegalStateException("ACP stopReason=" + stop);
+                    // 整轮正文：message 增量在 sink 里是按段落盘的（界面要边跑边看），这里必须拿拼回来的全文。
+                    // 以前拿的是「最后一次 flush 的那一段」，一次长回答切成几十段后 result 就只剩几十个字。
+                    text = ctx.sink().assistantText();
+                    if (text != null && !text.isBlank()) break;
+                    if (attempt < retryWaits.length) {
+                        long wait = retryWaits[attempt];
+                        ctx.sink().emit("empty_turn", "这一轮 Agent 一句话都没回（模型=" + curModel
+                                + "，end_turn、token 计数 0），" + (wait / 1000) + " 秒后自动重发（同模型重试上限 "
+                                + retryWaits.length + " 次，之后自动换模型）",
+                            "{\"attempt\":" + (attempt + 1) + ",\"waitMs\":" + wait + ",\"model\":\"" + curModel + "\"}");
+                        log.warn("[{}] ACP 空轮：end_turn 但正文为空，{}ms 后重发（第 {}/{} 次）",
+                            ctx.taskId(), wait, attempt + 1, retryWaits.length);
+                        long till = System.currentTimeMillis() + wait;
+                        while (System.currentTimeMillis() < till) {
+                            if (ctx.sink().cancelled()) throw new InterruptedException("cancelled");
+                            try {
+                                Thread.sleep(Math.max(1, Math.min(250, till - System.currentTimeMillis())));
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new InterruptedException("cancelled");
+                            }
+                        }
+                        attempt++;
+                        continue;
+                    }
+                    // 同模型重发已用尽 → 换候选模型。名单取会话自报的（没自报就换无可换，绝不现编模型名）。
+                    if (alts.isEmpty()) alts = altModels(cand, tried);
+                    if (alts.isEmpty()) break;
+                    String alt = alts.get(0);
+                    alts = alts.subList(1, alts.size());
+                    tried.add(alt);
+                    attempt = 0;
+                    ctx.sink().emit("model_fallback", "模型「" + curModel + "」连着 " + (retryWaits.length + 1)
+                            + " 次都是空轮，自动换「" + alt + "」接着跑这一轮",
+                        "{\"from\":\"" + curModel + "\",\"to\":\"" + alt + "\"}");
+                    log.warn("[{}] ACP 空轮换模型：{} → {}", ctx.taskId(), curModel, alt);
+                    try {
+                        applyModel(cand, sessionId, alt);
+                        curModel = alt;
+                    } catch (Exception me) {
+                        // 这一档换不上（通道不认、回读不一致）就接着试下一档，别把换模型的小失败顶掉整轮
+                        log.warn("[{}] ACP 换模型 {} 没成（{}），试下一档", ctx.taskId(), alt, oneLine(me.toString()));
+                        tried.add(alt + "(没设上)");
+                    }
                 }
-                if (!stop.equals("end_turn")) throw new IllegalStateException("ACP stopReason=" + stop);
-                // 整轮正文：message 增量在 sink 里是按段落盘的（界面要边跑边看），这里必须拿拼回来的全文。
-                // 以前拿的是「最后一次 flush 的那一段」，一次长回答切成几十段后 result 就只剩几十个字。
-                String text = ctx.sink().assistantText();
+                if (text == null || text.isBlank()) {
+                    long tin = resp.path("usage").path("inputTokens").asLong(0);
+                    long tout = resp.path("usage").path("outputTokens").asLong(0);
+                    throw new IllegalStateException("ACP 空轮：Agent 回的是 stopReason=end_turn，但这一轮一句新内容都没有"
+                        + "（token in/out=" + tin + "/" + tout + "）。已自动重试并换过模型，试过的依次是："
+                        + String.join(" → ", tried) + "，全是空。"
+                        + "最常见的原因是上游模型服务整体不可用（实测华为 deveco 这时只在自己的日志里写 "
+                        + "\"Built-in model service is currently overloaded\"（~/.local/share/deveco/log/deveco.log），"
+                        + "ACP 帧里一句都不给）；其次是会话上下文太大、被它自己的精简逻辑削没了。"
+                        + "处理：过一会儿重试；或把这一轮拆小、换个通道。");
+                }
                 ar.result(text);
                 ctx.sink().emit("result", text, "{\"stopReason\":\"" + stop + "\"}");
             } finally {
@@ -520,6 +607,107 @@ public final class AcpAdapter implements AgentAdapter {
             JsonNode one = r.path("configOption");
             if (one.isObject()) return one.path("currentValue").asText("");
             return r.path("currentValue").asText("");
+        }
+
+        /** 会话回包里 model 这一项当前用着的值（新式 configOptions 或老式 models 字段）；读不到给空串。 */
+        private static String currentModelOf(JsonNode sess) {
+            for (JsonNode c : sess.path("configOptions")) {
+                String cid = c.path("id").asText(c.path("configId").asText(""));
+                if (cid.equals("model")) return c.path("currentValue").asText("");
+            }
+            return sess.path("models").path("currentModelId").asText("");
+        }
+
+        /**
+         * 点名会话模式（第七十九批，deveco 的 build/plan/goal）：只发它自己报过的值——
+         * 名单里没有就当场抛错并念出它报的有哪几档，绝不把没核对过的模式名发过去（与 applyModel 同一纪律）。
+         * 这家压根没报 id=mode 选项：用户点了名就说清「这一家不认模式」，没点名就什么都不做。
+         */
+        private void applyMode(JsonNode sess, String sessionId, String mode) throws Exception {
+            if (mode == null || mode.isBlank()) return;
+            JsonNode opt = null;
+            for (JsonNode c : sess.path("configOptions")) {
+                String cid = c.path("id").asText(c.path("configId").asText(""));
+                if (cid.equals("mode")) { opt = c; break; }
+            }
+            if (opt == null) throw new IllegalStateException("已请求把会话模式设为「" + mode + "」，但 "
+                + ctx.profile().id() + " 没在 session 回包里报 id=mode 的可选项——这一家不认模式这一档，"
+                + "把界面顶栏的模式下拉留空（通道默认）再发。");
+            List<String> allowed = new ArrayList<>();
+            for (JsonNode o : opt.path("options")) {
+                String v = o.path("value").asText("");
+                if (!v.isEmpty()) allowed.add(v);
+            }
+            if (!allowed.isEmpty() && !allowed.contains(mode)) {
+                throw new IllegalStateException("模式「" + mode + "」不在 " + ctx.profile().id()
+                    + " 自报的名单里（它报的是：" + String.join("、", allowed) + "）");
+            }
+            long t0 = System.currentTimeMillis();
+            JsonNode r = request("session/set_config_option", om.createObjectNode()
+                .put("sessionId", sessionId).put("configId", "mode").put("value", mode));
+            String now = "";
+            for (JsonNode c : r.path("configOptions")) {
+                String cid = c.path("id").asText(c.path("configId").asText(""));
+                if (cid.equals("mode")) now = c.path("currentValue").asText("");
+            }
+            if (now.isEmpty()) {
+                JsonNode one = r.path("configOption");
+                if (one.isObject()) now = one.path("currentValue").asText("");
+            }
+            if (!now.isEmpty() && !now.equals(mode)) {
+                throw new IllegalStateException("已请求把模式设为「" + mode + "」，但通道回读 currentValue=" + now
+                    + "（两者不一致，不能当成用了 " + mode + "）");
+            }
+            ctx.sink().emit("mode_set", "会话模式=" + mode
+                    + (now.isEmpty() ? "（已请求，通道没回读值）" : "（通道回读确认）"),
+                om.createObjectNode().put("mode", mode).put("currentValue", now).toString());
+            log.info("[{}] ACP 模式设定 {} 回读={} 用时={}ms", ctx.taskId(), mode, now.isEmpty() ? "(无)" : now,
+                System.currentTimeMillis() - t0);
+        }
+
+        /**
+         * 空轮换模型兜底的候选：会话自报的模型名单里，除去已试过的，按「和当前模型像不像」排序——
+         * 名字归一化后完全相同的最先（deveco/DeepSeek-V4.1-Flash-1017 → amd/DeepSeek-V4.1-Flash），
+         * 互相包含的其次，其余按名单原序。绝不现编名单外的模型名；最多给 3 个，别把额度试穿。
+         */
+        private static List<String> altModels(JsonNode sess, List<String> tried) {
+            List<String> all = new ArrayList<>();
+            for (JsonNode c : sess.path("configOptions")) {
+                String cid = c.path("id").asText(c.path("configId").asText(""));
+                if (!cid.equals("model")) continue;
+                for (JsonNode o : c.path("options")) {
+                    String v = o.path("value").asText("");
+                    if (!v.isEmpty()) all.add(v);
+                }
+            }
+            if (all.isEmpty()) {
+                for (JsonNode o : sess.path("models").path("availableModels")) {
+                    String v = modelIdOf(o);
+                    if (!v.isEmpty()) all.add(v);
+                }
+            }
+            String base = normModel(tried.get(0));
+            List<String> same = new ArrayList<>(), part = new ArrayList<>(), rest = new ArrayList<>();
+            for (String v : all) {
+                if (tried.contains(v)) continue;
+                String nv = normModel(v);
+                if (!base.isEmpty() && nv.equals(base)) same.add(v);
+                else if (!base.isEmpty() && (nv.contains(base) || base.contains(nv))) part.add(v);
+                else rest.add(v);
+            }
+            List<String> out = new ArrayList<>(same);
+            out.addAll(part);
+            out.addAll(rest);
+            return out.size() > 3 ? out.subList(0, 3) : out;
+        }
+
+        /** 模型名归一化：去 provider 前缀、转小写、只留字母数字点划，砍掉 -1017 这类纯数字尾缀。 */
+        private static String normModel(String v) {
+            String s = v == null ? "" : v;
+            int slash = s.indexOf('/');
+            if (slash >= 0) s = s.substring(slash + 1);
+            s = s.toLowerCase().replaceAll("[^a-z0-9.\\-]", "");
+            return s.replaceAll("(\\.\\d+)?$", "");
         }
 
         /**

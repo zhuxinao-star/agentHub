@@ -153,7 +153,9 @@ public class Beans {
      * 它不在 {@code /api} 命名空间下，等于绕开这道闸多开了一扇门。它自己不带凭证、又能把请求转成
      * 真打网关的一发调用，正属于「任意网页进不来」这条判据要罩住的范围，所以按前缀收进覆盖面。
      */
-    @Bean HttpBoundary httpBoundary(Config cfg) { return new HttpBoundary(cfg); }
+    @Bean com.agenthub.authz.LanAuth lanAuth(Config cfg) { return new com.agenthub.authz.LanAuth(cfg); }
+
+    @Bean HttpBoundary httpBoundary(Config cfg, com.agenthub.authz.LanAuth lanAuth) { return new HttpBoundary(cfg, lanAuth); }
 
     @Bean org.springframework.boot.web.servlet.FilterRegistrationBean<HttpBoundary> httpBoundaryFilter(HttpBoundary b) {
         org.springframework.boot.web.servlet.FilterRegistrationBean<HttpBoundary> reg =

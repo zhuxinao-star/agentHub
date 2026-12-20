@@ -220,6 +220,8 @@ public final class Db {
             if (!have.contains("review_agent")) st.execute("ALTER TABLE tasks ADD COLUMN review_agent TEXT");
             if (!have.contains("inject_brief")) st.execute("ALTER TABLE tasks ADD COLUMN inject_brief INTEGER");
             if (!have.contains("skills")) st.execute("ALTER TABLE tasks ADD COLUMN skills TEXT");
+            // 第七十九批：ACP 会话模式（deveco 的 build/plan/goal）。老库补 NULL＝没点名，行为与升级前一致。
+            if (!have.contains("mode")) st.execute("ALTER TABLE tasks ADD COLUMN mode TEXT");
             st.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)");
             have.clear();
             try (ResultSet rs = st.executeQuery("PRAGMA table_info(workspaces)")) {
@@ -239,6 +241,8 @@ public final class Db {
             if (!have.contains("fanout_agents")) st.execute("ALTER TABLE sessions ADD COLUMN fanout_agents TEXT");
             if (!have.contains("chain")) st.execute("ALTER TABLE sessions ADD COLUMN chain INTEGER DEFAULT 0");
             if (!have.contains("review_agent")) st.execute("ALTER TABLE sessions ADD COLUMN review_agent TEXT");
+            // 第七十九批：会话级 ACP 模式（null＝通道默认）。
+            if (!have.contains("mode")) st.execute("ALTER TABLE sessions ADD COLUMN mode TEXT");
             // 指标扩列（v0.9.3）：工具调用次数/成败、缓存命中 token、这次实际用的模型。
             // 老库补 NULL/0＝升级前的任务这两项没采集，界面上要显示「未采集」而不是 0，
             // 因为 0 会被读成"这家 Agent 一次工具都没用"。
@@ -336,19 +340,20 @@ public final class Db {
     // ---------- tasks ----------
     public void insertTask(Task t) {
         txn(c -> { try (PreparedStatement ps = c.prepareStatement(
-            "INSERT INTO tasks(id,parent_id,session_id,prompt,agent_id,model,workdir,state,budget_zero,allow_write,created_at,stage,inject_brief,skills) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+            "INSERT INTO tasks(id,parent_id,session_id,prompt,agent_id,model,mode,workdir,state,budget_zero,allow_write,created_at,stage,inject_brief,skills) "
+            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, t.id); ps.setString(2, t.parentId); ps.setString(3, t.sessionId);
             ps.setString(4, t.prompt);
-            ps.setString(5, t.agentId); ps.setString(6, t.model); ps.setString(7, t.workdir);
-            ps.setString(8, t.state.name());
-            ps.setInt(9, t.budgetZero ? 1 : 0); ps.setInt(10, t.allowWrite ? 1 : 0); ps.setLong(11, t.createdAt);
-            ps.setString(12, t.stage);
+            ps.setString(5, t.agentId); ps.setString(6, t.model); ps.setString(7, t.mode);
+            ps.setString(8, t.workdir);
+            ps.setString(9, t.state.name());
+            ps.setInt(10, t.budgetZero ? 1 : 0); ps.setInt(11, t.allowWrite ? 1 : 0); ps.setLong(12, t.createdAt);
+            ps.setString(13, t.stage);
             // 三态：NULL＝跟随配置，0＝这条点名不注入，1＝点名要注入（别把"没配"写成 0）
-            if (t.injectBrief == null) ps.setNull(13, java.sql.Types.INTEGER);
-            else ps.setInt(13, t.injectBrief ? 1 : 0);
-            if (t.skills == null || t.skills.isEmpty()) ps.setNull(14, java.sql.Types.VARCHAR);
-            else ps.setString(14, JSON.writeValueAsString(t.skills));
+            if (t.injectBrief == null) ps.setNull(14, java.sql.Types.INTEGER);
+            else ps.setInt(14, t.injectBrief ? 1 : 0);
+            if (t.skills == null || t.skills.isEmpty()) ps.setNull(15, java.sql.Types.VARCHAR);
+            else ps.setString(15, JSON.writeValueAsString(t.skills));
             ps.executeUpdate(); } catch (Exception e) { throw new RuntimeException(e); } return null; });
     }
     /**
@@ -431,6 +436,7 @@ public final class Db {
         t.id = rs.getString("id"); t.parentId = rs.getString("parent_id");
         t.sessionId = rs.getString("session_id"); t.prompt = rs.getString("prompt");
         t.agentId = rs.getString("agent_id"); t.model = rs.getString("model");
+        t.mode = rs.getString("mode");
         t.workdir = rs.getString("workdir");
         t.state = TaskState.valueOf(rs.getString("state")); t.budgetZero = rs.getInt("budget_zero") == 1;
         t.result = rs.getString("result"); t.error = rs.getString("error");
@@ -1199,6 +1205,7 @@ public final class Db {
     private static Models.Session mapSession(ResultSet rs) throws SQLException {
         return new Models.Session(rs.getString("id"), rs.getString("workspace_path"),
             rs.getString("title"), rs.getString("agent_id"), rs.getString("model"),
+            rs.getString("mode"),
             rs.getString("memory"), rs.getLong("sum_upto"),
             rs.getInt("budget_zero") == 1, rs.getInt("allow_write") == 1,
             rs.getInt("fanout") == 1, csvToList(rs.getString("fanout_agents")),
@@ -1234,7 +1241,7 @@ public final class Db {
             "SELECT COUNT(*) FROM messages WHERE session_id=?")) {
             ps.setString(1, s.id());
             try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getLong(1) : 0L; } } });
-        return new Models.Session(s.id(), s.workspacePath(), s.title(), s.agentId(), s.model(),
+        return new Models.Session(s.id(), s.workspacePath(), s.title(), s.agentId(), s.model(), s.mode(),
             s.memory(), s.sumUpto(), s.budgetZero(), s.allowWrite(),
             s.fanout(), s.fanoutAgents(), s.chain(), s.reviewAgent(),
             (int) n, s.createdAt(), s.updatedAt());
@@ -1277,15 +1284,16 @@ public final class Db {
      *  memory/sum_upto 在这里是初值，之后归摘要流程管（updateSessionConfig 不碰它们）。 */
     public void insertSession(Models.Session s) {
         txn(c -> { try (PreparedStatement ps = c.prepareStatement(
-            "INSERT INTO sessions(id,workspace_path,title,agent_id,model,memory,sum_upto,budget_zero,allow_write,"
-            + "fanout,fanout_agents,chain,review_agent,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+            "INSERT INTO sessions(id,workspace_path,title,agent_id,model,mode,memory,sum_upto,budget_zero,allow_write,"
+            + "fanout,fanout_agents,chain,review_agent,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, s.id()); ps.setString(2, s.workspacePath()); ps.setString(3, s.title());
-            ps.setString(4, s.agentId()); ps.setString(5, s.model()); ps.setString(6, s.memory());
-            ps.setLong(7, s.sumUpto());
-            ps.setInt(8, s.budgetZero() ? 1 : 0); ps.setInt(9, s.allowWrite() ? 1 : 0);
-            ps.setInt(10, s.fanout() ? 1 : 0); ps.setString(11, listToCsv(s.fanoutAgents()));
-            ps.setInt(12, s.chain() ? 1 : 0); ps.setString(13, s.reviewAgent());
-            ps.setLong(14, s.createdAt()); ps.setLong(15, s.updatedAt());
+            ps.setString(4, s.agentId()); ps.setString(5, s.model()); ps.setString(6, s.mode());
+            ps.setString(7, s.memory());
+            ps.setLong(8, s.sumUpto());
+            ps.setInt(9, s.budgetZero() ? 1 : 0); ps.setInt(10, s.allowWrite() ? 1 : 0);
+            ps.setInt(11, s.fanout() ? 1 : 0); ps.setString(12, listToCsv(s.fanoutAgents()));
+            ps.setInt(13, s.chain() ? 1 : 0); ps.setString(14, s.reviewAgent());
+            ps.setLong(15, s.createdAt()); ps.setLong(16, s.updatedAt());
             ps.executeUpdate(); } return null; });
     }
 
@@ -1295,13 +1303,14 @@ public final class Db {
      */
     public void updateSessionConfig(Models.Session s) {
         txn(c -> { try (PreparedStatement ps = c.prepareStatement(
-            "UPDATE sessions SET agent_id=?, model=?, title=?, budget_zero=?, allow_write=?, "
+            "UPDATE sessions SET agent_id=?, model=?, mode=?, title=?, budget_zero=?, allow_write=?, "
             + "fanout=?, fanout_agents=?, chain=?, review_agent=?, updated_at=? WHERE id=?")) {
-            ps.setString(1, s.agentId()); ps.setString(2, s.model()); ps.setString(3, s.title());
-            ps.setInt(4, s.budgetZero() ? 1 : 0); ps.setInt(5, s.allowWrite() ? 1 : 0);
-            ps.setInt(6, s.fanout() ? 1 : 0); ps.setString(7, listToCsv(s.fanoutAgents()));
-            ps.setInt(8, s.chain() ? 1 : 0); ps.setString(9, s.reviewAgent());
-            ps.setLong(10, System.currentTimeMillis()); ps.setString(11, s.id());
+            ps.setString(1, s.agentId()); ps.setString(2, s.model()); ps.setString(3, s.mode());
+            ps.setString(4, s.title());
+            ps.setInt(5, s.budgetZero() ? 1 : 0); ps.setInt(6, s.allowWrite() ? 1 : 0);
+            ps.setInt(7, s.fanout() ? 1 : 0); ps.setString(8, listToCsv(s.fanoutAgents()));
+            ps.setInt(9, s.chain() ? 1 : 0); ps.setString(10, s.reviewAgent());
+            ps.setLong(11, System.currentTimeMillis()); ps.setString(12, s.id());
             ps.executeUpdate(); } return null; });
     }
 

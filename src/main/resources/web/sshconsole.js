@@ -753,7 +753,7 @@ async function deleteConn(rec) {
   const mine = tabsOf(rec.id);
   const msg = "删除连接「" + rec.name + "」？"
     + (mine.length ? "这个连接上已打开的 " + mine.length + " 个终端会一起关闭。" : "");
-  if (!window.confirm(msg)) return false;
+  if (!await ahConfirm(msg)) return false;
   const j = await api("/api/ssh/connections/" + rec.id, null, "DELETE");
   if (!j.ok) { toast(j.error || "删除失败", "err"); return false; }
   for (const t of mine.slice()) {

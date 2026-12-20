@@ -419,7 +419,7 @@ public final class ReqService {
                         + "点名的通道轮不到。先到会话里取消赛马再回来选 Agent");
                 }
                 if (!Objects.equals(wantAgent, old.agentId()) || !Objects.equals(wantModel, old.model())) {
-                    sessions.updateConfig(old.id(), null, wantAgent, wantModel, old.budgetZero(), old.allowWrite(),
+                    sessions.updateConfig(old.id(), null, wantAgent, wantModel, null, old.budgetZero(), old.allowWrite(),
                         old.fanout(), old.fanoutAgents(), old.chain(), old.reviewAgent());
                     log.info("需求 {} 把会话 {} 的执行通道改为 agent={} model={}", s(row.get("id")),
                         old.id(), wantAgent == null ? "(自动路由)" : wantAgent, wantModel == null ? "(通道默认)" : wantModel);

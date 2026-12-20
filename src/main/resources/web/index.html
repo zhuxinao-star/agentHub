@@ -288,7 +288,7 @@
             ><button id="sessTabHidden"
               title="被你点「藏」的工作区名单：点「恢复显示」整组当场回到上面的会话视图（登记、记忆、会话一条不动）">已隐藏</button>
           </div>
-          <div id="sessTree" class="sessTree"></div>
+          <div id="sessTree" class="sessTree lean"></div>
           <div id="sessHiddenView" hidden>
             <div class="hint small" id="sessHiddenHint">读取中…</div>
             <div id="sessHiddenList"></div>
@@ -304,6 +304,9 @@
                    不靠下拉里那行灰字（浏览器不一定把置灰那行的文字显示成选中态的样子）。 -->
               <span class="pill off" id="sAgentOff" hidden>已停用</span>
               <select id="sModel" title="这条会话点名的模型" disabled></select>
+              <!-- 会话模式（第七十九批）：deveco 这类 ACP 通道自报 configOptions[id=mode] 才摆出来
+                   （build/plan/goal 那一档），没报的通道整只藏起——不给用户看一个永远空的下拉。 -->
+              <select id="sMode" title="这条会话点名的会话模式（只有报了这个选项的通道能用，如华为 DevEco 的 build/plan/goal）" hidden disabled></select>
             </div>
             <!-- 这条说明不再摆在屏上（这一块要一眼看全，不留滚动条）：整段文字挂到上面「模型」下拉的悬停里，
                  状态本身仍恒显——下拉自己的字就写着「正在读…／该通道不能换模型／名单没读到」。
@@ -1043,10 +1046,25 @@
 
 <!-- 通用二次确认弹层：替换原生 confirm()（桌面 webview 弹不出原生框、样式也不统一）。
      返回 Promise<boolean>；确定按钮默认按危险色显示，Esc＝取消，回车＝当前聚焦的按钮。 -->
+<!-- 手机访问密码框：页面已打开但会话没了（过期 / 平台重启 / 换过密码）时，接口回 403 把它弹出来。
+     这一扇没有关闭钮——没登录就什么都做不了，关掉它只会留一张处处报错的页面。 -->
+<div id="lanLoginModal" class="modal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head"><b>请输入访问密码</b></div>
+    <div class="modal-body">
+      <div class="muted">这台电脑给远程访问设了密码（在电脑端「工具箱 → 手机访问」里维护）。登录后 12 小时内不用再输。</div>
+      <input id="lanLoginPw" type="password" autocomplete="off" placeholder="访问密码" style="width:100%;margin-top:10px;font-size:16px;padding:9px 10px">
+      <div class="err" id="lanLoginMsg" style="min-height:20px;margin-top:8px"></div>
+    </div>
+    <div class="modal-foot"><button id="lanLoginOk" class="primary">进入</button></div>
+  </div>
+</div>
+
 <div id="ahConfirmModal" class="modal" hidden>
   <div class="modal-box narrow">
     <div class="modal-head">
       <b id="ahConfirmTitle">确认操作</b>
+      <button id="ahConfirmX" class="ghost mini mclose" title="关闭（等同于「取消」）">关闭</button>
     </div>
     <div class="modal-body">
       <div id="ahConfirmMsg" style="white-space:pre-wrap;line-height:1.6;max-height:52vh;overflow:auto"></div>
@@ -1168,6 +1186,29 @@
 <!-- 更新远程代码（第二十六批）：和「先拉取更新」同一条后端口（git pull --ff-only / svn update），
      但这一步真的会改工作区里的文件，所以从图标点进来还要再按一次「执行更新」；
      回执把跑过的命令、原话输出与冲突行一起念，不粉饰成「已经最新」。 -->
+<!-- 关联模型（Agent 列表那一行的按钮）：把「模型平台」上的模型手动挂到这一家 Agent 的模型下拉里。
+     来源＝本机 8317 网关实时清单 + 各登记平台的静态名单；勾完「保存关联」才写 config/agent-models.yaml。 -->
+<div id="amModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head"><b>关联模型</b><span class="muted" id="amWho"></span>
+      <button id="amClose" class="ghost" title="关闭（没保存的勾选不生效）">关闭</button></div>
+    <div class="modal-body">
+      <div class="hint" id="amWhy"></div>
+      <div class="ambar">
+        <input id="amQ" type="search" placeholder="按模型名筛选" autocomplete="off">
+        <label class="muted" for="amOnlyOn"><input type="checkbox" id="amOnlyOn"> 只看已勾</label>
+        <span class="pill" id="amCount" title="已勾几个 / 可选共几个"></span>
+      </div>
+      <div id="amList" class="amlist"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="amSave" class="primary" title="把现在勾着的名单整份保存到 config/agent-models.yaml（原文件先备份），保存后热加载">保存关联</button>
+      <button id="amClear" class="ghost" title="取消这一家的全部关联并保存">全部取消</button>
+      <span class="muted" id="amSt"></span>
+    </div>
+  </div>
+</div>
+
 <div id="upModal" class="modal" hidden>
   <div class="modal-box narrow">
     <div class="modal-head"><b>更新远程代码</b><span class="muted" id="upRepo">…</span>
@@ -1866,7 +1907,7 @@
 <!-- 右键菜单（全站通用的一层，目前挂在编辑器标签页上）：内容由 app.js 的 ctxMenuShow 现拼，这里只留壳 -->
 <div class="ctxmenu" id="ctxMenu" hidden></div>
 
-<div id="roundModal" class="modal" hidden>
+<div id="roundModal" class="modal float" hidden>
   <div class="modal-box rmbox">
     <div class="modal-head rmhead">
       <b>弹屏看全貌</b>

@@ -1475,6 +1475,7 @@ public final class GatewayAgentAdapter implements AgentAdapter {
             // 直接 ctx.sink() 发的，若沿用父 ctx，子 Agent 每读一个文件都会在父时间线上冒一条。
             RunContext childCtx = new RunContext(ctx.taskId(), ctx.profile(), ctx.prompt(), ctx.workdir(),
                 ctx.budgetZero(), false, quiet, ctx.approvals(), ctx.archive(), ctx.hubRoot(), ctx.model(),
+                ctx.mode(),
                 ctx.sessionId(), null, ctx.extraDirs());
             Map<String, Integer> seen = new LinkedHashMap<>();
             for (int round = 1; round <= SUB_MAX_ROUNDS; round++) {

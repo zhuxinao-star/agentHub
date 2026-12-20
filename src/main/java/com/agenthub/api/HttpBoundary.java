@@ -64,14 +64,19 @@ public final class HttpBoundary implements Filter {
     /** LAN 访问（第六十一批补，手机）：开关与令牌都来自 Config——令牌是局域网来宾的唯一凭证。 */
     private final boolean lanAccess;
     private final String lanToken;
+    /** 手机访问密码与会话（没设密码时这一路恒不生效，闸与原来一模一样）。 */
+    private final com.agenthub.authz.LanAuth lanAuth;
+    private final String pathPrefix;
 
-    public HttpBoundary(Config cfg) {
+    public HttpBoundary(Config cfg, com.agenthub.authz.LanAuth lanAuth) {
         for (String h : cfg.allowedHosts) {
             String n = name(h);
             if (n != null) hosts.add(n);
         }
         this.lanAccess = cfg.lanAccess;
         this.lanToken = cfg.lanToken == null ? "" : cfg.lanToken;
+        this.lanAuth = lanAuth;
+        this.pathPrefix = cfg.pathPrefix == null ? "" : cfg.pathPrefix;
         if (!cfg.allowNonLoopback) {
             // 只绑回环时，本机名（如 DESKTOP-ABC）也就能从浏览器里输 http://DESKTOP-ABC:8321 进来——
             // 而这个名字会被 DNS 指到别处，所以它不该算「自己人」；显式配了才算（见 net.allowed-hosts）。
@@ -117,9 +122,18 @@ public final class HttpBoundary implements Filter {
             return "请求里没有 Host 头，平台认不出它是冲哪儿来的（正常浏览器与 curl 都会带）。";
         }
         boolean lanGuest = false;
+        // 登录这一发自己不能被这道闸拦（它就是用来换会话的）：开着局域网访问就放行，但下面照判 Origin。
+        boolean isLogin = h.getRequestURI() != null && h.getRequestURI().endsWith("/api/lan/login");
         if (!hosts.contains(host)) {
-            if (lanAccess && tokenOk(h)) {
+            boolean byToken = lanAccess && tokenOk(h);
+            // 密码闸：设了密码之后，「输对密码换来的会话」与「地址里的令牌」都能过；两者都没有才要登录
+            boolean bySession = lanAccess && lanAuth != null && lanAuth.configured() && lanAuth.sessionOk(sessionOf(h));
+            if (isLogin && lanAccess) {
                 lanGuest = true;
+            } else if (byToken || bySession) {
+                lanGuest = true;
+            } else if (lanAccess && lanAuth != null && lanAuth.configured()) {
+                return NEED_PASS;
             } else if (lanAccess) {
                 return "局域网来源，但令牌缺失或不对：手机/平板请用带 ?t=令牌 的完整地址打开一次"
                     + "（页面会记住），或检查 network.lan-token 是否改过。";
@@ -201,6 +215,25 @@ public final class HttpBoundary implements Filter {
         return given != null && constEq(given, lanToken);
     }
 
+    /** 「这台机器设了手机访问密码，这个请求没带会话也没带令牌」——deny() 认出这一句就改回登录页 / needLogin。 */
+    static final String NEED_PASS = "这台电脑设了手机访问密码：请先输入密码（在电脑的工具箱「手机访问」里可以设置或修改）。";
+
+    /** 会话令牌：Cookie ah_s / 头 X-AgentHub-Session / URL 参数 st（SSE 连接没法带请求头）任一命中。 */
+    private String sessionOf(HttpServletRequest h) {
+        String s = h.getHeader("X-AgentHub-Session");
+        if (s != null && !s.isBlank()) return s;
+        try {
+            String[] q = h.getParameterValues("st");
+            if (q != null && q.length > 0 && !q[0].isBlank()) return q[0];
+        } catch (Exception ignored) { }
+        if (h.getCookies() != null) {
+            for (jakarta.servlet.http.Cookie c : h.getCookies()) {
+                if ("ah_s".equals(c.getName())) return c.getValue();
+            }
+        }
+        return null;
+    }
+
     /** 常数时间比较：长度不同立刻假（长度本身不是秘密），同长才逐位异或累计。 */
     private static boolean constEq(String a, String b) {
         if (a.length() != b.length()) return false;
@@ -216,6 +249,25 @@ public final class HttpBoundary implements Filter {
         log.warn("边界拦截 #{} {} {} ← Host={} Origin={}：{}", n, h.getMethod(), h.getRequestURI(),
             h.getHeader("Host"), h.getHeader("Origin"), why);
         r.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        // 密码闸：浏览器导航（GET + 要 HTML）回一张登录页，接口请求回 needLogin（前端据此弹密码框）
+        if (NEED_PASS.equals(why)) {
+            boolean wantsHtml = h.getMethod().toUpperCase(Locale.ROOT).equals("GET")
+                && String.valueOf(h.getHeader("Accept")).contains("text/html");
+            if (wantsHtml) {
+                r.setContentType("text/html;charset=UTF-8");
+                r.getWriter().write(LOGIN_HTML.replace("__API__", JSON.writeValueAsString(
+                    (pathPrefix == null ? "" : pathPrefix) + "/api/lan/login")));
+                return;
+            }
+            r.setContentType("application/json;charset=UTF-8");
+            Map<String, Object> body = new java.util.LinkedHashMap<>();
+            body.put("ok", false);
+            body.put("refused", true);
+            body.put("needLogin", true);
+            body.put("error", why);
+            r.getWriter().write(JSON.writeValueAsString(body));
+            return;
+        }
         // LAN/隧道来源 + 浏览器导航（Accept 要 HTML）＝手机上的人点开了一个缺令牌的地址——
         // 回一个人能读的引导页，而不是一坨 JSON（纯血鸿蒙浏览器上就是一片 403 白页，用户不知道该干嘛）。
         // 令牌本身绝不出现在引导页里；API 请求（Accept: application/json 或无 Accept 的脚本）仍回 JSON。
@@ -235,6 +287,35 @@ public final class HttpBoundary implements Filter {
         body.put("denied", n);
         r.getWriter().write(JSON.writeValueAsString(body));
     }
+
+    /** 密码闸的登录页：输密码 → POST 登录接口 → 带着 ?st=会话 跳回本页（app.js 开头把 st 存进 sessionStorage 并清掉地址栏）。
+     *  登录接口会顺手种 Cookie（HttpOnly），但这里不依赖它跳转——手机侧的浏览器不一定存 Cookie，
+     *  只靠 Cookie 跳回去会再撞一次这道闸，变成登录页死循环。 */
+    private static final String LOGIN_HTML =
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">"
+        + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        + "<title>AgentHub — 请输入访问密码</title><style>"
+        + "body{font-family:system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;background:#12161f;"
+        + "color:#e6e9f0;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0}"
+        + ".c{max-width:420px;width:92%;padding:26px 22px;background:#171c27;border:1px solid #262d3d;border-radius:12px;line-height:1.6}"
+        + "h1{font-size:19px;margin:0 0 8px}p{color:#9aa3b5;font-size:13px;margin:0 0 16px}"
+        + "input{width:100%;box-sizing:border-box;font-size:17px;padding:11px 12px;border-radius:8px;border:1px solid #2d3648;"
+        + "background:#0f131b;color:#e6e9f0;outline:none}input:focus{border-color:#4f83ff}"
+        + "button{width:100%;margin-top:12px;font-size:15px;padding:11px;border:0;border-radius:8px;background:#3b6fe0;color:#fff}"
+        + "button:disabled{opacity:.55}.m{color:#ff7b72;font-size:13px;min-height:20px;margin-top:10px}</style></head><body>"
+        + "<div class=\"c\"><h1>请输入访问密码</h1><p>这台电脑给 AgentHub 的远程访问设了密码。密码在电脑端「工具箱 → 手机访问」里维护。</p>"
+        + "<form id=\"f\" autocomplete=\"off\"><input id=\"p\" type=\"password\" inputmode=\"text\" placeholder=\"访问密码\" autocomplete=\"off\">"
+        + "<button id=\"b\" type=\"submit\">进入</button><div class=\"m\" id=\"m\"></div></form></div>"
+        + "<script>(function(){var f=document.getElementById('f'),p=document.getElementById('p'),b=document.getElementById('b'),m=document.getElementById('m');"
+        + "f.onsubmit=function(e){e.preventDefault();var v=p.value;if(!v){m.textContent='请输入密码';return;}"
+        + "b.disabled=true;b.textContent='验证中…';m.textContent='';"
+        + "fetch(__API__,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:v})})"
+        + ".then(function(r){return r.json()}).then(function(j){if(j&&j.ok&&j.session){"
+        + "try{sessionStorage.setItem('ah_s',j.session);}catch(x){}"
+        + "location.replace(location.pathname+'?st='+encodeURIComponent(j.session));return;}"
+        + "b.disabled=false;b.textContent='进入';p.value='';m.textContent=(j&&(j.error||j.hint))||'密码不对';})"
+        + ".catch(function(){b.disabled=false;b.textContent='进入';m.textContent='网络没通，再试一次';});};"
+        + "setTimeout(function(){p.focus()},60);})();</script></body></html>";
 
     /** LAN/隧道来源无令牌时给浏览器导航请求的引导页（第六十二批补，纯血鸿蒙手机实测 403 白页后加）。 */
     private static final String GUIDE_HTML =

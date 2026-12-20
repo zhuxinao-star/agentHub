@@ -267,7 +267,7 @@ public final class ModelCatalog {
         if (p == null) return new Catalog(agentId, false, "none", List.of(), "Agent 不存在: " + agentId, null);
         if (p.kind() == Kind.OPENAI_COMPAT) {
             // 第七十一批：平台才是模型的真相源——8317 网关只是默认平台之一，与各登记平台一起按组给名单
-            return platformCatalog(p, forceRefresh);
+            return inject(p, platformCatalog(p, forceRefresh));
         }
 
         Entry e = cached(agentId, p);
@@ -277,14 +277,66 @@ public final class ModelCatalog {
             || System.currentTimeMillis() - e.attemptAt() > cfg.modelCacheTtlSec * 1000L;
         if (expired || forceRefresh) enqueue(agentId);
         boolean queued = isQueued(agentId);
-        if (e == null) return neverRead(p, queued);
+        if (e == null) return inject(p, neverRead(p, queued));
         Catalog c = e.catalog();
         String why = "名单读于 " + ago(c.at()) + "。";
         if (forceRefresh) why += "已按你点的那样重新去读（这一家排在后台串行队列里，读回来自动换上）。";
         else if (expired) why += "已过 " + (cfg.modelCacheTtlSec / 60) + " 分钟的复用时限"
             + (queued ? "，正在后台重读" : "") + "。";
-        return new Catalog(c.agentId(), c.selectable(), c.source(), c.models(), why + c.reason(),
-            c.defaultModel(), c.at(), expired, queued);
+        return inject(p, new Catalog(c.agentId(), c.selectable(), c.source(), c.models(), why + c.reason(),
+            c.defaultModel(), c.at(), expired, queued));
+    }
+
+    /**
+     * 把用户在 Agent 列表里手动关联进来的平台模型（config/agent-models.yaml）并进这一家的名单。
+     * 只在这一处并、不写进盘上缓存：关联表一改，下一次读名单就跟着变，不用去动每家的缓存文件。
+     * <ul>
+     *   <li>名单里已有的（同 id）＝<b>置顶</b>并标「已关联」，其余条目原样跟在后面；</li>
+     *   <li>网关类通道：id 是「模型@平台」。平台名单里已经没有这个模型了，仍列出来但 <b>不可选</b>，
+     *       把话说清（点名了平台也发不出去，悄悄藏掉只会让人以为关联丢了）；</li>
+     *   <li>CLI 类通道：id 就是模型名本身，按 modelArgs 原样传给那个 CLI。它认不认得这个名字平台没法校验
+     *       （{@code AgentModels.support} 的 why 里写明了这一点），所以按可选给出、由关联的人负责。</li>
+     * </ul>
+     */
+    private Catalog inject(AgentProfile p, Catalog c) {
+        if (cfg.agentModels == null) return c;
+        List<com.agenthub.cfg.AgentModels.Bound> bound = cfg.agentModels.of(p.id());
+        if (bound.isEmpty() || !c.selectable()) return c;
+        boolean platform = p.kind() == Kind.OPENAI_COMPAT;
+        Map<String, Model> byId = new LinkedHashMap<>();
+        for (Model m : c.models()) byId.put(m.id(), m);
+        List<Model> head = new ArrayList<>();
+        Set<String> promoted = new java.util.HashSet<>();
+        for (var b : bound) {
+            String id = platform ? b.model() + "@" + b.provider() : b.model();
+            String pname = pname(b.provider());
+            String tag = " · 已关联自" + pname;
+            Model old = byId.get(id);
+            if (old != null) {
+                promoted.add(id);
+                head.add(new Model(old.id(), old.label() + tag, old.costTier(),
+                    old.note() + "　【关联】" + (platform ? "Agent 列表里手动关联，置顶显示。" : "Agent 列表里手动关联；下发时按 modelArgs 原样传给这个 CLI。"),
+                    old.usable(), old.price(), old.group()));
+            } else if (platform) {
+                head.add(new Model(id, b.model() + " · " + pname + "（平台上已没有它）", "paid",
+                    "关联登记表里有它，但「模型平台」的名单里已经没有这个模型：点名了也发不出去。回「模型平台」页拉取/补上，或在这里取消关联。",
+                    false, "", b.provider()));
+            } else {
+                head.add(new Model(id, b.model() + tag, p.costTier(),
+                    "Agent 列表里手动关联自「" + pname + "」；下发时按 modelArgs 原样传给这个 CLI——它自己得认得这个名字"
+                        + "（CLI 已指向本机网关，或在那家 CLI 里配过同名模型），平台不替它校验。", true));
+            }
+        }
+        List<Model> out = new ArrayList<>(head);
+        for (Model m : c.models()) if (!promoted.contains(m.id())) out.add(m);
+        return new Catalog(c.agentId(), c.selectable(), c.source(), List.copyOf(out), c.reason(),
+            c.defaultModel(), c.at(), c.stale(), c.refreshing());
+    }
+
+    private String pname(String provider) {
+        if ("default".equals(provider)) return "本机 8317 网关";
+        var pv = cfg.providers.get(provider);
+        return pv == null ? "平台「" + provider + "」" : "「" + pv.name() + "」";
     }
 
     /** 这台服务上从没读到过名单（首次启动、或 agents.yaml 刚换过这家的 CLI）：给配置名单＋一句在读什么。 */
@@ -743,10 +795,16 @@ public final class ModelCatalog {
             AgentAdapter.RunContext ctx = new AgentAdapter.RunContext("modelprobe-" + p.id(), p,
                 "(模型候选探测：不发提示词)", dir.toString(), false, false,
                 new NoopSink(), (taskId, title, opts) -> null,
-                ar = new TaskArchive(dir, cfg.verbose), cfg.root, null, null, List.of(),
+                ar = new TaskArchive(dir, cfg.verbose), cfg.root, null, null, null, List.of(),
                 // 模型探测只握手会话，不带附加可读目录
                 List.of());
             AcpAdapter.ModelProbe mp = AcpAdapter.probeModels(ctx);
+            // 模式名单顺手落盘（第七十九批）：界面「模式」下拉读的就是这份（/api/agents/{id}/models 带出）。
+            // 探测成功才写——失败/异常路径不动旧档，宁缺勿假。
+            try {
+                java.nio.file.Files.writeString(dir.resolve("modes.json"),
+                    om.writeValueAsString(mp.modes()));
+            } catch (Exception ignore) { /* 写不盘只影响界面下拉，不影响名单本身 */ }
             if (mp.models().isEmpty()) {
                 // 这是"它自己说没有候选"，不是"我没读到"——只有这种才允许写不能换模型
                 return new Read(new Catalog(p.id(), false, "acp", configured,
