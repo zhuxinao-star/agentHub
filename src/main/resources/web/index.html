@@ -1688,34 +1688,28 @@
         <div id="mdPrev" aria-label="Markdown 实时预览"></div>
       </div>
     </div>
-    <div class="edfind">
-      <label for="edFq">文内查找</label>
-      <input id="edFq" type="search" placeholder="只在当前这个文件里找">
-      <button id="edFp" class="ghost mini" title="跳到上一处（Shift+回车）">↑ 上一处</button>
-      <button id="edFn" class="ghost mini" title="跳到下一处（回车）">↓ 下一处</button>
-      <span class="pill" id="edFPos" title="当前停在这个文件的第几处，一共几处">共 0 处</span>
-      <span class="muted" id="edFWhy"></span>
-      <button id="edResById" class="ghost mini" type="button" disabled title="看当前这条会话的轮次与结果">按会话号看结果</button>
-      <span class="pill" id="edResSess" title="这个按钮定位的会话号">未关联会话</span>
-    </div>
-    <div class="modal-foot edfoot">
-      <span class="pill" id="edMeta" title="这一份文件此刻的编码、行尾与可写性——保存前后都念同一套口径">未打开文件</span>
-      <span class="pill" id="edDirty" title="改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比（所以 CRLF 文件的行尾本身不算改动），不是字符级差异">未改动</span>
+    <!-- 编辑器底栏合并成一行：会话、文件状态、游标、操作、保存结果都在这里，不许换行；
+         文字能省就省、能用图标就用图标，完整解释全在各自 title 里（悬停可读）。 -->
+    <div class="modal-foot edfoot edone">
+      <button id="edResById" class="ghost mini iconbtn" type="button" disabled title="按会话号看结果：看当前这条会话的轮次与结果" aria-label="按会话号看结果">▤</button>
+      <span class="pill" id="edResSess" title="这个按钮定位的会话号">未关联</span>
+      <span class="pill" id="edMeta" title="这一份文件此刻的编码、行尾与可写性——保存前后都念同一套口径">未打开</span>
+      <span class="pill" id="edDirty" title="✎ 后面是已经改动的行数（改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比，所以 CRLF 文件的行尾本身不算改动，不是字符级差异）">✎0</span>
       <!-- 编辑器开着时，这一轮的进度就写在这一行里。右下角那枚胶囊这期间让位（它正好压在保存按钮上），
            两处读的都是 resPaintDock 画出来的同一份状态，不许各算一套。 -->
       <span class="pill" id="edRoundSt" hidden
-        title="从「带着这段代码发任务」发出去的那一轮，此刻是什么状态">这一轮 · 执行中</span>
-      <button class="ghost mini" id="edRoundGo" hidden
-        title="在你旁边弹一扇小窗看这一轮的结论：可拖、可拽大小，不挡你对着代码看">看结果</button>
-      <span class="muted" id="edPos">—</span>
-      <button id="edCopy" class="ghost mini" title="把这一份文件的完整正文复制到剪贴板（不是只复制选中那一段）；复制的是你此刻看到的这一版，没保存的改动也在里面">复制内容</button>
-      <button id="edSave" class="primary" title="按这个文件原来的字符集（UTF-8/GBK）、BOM 与行尾（CRLF/LF）存回去；盘上这一份在你读出来之后又被动过就不写">保存（Ctrl+S）</button>
-      <button id="edSaveAs" class="ghost" hidden title="不改盘上这一份，把当前正文存成一个新文件（路径得还不存在）">另存为新文件</button>
-      <button id="edReload" class="ghost" hidden title="丢掉编辑框里这一版，重新读盘上的那份">重读磁盘版</button>
+        title="从「带着这段代码发任务」发出去的那一轮，此刻是什么状态">执行中</span>
+      <button class="ghost mini iconbtn" id="edRoundGo" hidden
+        title="看结果：在你旁边弹一扇小窗看这一轮的结论（可拖、可拽大小，不挡你对着代码看）" aria-label="看结果">↗</button>
+      <span class="muted" id="edPos" title="光标当前所在的行与列 / 文件总行数">—</span>
+      <button id="edCopy" class="ghost mini iconbtn" title="复制内容：把这一份文件的完整正文复制到剪贴板（不是只复制选中那一段）；复制的是你此刻看到的这一版，没保存的改动也在里面" aria-label="复制内容">⧉</button>
+      <button id="edSave" class="primary iconbtn" title="保存（Ctrl+S）：按这个文件原来的字符集（UTF-8/GBK）、BOM 与行尾（CRLF/LF）存回去；盘上这一份在你读出来之后又被动过就不写" aria-label="保存（Ctrl+S）"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 2.5h8.2l2.8 2.8v8.2h-11z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M5 2.5v3.5h5V2.5M4.5 13.5V9h7v4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
+      <button id="edSaveAs" class="ghost mini iconbtn" hidden title="另存为新文件：不改盘上这一份，把当前正文存成一个新文件（路径得还不存在）" aria-label="另存为新文件">＋</button>
+      <button id="edReload" class="ghost mini iconbtn" hidden title="重读磁盘版：丢掉编辑框里这一版，重新读盘上的那份" aria-label="重读磁盘版">↻</button>
       <span class="pill" id="edVcsChg" hidden title="这份文件相对仓库已提交版本的未提交改动数；悬停看新增/修改/删除明细"></span>
       <button type="button" class="pill edlintst" id="edLintSt" hidden
-        title="Java 语义检查状态（后端 javac 按当前正文分析）；点开看诊断清单并跳行">语义检查 · 未检查</button>
-      <span class="pill" id="edSaveSt" title="上一次保存的结果，恒显不闪退">还没保存</span>
+        title="Java 语义检查状态（后端 javac 按当前正文分析）；点开看诊断清单并跳行">检—</button>
+      <span class="pill" id="edSaveSt" hidden title="保存/复制等操作的错误或回执提示；保存成功时不占位置"></span>
     </div>
   </div>
 </div>
