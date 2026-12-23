@@ -8327,18 +8327,18 @@ function edLintStatusText(t) {
   const j = t && t.jlint, r = j && j.r;
   const pending = !!(EDSEM.lintTimer && EDSEM.lintTarget === t.path);
   if (j && j.running) {
-    return { text: '语义检查 · 检查中…', cls: 'pill readonly',
-      detail: '正在用 javac 分析当前正文（首次打开工程可能要跑一次 Maven 依赖解析）…' };
+    return { text: '检…', cls: 'pill readonly',
+      detail: '语义检查 · 检查中…：正在用 javac 分析当前正文（首次打开工程可能要跑一次 Maven 依赖解析）…' };
   }
-  if (j && j.err) return { text: '语义检查 · 失败', cls: 'pill err', detail: '检查失败：' + j.err };
+  if (j && j.err) return { text: '检✗', cls: 'pill err', detail: '语义检查 · 失败：检查失败：' + j.err };
   if (!j || !r) {
-    return { text: pending ? '语义检查 · 准备中…' : '语义检查 · 未检查', cls: 'pill readonly',
-      detail: pending ? '已经排上检查，稍等一下…' : '还没检查：点这颗药丸或头部 ⚠ 按钮，按当前正文做一次全量检查。' };
+    return { text: pending ? '检…' : '检—', cls: 'pill readonly',
+      detail: pending ? '语义检查 · 准备中…：已经排上检查，稍等一下…' : '语义检查 · 未检查：还没检查：点这颗药丸或头部 ⚠ 按钮，按当前正文做一次全量检查。' };
   }
-  if (r.skipped) return { text: '语义检查 · 跳过', cls: 'pill readonly', detail: r.note || '这一份跳过了语义检查' };
+  if (r.skipped) return { text: '检⊘', cls: 'pill readonly', detail: '语义检查 · 跳过：' + (r.note || '这一份跳过了语义检查') };
   if (j.text !== t.text) {
-    return { text: '语义检查 · 待检查', cls: 'pill readonly',
-      detail: '正文改过了，旧诊断已收起；停手后自动重查（保存或点 ⚠ 立即全量）。' };
+    return { text: '检·待', cls: 'pill readonly',
+      detail: '语义检查 · 待检查：正文改过了，旧诊断已收起；停手后自动重查（保存或点 ⚠ 立即全量）。' };
   }
   const e = r.errorCount || 0, w = r.warningCount || 0, d = r.deferredCount || 0;
   const parts = [];
@@ -8350,7 +8350,9 @@ function edLintStatusText(t) {
     + (d > 0 ? '；光标所在行与下一行暂缓 ' + d + ' 条（光标挪开后会自动补查）' : '')
     + (r.otherFileErrors ? '；依赖的其它源码另有 ' + r.otherFileErrors + ' 个编译错误' : '')
     + (r.ms != null ? '；耗时 ' + r.ms + ' 毫秒' : '');
-  return { text: '语义检查 · ' + head + tail, cls: 'pill ' + (e ? 'err' : (w || d ? 'write' : 'free')), detail };
+  const compact = e ? `✗${e}` : (w ? `⚠${w}` : (d > 0 ? `…${d}` : '✓'));
+  return { text: '检' + compact, cls: 'pill ' + (e ? 'err' : (w || d ? 'write' : 'free')),
+    detail: '语义检查 · ' + head + tail + '：' + detail };
 }
 function edLintPaint(t) {
   const btn = $('#edLint'), st = $('#edLintSt');
@@ -8486,7 +8488,7 @@ function edSemJump(t, line, col) {
   const off = Math.min(ln.to, ln.from + Math.max(0, col - 1));
   v.dispatch({ selection: { anchor: off }, effects: AHCM.EditorView.scrollIntoView(off, { y: 'center' }) });
   v.focus();
-  $('#edPos').textContent = `第 ${idx} 行 · 第 ${off - ln.from + 1} 列`;
+  $('#edPos').textContent = `行${idx} 列${off - ln.from + 1}`;
 }
 
 /* ---------- 诊断波浪线：按 CM6 坐标绘制绝对定位的 DOM 短线，滚动时下一帧重算 ---------- */
@@ -9282,7 +9284,7 @@ function edCmCursor(st) {
   if (!t || EDCM.tab !== t.path) return;
   t.cmState = st;
   const head = st.selection.main.head, ln = st.doc.lineAt(head);
-  $('#edPos').textContent = `第 ${ln.number} 行 · 第 ${head - ln.from + 1} 列`;
+  $('#edPos').textContent = `行${ln.number} 列${head - ln.from + 1}`;
   edSemOnCursor(t, st);   // 游标挪开时补查暂缓诊断 / 收起补全与悬停浮层
 }
 
@@ -9388,8 +9390,8 @@ function edChgFoot(t) {
   let a = 0, m = 0, d = 0;
   rs.forEach(r => { const n = r.to - r.from + 1; if (r.type === 'a') a += n; else if (r.type === 'm') m += n; else d++; });
   b.hidden = false;
-  b.textContent = `未提交 ${a + m + d} 处`;
-  b.title = (t.chg.kind === 'svn' ? 'svn BASE' : 'git HEAD') + ' 对比：新增 ' + a
+  b.textContent = `Δ${a + m + d}`;
+  b.title = '未提交 ' + (a + m + d) + ' 处 · ' + (t.chg.kind === 'svn' ? 'svn BASE' : 'git HEAD') + ' 对比：新增 ' + a
     + ' 行 · 修改 ' + m + ' 行 · 删除边界 ' + d + ' 处；绿＝新增、黄＝修改、红杠＝删除'
     + (t.chgStale ? '（正文动过，底色可能过时——保存后自动校准）' : '');
 }
@@ -9476,7 +9478,7 @@ $('#edRail').onclick = (e) => {
 
 /* 输入时先同步正文（保存随时可用），行数比对与查找计数合并到下一拍：
    大文件上每敲一个字就 split 两遍正文会跟手，这里最多一帧算一次。 */
-let edDirtyTimer = 0, edFindTimer = 0;
+let edDirtyTimer = 0;
 function edDirtySoon() {
   if (edDirtyTimer) return;
   edDirtyTimer = setTimeout(() => { edDirtyTimer = 0; edDirtyPaint(); }, 0);
@@ -9519,18 +9521,15 @@ function edDirtyPaint() {
   const n = edChangedLines(t.orig, t.text);
   const d = $('#edDirty');
   d.className = 'pill' + (n ? ' write' : ' readonly');
-  d.textContent = n ? `已改 ${n} 行` : '未改动';
+  d.textContent = `✎${n}`;
+  d.title = (n ? `已改 ${n} 行` : '未改动')
+    + '——✎ 后面是已经改动的行数（改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比，所以 CRLF 文件的行尾本身不算改动，不是字符级差异）';
   $('#edSave').disabled = n === 0 || !t.meta.editable || t.saving;
   edPaintTabs();
   mdPrevSync();
   edRailSoon();      // 正文一动：标尺上的「本页未保存」刻度跟着重算（200ms 防抖，连打不卡）
-  if ($('#edFq').value.trim()) edFindSoon();
   // 查找替换弹层开着的：正文变了计数要跟（节流同一拍，保留现在停的那处序号）
   if (!$('#edRepModal').hidden && $('#repQ').value.trim()) edRepScanSoon();
-}
-function edFindSoon() {
-  if (edFindTimer) return;
-  edFindTimer = setTimeout(() => { edFindTimer = 0; edFindScan(false); }, 120);
 }
 
 /* 页面空闲时先把内核取回来：用户点开文件时多半已经就绪，避免第一次打开多等一次解析。 */
@@ -10369,7 +10368,7 @@ async function edOpen(p, line) {
   // 两个框各管各的，抄过来等于把上一处的关键字塞进这一处；而且从编辑器自己的结果点开时，
   // 顶栏残留的旧字还会盖掉用户刚敲的那一份。现在不抄了——顶栏的字留在顶栏，
   // 文件头这条框里要么是空的，要么是用户自己敲的。
-  $('#edFq').value = '';
+  edSetSt('', '');
   // 历史弹层（第六十五批补④，用户纠正）：打开文件**不关**它——看历史→开文件→再看其它文件的历史
   // 是连续动作，关了就得重新点。树重画会让锚点行脱离文档、弹层飘到正文上，改由 histReanchor
   // 在重画完成后把弹层贴回新树里同一路径的那一行（找不到那一层才收起）。
@@ -10546,7 +10545,7 @@ function edRestoreView(t) {
   edGutter();
   // edGutter 会把底栏写成「共 N 行」；这一页有光标时仍念出行列（与点一下编辑框同一口径）
   const cur = ta.value.slice(0, ta.selectionStart).split('\n');
-  $('#edPos').textContent = `第 ${cur.length} 行 · 第 ${cur[cur.length - 1].length + 1} 列`;
+  $('#edPos').textContent = `行${cur.length} 列${cur[cur.length - 1].length + 1}`;
 }
 
 /** 正文的统一字符空间：行尾一律归成 \n，跟编辑框交出来的那份对齐（行尾本身由后端按原文件补）。 */
@@ -10724,13 +10723,12 @@ function edPaint() {
     if (t.jump && !t.loading) {
       note.hidden = false;
       note.className = 'box info';
-      note.textContent = `这一页点开的是第 ${t.jump} 行；当前不是编辑视图，行号跳不过去，可用下面的「文内查找」定位。`;
+      note.textContent = `这一页点开的是第 ${t.jump} 行；当前不是编辑视图，行号跳不过去，可用 Ctrl+F 查找定位。`;
       t.jump = 0;
     }
   }
   edFoot(t);
   edSemPaint(t);
-  edFindScan(false);
   edRepOnRepaint();
 }
 
@@ -10739,7 +10737,7 @@ function edGutter() {
   const t = edCur();
   // CM 自己画行号；这里只把底栏那句「共 N 行」补上（光标行列由 onCursor 念）
   if (t && EDCM.view && EDCM.tab === t.path && !$('#edCm').hidden) {
-    $('#edPos').textContent = `共 ${EDCM.view.state.doc.lines} 行`;
+    $('#edPos').textContent = `${EDCM.view.state.doc.lines} 行`;
     return;
   }
   const ta = $('#edText'), g = $('#edGut');
@@ -10748,19 +10746,20 @@ function edGutter() {
   for (let i = 0; i < n; i++) arr[i] = i + 1;
   g.textContent = arr.join('\n');
   g.scrollTop = ta.scrollTop;
-  $('#edPos').textContent = `共 ${n} 行`;
+  $('#edPos').textContent = `${n} 行`;
 }
 
 /** 底部那三个药丸：编码口径、改动行数、上一次保存的回执——都恒显，不靠悬停。 */
 function edFoot(t) {
-  const meta = $('#edMeta'), dirty = $('#edDirty'), save = $('#edSave'), st = $('#edSaveSt');
+  const meta = $('#edMeta'), dirty = $('#edDirty'), save = $('#edSave');
   const asBtn = $('#edSaveAs'), reBtn = $('#edReload');
   if (!t || !t.loaded) {
     meta.className = 'pill readonly';
-    meta.textContent = t ? (t.loading ? '正在读…' : '没读到内容') : '未打开文件';
+    meta.textContent = t ? (t.loading ? '读中…' : '没读到') : '未打开';
     meta.title = '这一份文件此刻的字符集、BOM 与行尾；保存前后都念同一套口径。';
     dirty.className = 'pill readonly';
-    dirty.textContent = '未改动';
+    dirty.textContent = '✎0';
+    dirty.title = '未改动——✎ 后面是已经改动的行数（改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比，所以 CRLF 文件的行尾本身不算改动，不是字符级差异）';
     save.disabled = true;
     const byBtn0 = $('#edByte'), cpBtn0 = $('#edCopy');
     if (byBtn0) byBtn0.hidden = true;
@@ -10773,7 +10772,7 @@ function edFoot(t) {
   const cpBtn = $('#edCopy');
   if (cpBtn) cpBtn.hidden = !t.loaded;
   // 着色是哪一种、有没有因为文件太大而关掉，跟编码一样属于「这一页现在是什么状态」，恒显在底栏
-  const lang = edCMOn() && t.cmLang ? ` · 着色 ${t.cmLang}` : '';
+  const lang = edCMOn() && t.cmLang ? `·${t.cmLang}` : '';
   // 「看字节码 / 看反编译」切换钮：只在反编译页签上露出来（第五十七批）
   const byBtn = $('#edByte');
   if (byBtn) {
@@ -10782,8 +10781,8 @@ function edFoot(t) {
   }
   meta.className = 'pill' + (m.editable ? ' free' : ' readonly');
   meta.textContent = m.decompiled
-    ? `反编译产物 · ${m.engine === 'javap' ? '字节码档' : '源码级'} · 只读`
-    : `${m.charset}${m.bom ? '+BOM' : ''} · 行尾 ${m.eol} · ${m.editable ? '可编辑' : '只读'}${lang}`;
+    ? `反编译·${m.engine === 'javap' ? '字节码档' : '源码级'}·只读`
+    : `${m.charset}${m.bom ? '+BOM' : ''}·${m.eol}${m.editable ? '' : '·只读'}${lang}`;
   meta.title = m.decompiled
     ? '这是反编译产物（' + (m.engineNote || m.engine) + '）：由字节码重建，不是源码；保存被禁用，改动请回到 .java 源码。内部类在旁边的同名 $XXX.class 里。'
     : (m.editable
@@ -10792,7 +10791,9 @@ function edFoot(t) {
     + (lang ? '　当前语法着色：' + t.cmLang + '（CodeMirror 6；点右上「内核」可切回文本框）。' : '');
   const n = edChangedLines(t.orig, t.text);
   dirty.className = 'pill' + (n ? ' write' : ' readonly');
-  dirty.textContent = n ? `已改 ${n} 行` : '未改动';
+  dirty.textContent = `✎${n}`;
+  dirty.title = (n ? `已改 ${n} 行` : '未改动')
+    + '——✎ 后面是已经改动的行数（改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比，所以 CRLF 文件的行尾本身不算改动，不是字符级差异）';
   save.disabled = n === 0 || !m.editable || t.saving;
   asBtn.hidden = !(t.conflict || (!m.editable && n > 0));
   reBtn.hidden = !t.conflict;
@@ -10801,7 +10802,9 @@ function edFoot(t) {
 function edSetSt(text, cls) {
   const st = $('#edSaveSt');
   st.textContent = text;
+  st.title = text;
   st.className = 'pill' + (cls ? ' ' + cls : '');
+  st.hidden = !text;
 }
 
 /** 跳到第 line 行：把光标与选择放到那一行开头，再把它滚到视口中间。 */
@@ -10819,7 +10822,7 @@ function edJumpLine(t, line) {
     const from = ln.from + Math.min(lead, end), to = ln.from + Math.max(lead, end);
     v.dispatch({ selection: { anchor: from, head: to }, effects: AHCM.EditorView.scrollIntoView(from, { y: 'center' }) });
     v.focus();
-    $('#edPos').textContent = `跳到第 ${idx} 行（共 ${doc.lines} 行）`;
+    $('#edPos').textContent = `行${idx}/${doc.lines}`;
     return;
   }
   const ta = $('#edText');
@@ -10835,80 +10838,12 @@ function edJumpLine(t, line) {
   const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18.6;
   ta.scrollTop = Math.max(0, idx * lh - ta.clientHeight / 2);
   edGutter();
-  $('#edPos').textContent = `跳到第 ${idx + 1} 行（共 ${arr.length} 行）`;
+  $('#edPos').textContent = `行${idx + 1}/${arr.length}`;
 }
-
-/* ---------- 文内查找：只作用在当前这一页，Enter 下一处、Shift+Enter 上一处，计数恒显 ---------- */
-const EDF = { hits: [], at: -1 };
-
-function edFindScan(go) {
-  const t = edCur();
-  const pos = $('#edFPos'), why = $('#edFWhy'), q = $('#edFq').value;
-  EDF.hits = []; EDF.at = -1;
-  if (!t || !t.loaded) { pos.textContent = '共 0 处'; why.textContent = '这一页还没读到正文'; return; }
-  if ($('#edWrap').hidden) {
-    pos.textContent = '共 0 处';
-    why.textContent = t.view === 'md' ? '渲染视图里没有可跳转的正文：点上面「查看原文」切到编辑区再找' : '这一份是只读的，用上面的「看改动对比」或直接搜关键字';
-    return;
-  }
-  why.textContent = '';
-  // 下标要落在「编辑框此刻那一份」上：两种内核的正文都由 t.text 同步（CM 的 onDoc 与旧框的 oninput），
-  // 在别的那份上算命中，跳过去亮的就是相邻那一行（这一条踩过：CRLF 文件每处差一个回车符）。
-  const s = t.text, ls = s.toLowerCase(), lq = q.trim().toLowerCase();
-  if (!lq) { pos.textContent = '共 0 处'; why.textContent = '还没输入要找的字'; return; }
-  for (let i = ls.indexOf(lq); i >= 0; i = ls.indexOf(lq, i + lq.length)) {
-    EDF.hits.push([i, i + lq.length]);
-    if (EDF.hits.length >= 5000) break;
-  }
-  pos.textContent = `共 ${EDF.hits.length} 处`;
-  // 零处也要写出为什么零处：光一个「共 0 处」分不清是「这页确实没有」还是「找的范围不对／还没读到」
-  if (!EDF.hits.length) {
-    why.textContent = `这一页正文里没有「${q.trim()}」（只找当前这一页，别的页点上面的标签切过去再找）`;
-  }
-  if (go && EDF.hits.length) edFindStep(1);
-}
-
-function edFindStep(step) {
-  const t = edCur(), ta = $('#edText');
-  if (!EDF.hits.length || !t || !t.loaded) {
-    $('#edFPos').textContent = EDF.hits.length ? `共 ${EDF.hits.length} 处` : '共 0 处';
-    return;
-  }
-  EDF.at = (EDF.at + step + EDF.hits.length) % EDF.hits.length;
-  const h = EDF.hits[EDF.at];
-  const v = EDCM.view;
-  if (v && EDCM.tab === t.path && !$('#edCm').hidden) {
-    const doc = v.state.doc;
-    const from = Math.min(Math.max(0, h[0]), doc.length), to = Math.min(Math.max(from, h[1]), doc.length);
-    v.dispatch({ selection: { anchor: from, head: to }, effects: AHCM.EditorView.scrollIntoView(from, { y: 'center' }) });
-    v.focus();
-    $('#edFPos').textContent = `第 ${EDF.at + 1}/${EDF.hits.length} 处`;
-    $('#edPos').textContent = `第 ${doc.lineAt(from).number} 行`;
-    return;
-  }
-  ta.focus();
-  ta.setSelectionRange(h[0], h[1]);
-  const before = ta.value.slice(0, h[0]).split('\n').length - 1;
-  const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18.6;
-  ta.scrollTop = Math.max(0, before * lh - ta.clientHeight / 2);
-  edGutter();
-  $('#edFPos').textContent = `第 ${EDF.at + 1}/${EDF.hits.length} 处`;
-  $('#edPos').textContent = `第 ${before + 1} 行`;
-}
-
-$('#edFq').oninput = () => edFindScan(false);
-$('#edFq').onkeydown = (e) => {
-  if (e.key !== 'Enter') return;
-  e.preventDefault();
-  if (!EDF.hits.length) edFindScan(true);
-  else edFindStep(e.shiftKey ? -1 : 1);
-};
-$('#edFn').onclick = () => edFindStep(1);
-$('#edFp').onclick = () => edFindStep(-1);
 
 /* ---------- 查找与替换弹层（第七十一批，用户点单「ctrl+f 弹框 + 批量替换」） ----------
    Ctrl+F 弹出（只在编辑器那一屏接管；别的页面照旧走浏览器自己的查找）。三种能力：
-   ① 文内计数与跳转（与上面 .edfind 那条文内查找同一套下标口径：都算在 t.text 上，两种内核通吃）；
+   ① 文内计数与跳转（下标口径都算在 t.text 上，两种内核通吃）；
    ② 文内「替换此处 / 全部替换」——只改编辑框里的正文：CM 走一次 dispatch（Ctrl+Z 一步整批退回），
       旧文本框改 value 后补发一次 input 事件，让既有的 oninput 把 dirty/行号/计数全部走一遍；
       落盘仍然走 Ctrl+S，跟手改没有两样，不给批量替换开后门；
@@ -10918,7 +10853,7 @@ $('#edFp').onclick = () => edFindStep(-1);
 const EDR = { hits: [], at: -1, bat: null, batSeq: 0, busy: false, arm: 0 };
 let edRepTimer = 0;
 
-/** 这一刻是 CM6 内核在当前页签上吗（与 edFindStep/edJumpLine 同一个判法）。 */
+/** 这一刻是 CM6 内核在当前页签上吗（与 edJumpLine 同一个判法）。 */
 function edRepKernelOn(t) {
   const v = EDCM.view;
   return v && EDCM.tab === t.path && !$('#edCm').hidden;
@@ -11065,7 +11000,7 @@ function edRepStep(step) {
     const from = Math.min(Math.max(0, h[0]), doc.length), to = Math.min(Math.max(from, h[1]), doc.length);
     v.dispatch({ selection: { anchor: from, head: to }, effects: AHCM.EditorView.scrollIntoView(from, { y: 'center' }) });
     v.focus();
-    $('#edPos').textContent = `第 ${doc.lineAt(from).number} 行`;
+    $('#edPos').textContent = `${doc.lineAt(from).number} 行`;
     return;
   }
   const ta = $('#edText');
@@ -11075,7 +11010,7 @@ function edRepStep(step) {
   const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18.6;
   ta.scrollTop = Math.max(0, before * lh - ta.clientHeight / 2);
   edGutter();
-  $('#edPos').textContent = `第 ${before + 1} 行`;
+  $('#edPos').textContent = `${before + 1} 行`;
 }
 
 /** 把 ranges 里那些下标段一次性换掉。只动编辑框：CM 一次 dispatch（Ctrl+Z 一步全退），
@@ -11885,14 +11820,15 @@ function edLensClick(key, x, y) {
     const n = edChangedLines(t.orig, t.text);
     const d = $('#edDirty');
     d.className = 'pill' + (n ? ' write' : ' readonly');
-    d.textContent = n ? `已改 ${n} 行` : '未改动';
+    d.textContent = `✎${n}`;
+    d.title = (n ? `已改 ${n} 行` : '未改动')
+      + '——✎ 后面是已经改动的行数（改了几行是按行比对出来的：两边都先统一成同一种行尾再逐行比，所以 CRLF 文件的行尾本身不算改动，不是字符级差异）';
     $('#edSave').disabled = n === 0 || !t.meta.editable || t.saving;
-    edFindScan(false);
   };
   ta.onscroll = () => { $('#edGut').scrollTop = ta.scrollTop; };
   ta.onclick = ta.onkeyup = () => {
     const cur = ta.value.slice(0, ta.selectionStart).split('\n');
-    $('#edPos').textContent = `第 ${cur.length} 行 · 第 ${cur[cur.length - 1].length + 1} 列`;
+    $('#edPos').textContent = `行${cur.length} 列${cur[cur.length - 1].length + 1}`;
   };
   // Tab 在编辑框里默认会跑出去切焦点，这里改成缩进两个空格（Shift+Tab 反缩进）
   ta.onkeydown = (e) => {
@@ -11993,8 +11929,7 @@ async function edSave(saveAsPath) {
       EDLENS.key = '';
       if (ED.active === nt.path) {
         edPaint();
-        edSetSt(`已另存为 ${targetPath}`
-          + (nt.text !== sentText ? '；保存后的新输入尚未保存' : ''), nt.text !== sentText ? 'write' : 'free');
+        edSetSt('', '');
       } else {
         edPaintTabs();   // 保存期间切走了：源页已替换成目标页，页签条也要立刻跟上
       }
@@ -12008,12 +11943,7 @@ async function edSave(saveAsPath) {
     t.meta.eol = r.eol || t.meta.eol;
     t.meta.size = r.size == null ? (r.bytes || 0) : r.size;
     t.note = r.note || '';
-    if (active) {
-      const changed = t.text !== sentText;
-      edSetSt(`已保存 · ${r.bytes} 字节 · ${r.charset}${r.bom ? '+BOM' : ''} · 行尾 ${r.eol}`
-        + (r.backup ? ' · 原样备份：' + r.backup : '')
-        + (changed ? '；之后的修改尚未保存' : ''), changed ? 'write' : 'free');
-    }
+    if (active) edSetSt('', '');   // 保存成功不再占底栏一行说明（改动状态由 ✎n 与保存钮颜色表达）
     EDLENS.key = '';   // 正文刚变过：行尾徽标的计数要按新的这一份重新数（后端那边也已作废）
     edChgLoad(t, true);   // 盘上这一份刚变过：未提交改动的底色按新盘重问（保存正是「过时→校准」的节点）
     if (active) edPaint();
@@ -13372,11 +13302,11 @@ function resPaintDock() {
     s.hidden = !(inEd && resTaskId);
     g.hidden = !(inEd && resTaskId);
     if (!s.hidden) {
-      s.textContent = '这一轮 · ' + label;
+      s.textContent = label;
       s.className = cls;
-      s.title = '从「带着这段代码发任务」发出去的那一条（' + resTaskId + '）：' + label;
+      s.title = '这一轮：' + label + ' —— 从「带着这段代码发任务」发出去的那一条（' + resTaskId + '）';
       g.disabled = !done;
-      g.textContent = txt;
+      g.setAttribute('aria-label', txt);
       g.title = tip;
     }
   }
@@ -13652,12 +13582,16 @@ function edResSessPaint() {
   const sid = selSession || (sessDetail && sessDetail.id) || '';
   const b = $('#edResById');
   if (!b) return;
+  // 没关联会话时按钮也收起来（禁用态本来就点不动），把这一行的宽度让给编码/游标/保存结果
   b.disabled = !sid;
+  b.hidden = !sid;
   b.title = sid ? `定位会话 ${sid}：点开看它的轮次与每一轮结果`
     : '编辑器现在没有关联会话：先在左边选一条会话，再点这里';
   const s = $('#edResSess');
   if (s) {
-    s.textContent = sid || '未关联会话';
+    // 没关联会话时整枚药丸不占位（灰按钮 + 悬停 title 已说清），把宽度让给编码/游标/保存结果
+    s.hidden = !sid;
+    s.textContent = sid || '';
     s.title = sid ? '这个按钮定位的会话号：' + sid : '编辑器现在没有关联会话';
   }
 }
@@ -15867,8 +15801,8 @@ function taskRowHtml(t, kids, splitFlat, cls) {
     + (kids.length ? `；这一问名下的 ${kids.length} 个分段一起删` : '（赛马的话并行那几轮一起删）')
     + '。工作区里它已经改过的代码不会被回滚。还没跑完的会先被取消。';
   return `
-    <div class="taskrow ${cls} ${t.id === selId ? 'sel' : ''}" data-id="${t.id}">
-      <div class="t">${esc(t.prompt).slice(0, 72)}</div>
+    <div class="taskrow ${cls} ${t.id === selId ? 'sel' : ''}" data-id="${t.id}" data-st="${esc(t.state)}">
+      <div class="t" title="${esc(t.prompt)}">${esc(t.prompt)}</div>
       <div class="m">
         <span class="st ${t.state}">${ST_ZH[t.state] || t.state}</span>
         ${waitingAp(t) ? '<span class="st awaiting_approval">等待审批</span>' : ''}
