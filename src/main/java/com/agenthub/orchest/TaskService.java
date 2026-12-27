@@ -32,6 +32,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class TaskService {
     private static final Logger log = LoggerFactory.getLogger(TaskService.class);
+    /** tool_* 事件 data 落库上限（字符）：界面原始折叠只显示 4000 字，留 16KB 足够排查，再多只是重复放大。 */
+    private static final int EV_DATA_MAX = 16 * 1024;
 
     private final Config cfg;
     private final Db db;
@@ -1932,6 +1934,10 @@ public final class TaskService {
             AgentProfile gw = cfg.agents.get("gateway");
             if (gw == null) return null;
             Collector col = new Collector();
+            // 后台润色类档案（*.summarize / *.plan / *.planjudge）同一个 tag 会被反复用到：
+            // TaskArchive 是纯追加，不清掉旧目录就会无限涨（实测 summarize 一个目录几十 MB）。
+            // 这里只留最近一次，删的是平台自己的档案目录，不碰工作区。
+            wipeArchiveDir(cfg.taskArchive(archiveTag));
             TaskArchive ar = new TaskArchive(cfg.taskArchive(archiveTag), cfg.verbose);
             adapters.get(Kind.OPENAI_COMPAT).execute(new AgentAdapter.RunContext(
                 archiveTag, gw, prompt, null, true, false, col, approvals, ar, cfg.root, null, null, null,
@@ -1945,6 +1951,16 @@ public final class TaskService {
             log.warn("[{}] 免费网关后台生成失败（调用方自行退化）: {}", archiveTag, e.toString());
             return null;
         }
+    }
+
+    /** 只删平台自己的一个档案目录（空目录也删）；删不掉就跳过，绝不让清理影响主流程。 */
+    private static void wipeArchiveDir(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) return;
+        try (var s = Files.walk(dir)) {
+            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (Exception ignore) { }
+            });
+        } catch (Exception ignore) { }
     }
 
     /* ================= 平台拆解：这一问分几步、现在到第几步 =================
@@ -2875,13 +2891,20 @@ public final class TaskService {
                 // 上面已经把缓冲里的最后一段并进整轮正文了，这里直接拿它裁。
                 evText = AgentAdapter.chooseResult(text, fullTurn());
             }
-            long seq = db.appendEvent(taskId, type, evText, dataJson);
+            // tool_call/tool_result 的 data 是通道原包（可能带整个文件内容/diff，实测单条 1.5MB）。
+            // 界面的「原始」折叠最多显示 4000 字，库里留 16KB 已足够排查；再大只会在 DB、SSE、
+            // 前端 JSON.parse 三处重复放大（原来 events 表 256MB，其中 tool_result 占 200MB）。
+            String evData = dataJson;
+            if (evData != null && evData.length() > EV_DATA_MAX && type.startsWith("tool_")) {
+                evData = evData.substring(0, EV_DATA_MAX) + "…[已截断 原 " + evData.length() + " 字符]";
+            }
+            long seq = db.appendEvent(taskId, type, evText, evData);
             TaskArchive ar = archives.get(taskId);
-            if (ar != null) ar.event(type, evText, dataJson);
+            if (ar != null) ar.event(type, evText, evData);
             // 这一支只在轮次收口之后才走到：档案对象跟着那一轮一起收走了，而代收问卷的答复行偏偏是这时写的
             // （问题帧一到这一轮就结束，用户往往几十秒后才点）。以前这种行只进库，事后翻 events.jsonl
             // 看不到用户答了什么——档案缺一段比界面多一行更难查，所以就地补一行，写完立刻关句柄。
-            else TaskArchive.lateEvent(cfg.taskArchive(taskId), cfg.verbose, type, evText, dataJson);
+            else TaskArchive.lateEvent(cfg.taskArchive(taskId), cfg.verbose, type, evText, evData);
             // 外部 Agent 的问卷只可能从这一条路进来（帧里 rawInput.questions[]）。
             // 收到就另起一条虚拟线程去逐题代收——绝不能在本线程等用户：那是 ACP 的读帧线程，
             // 一卡住整条流都不再被读，后面正文与收尾帧全丢，界面会停在「执行中」不动。

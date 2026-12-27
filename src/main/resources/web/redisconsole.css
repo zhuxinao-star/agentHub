@@ -64,6 +64,29 @@
 #v-redis .rd-db-n { font-family: var(--mono); }
 #v-redis .rd-db-c { margin-left: auto; color: var(--muted); font-size: 11px; }
 
+/* 数据源树：一个数据源一张卡（与 SQL 台左栏同一形态）；当前连着的那张蓝底，展开的卡片下面才是分区 */
+#v-redis .rd-ds { border: 1px solid transparent; border-radius: 7px; margin-bottom: 3px; }
+#v-redis .rd-ds.on { background: var(--sel); border-color: var(--acc); }
+#v-redis .rd-ds-h {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none;
+  border-radius: 7px;
+}
+#v-redis .rd-ds-h:hover { background: var(--hover); }
+#v-redis .rd-ds.on .rd-ds-h:hover { background: transparent; }
+#v-redis .rd-ds-caret { flex: none; width: 13px; color: var(--muted); font-size: 11px; }
+#v-redis .rd-ds-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600; font-size: 12.5px;
+}
+#v-redis .rd-ds-type {
+  flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; padding: 0 6px; border-radius: 999px;
+  background: var(--chip); color: var(--fg2); border: 1px solid var(--line);
+  font-family: var(--mono);
+}
+#v-redis .rd-ds-dbs { padding: 2px 4px 4px 14px; }
+#v-redis .rd-ds-dbs .empty { padding: 8px; font-size: 12px; }
+
 /* ---------- 中：key 列表 ---------- */
 #v-redis .rd-filter {
   display: flex; gap: 6px; align-items: center; padding: 8px 8px 4px; flex-wrap: wrap;

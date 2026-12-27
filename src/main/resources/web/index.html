@@ -275,10 +275,8 @@
           <!-- 收起/摊开这一栏（第六十四批，用户点单）：收起后轮次与详情占满整行；状态记在浏览器本地 -->
           <button id="sessSideTgl" class="ghost mini sidetgl" type="button"
             title="收起这一栏：轮次与详情占满整行，要回来再点一下">⟨ 收起</button>
-          <h2>会话<span class="hgrp"><button id="sessNew" class="primary mini"
+          <h2 title="按工作区分组，点 ▾ 收起整组；一条会话＝一段连续对话，记忆只在会话内串。只要有过对话，这个目录就会一直出现在这里（哪怕没登记成工作区）；首页「开新会话并下发」开的也是这里的一条会话。">会话<span class="hgrp"><button id="sessNew" class="primary mini"
             title="在当前选中的工作区下再开一个空白会话（各家 Agent 的「新建对话」）">+ 新会话</button></span></h2>
-          <div class="hint">按<b>工作区</b>分组，点 ▾ 收起整组；一条会话＝一段连续对话，记忆只在会话内串。
-            <span class="muted" title="只要有过对话，这个目录就会一直出现在这里（哪怕没登记成工作区）。首页「开新会话并下发」开的也是这里的一条会话，下发完直接落到这里。">首页下发的也是这里的一条 · 悬停看细节</span></div>
           <!-- 两个视图（第六十四批补③改，用户点单）：跟右侧「记忆／文件」一个交互——点谁显示谁。
                「会话」＝正常的工作区分组列表；「已隐藏」＝点过「藏」的工作区名单，就地恢复显示，
                不用再绕「工作区」页。同一块区域两份内容，切过去那边自动收起来。 -->
@@ -313,6 +311,7 @@
                  data-prose=hover 见 app.js 的 modelHintWrite；按钮不挂在这里，挂到下面那排（data-mdbtn 认领）。 -->
             <div class="hint" id="sModelHint" data-prose="hover" data-prose-on="#sModel" hidden></div>
             <div class="row sessbtns" data-mdbtn="sModelHint">
+              <button id="sExport" class="ghost mini" title="把这条会话（全部轮次的问答 + 会话摘要等工作记忆）导成一份 Markdown，由浏览器下载到你选的位置；平台不落盘、不写进工程目录。发给别人前看一眼：里面带着你的指令原文和路径">导出</button>
               <button id="sRen" class="ghost mini" title="改这条会话的显示名字">改名</button>
               <button id="sDel" class="ghost mini" title="删除这条会话和它的全部对话记录。点开后会先预演：它跑出来的任务有几条、磁盘档案占多大，你再决定只删记录，还是连同磁盘上的文件一起删（默认只删记录）。你工作区里的工程目录任何时候都不会被动到">删除会话</button>
               <button id="sResById" class="ghost mini" title="弹一扇可拖可拽的小窗，按会话号/任务号看每一轮的结论（就是编辑页「带代码发任务」左下角那扇窗，这里已经填好当前这条会话号）。不改动任何东西，只读库">按会话号看结果</button>
@@ -489,7 +488,7 @@
       <!-- 「轮次」是界面对一次下发的叫法；磁盘与接口里它仍叫任务（t-xxxxxxxx），运行档案按任务号存 -->
       <div class="split3">
         <div class="card tasks">
-          <h2>轮次 <span class="muted small">（一次下发＝一轮；运行档案仍按任务号存，号在这一轮的行里）</span>
+          <h2 title="一次下发＝一轮；运行档案仍按任务号存，号在这一轮的行里">轮次
             <span class="hgrp">
               <button id="purgeBtn" class="ghost mini" title="只删已经结束的（成功/失败/已取消）轮次，连同它们的事件、指标、审批与运行档案目录；执行中与待审批的一条都不碰。工作区里 Agent 已写下的代码不会被回滚。">清理已结束</button>
               <button id="refresh" class="ghost mini" title="立刻重新拉一次轮次列表与服务状态（界面每 3 秒也会自动刷新）">刷新</button>
@@ -1259,7 +1258,7 @@
 
 <!-- 添加工作区 -->
 <div id="wsModal" class="modal" hidden>  <div class="modal-box narrow">
-    <div class="modal-head"><b>添加工作区</b><span class="muted">只是登记一个路径，不会改动任何文件</span><button id="wsClose" class="ghost">关闭</button></div>
+    <div class="modal-head"><b>添加工作区</b><span class="muted" title="目录不存在就先建目录；默认只登记路径、不改动任何文件，选了签出才会往目录里写代码">登记一个已有目录，或建新目录并签出</span><button id="wsClose" class="ghost">关闭</button></div>
     <div class="modal-body">
       <label for="wsName">名字</label>
       <input id="wsName" type="text" placeholder="例：回访平台后端" title="留空则用目录名">
@@ -1270,11 +1269,28 @@
       </div>
       <label for="wsNote">备注（可选）</label>
       <input id="wsNote" type="text" placeholder="例：主分支 dev，改完要跑 mvn test">
+      <label for="wsCo">从版本库签出到这个目录（可选）</label>
+      <select id="wsCo" title="目录不存在时平台会先建目录。选了 Git 或 SVN 就按下面填的地址签出进去，签完自动登记成工作区；只走免交互——需要输密码的仓库请先在终端里签出过一次让凭证缓存下来，或者用 ssh 地址">
+        <option value="">不签出，只建目录（目录已存在就原样登记）</option>
+        <option value="git">Git：clone</option>
+        <option value="svn">SVN：checkout</option>
+      </select>
+      <div id="wsCoBox" hidden>
+        <label for="wsUrl">版本库地址</label>
+        <input id="wsUrl" type="text" placeholder="例：http://svn.company.cn/svn/proj/trunk 或 git@github.com:org/repo.git">
+        <div class="row">
+          <span class="grow"><label for="wsBranch" id="wsBranchLbl">分支 / 标签（可空）</label>
+            <input id="wsBranch" type="text" placeholder="例：dev"></span>
+          <span class="grow" id="wsDepthBox"><label for="wsDepth">浅克隆深度（可空）</label>
+            <input id="wsDepth" type="text" placeholder="例：1＝只要最新一版" title="只对 Git 生效：填 1 就只拉最新一次提交，大仓库快很多；留空＝完整历史"></span>
+        </div>
+      </div>
       <div class="hint" id="wsCheck">填好路径后会立刻做一次体检（是否 git 仓库 / 分支 / 有无未提交改动）。</div>
+      <pre id="wsCoOut" class="igpre" hidden></pre>
       <div id="wsErr" class="err" hidden></div>
     </div>
     <div class="modal-foot">
-      <button id="wsSave" class="primary wide" title="登记进工作区列表；同一个目录重复添加只会更新名字和备注，不会产生两条">登记工作区</button>
+      <button id="wsSave" class="primary wide" title="目录不存在就先建，再登记进工作区列表；同一个目录重复添加只会更新名字和备注，不会产生两条。选了签出就先签出、成功后再登记">登记工作区</button>
     </div>
   </div>
 </div>

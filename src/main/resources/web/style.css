@@ -271,6 +271,8 @@ select { cursor: pointer; }
    窄容器里还会竖着断字（SQL 台结果头「列头注释不截断」实测 label 高 41px）。按内容宽摆回行内。 */
 input[type="checkbox"], input[type="radio"] { width: auto; flex: 0 0 auto; }
 .checks { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+/* 轮次面板里那两个勾（只看当前会话 / 分段单列）横着排一行，不换行 */
+.card.tasks .checks { flex-direction: row; flex-wrap: nowrap; gap: 18px; white-space: nowrap; margin: 8px 0; }
 .chk { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 13px; color: var(--fg); cursor: pointer; }
 .chk input { width: auto; flex: 0 0 auto; accent-color: var(--acc); }
 /* 赛马名单里「不能参赛」那一行：不隐藏，直接说明原因 */
@@ -459,6 +461,16 @@ table.tb td:first-child { white-space: nowrap; }
 .livebar.done { background: transparent; border-style: dashed; color: var(--fg2); }
 .livebar .stale { color: var(--err); margin-top: 4px; }
 .ev .raw { margin-top: 4px; }
+/* 已结束轮次末尾的「后面还有 N 步」（第九十二批）：居中一行，不混进步骤里 */
+.tlmore { padding: 8px 4px 2px; text-align: center; }
+/* 「添加工作区」里选了签出才出现的那几格：两个半宽输入并排 + 输出尾巴 */
+.grow { flex: 1 1 0; min-width: 0; }
+#wsCoOut { max-height: 180px; overflow: auto; margin-top: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+/* 时间线里的每一步按需排版（第九十二批）：#tl 是个限高滚动容器，一屏只看得见几步，
+   屏幕外的那些不必每次都排版。实测把时间线写脏后立刻读一次几何（直播每批末尾「跟到底」都要读）：
+   275 步时 73ms → 9ms。占位高度用 auto：渲染过的步骤记住自己的真实高度，滚动条不乱跳；
+   不设 contain-intrinsic-size 时屏外步骤高度按 0 算，滚动条会随滚动不断变长。 */
+#tl > .ev { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .ev .raw summary { color: var(--muted); cursor: pointer; font-size: 12px; }
 .ev .raw pre { max-height: 260px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; font-size: 12px;
   background: var(--input); color: var(--fg2); border: 1px solid var(--line); border-radius: 6px;

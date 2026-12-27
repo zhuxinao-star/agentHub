@@ -165,6 +165,82 @@ public final class SessionService {
         return searchRounds(db.messages(id, Integer.MAX_VALUE), keyword);
     }
 
+    /** 导出结果：正文与两个计数（界面要说清「导了几轮几条」，长会话不许悄悄截断）。 */
+    public record SessionExport(String markdown, int rounds, int messages) {}
+
+    /**
+     * 把一条会话连记忆导成一份 Markdown（W9）。
+     *
+     * <p>口径：
+     * <ul>
+     *   <li>消息<b>一条不落</b>——详情页只给最近 200 条，导出要的是能贴给别人的全量，所以这里读全会话；
+     *       分轮与搜索同一套规矩（一句用户指令开一轮，开头没有用户指令的回答归第 1 轮）；</li>
+     *   <li>平台自己追加在用户原文末尾的贴图留痕剥掉（图导不出来，留着那句话只会让人找图）；
+     *       引用块是真正发出去的文字，照留；</li>
+     *   <li>没进上下文的那几句（失败回复、分类器标签）与「部分结果」标记照实标出来——导出件里也要看得出
+     *       「这句没答上」，不能让人以为模型记住了一个没进上下文的答案；</li>
+     *   <li>记忆只带真正会注入的三层原文（全局规范 / 工作区记忆 / 会话摘要），不带技能目录与项目说明——
+     *       那两层是平台与目录的产物，不是这条会话聊出来的东西。</li>
+     * </ul>
+     * 只在内存里拼，不落盘：文件由浏览器下载到用户自己选的地方，平台不替他决定写到哪个目录
+     * （导出内容含路径与指令原文，写进工程目录等于把对话提交进版本库）。
+     */
+    public SessionExport exportMarkdown(String id) {
+        Session s = db.getSession(id);
+        if (s == null) return null;
+        List<Message> all = db.messages(id, Integer.MAX_VALUE);
+        List<List<Message>> rounds = new ArrayList<>();
+        for (Message m : all) {
+            if ("user".equals(m.role()) || rounds.isEmpty()) rounds.add(new ArrayList<>());
+            rounds.get(rounds.size() - 1).add(m);
+        }
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        java.time.format.DateTimeFormatter dt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        StringBuilder b = new StringBuilder();
+        b.append("# ").append(s.title() == null || s.title().isBlank() ? "（未命名会话）" : s.title()).append("\n\n");
+        b.append("- 会话号：`").append(s.id()).append("`\n");
+        b.append("- 工作区：").append(s.workspacePath() == null || s.workspacePath().isBlank() ? "（不绑定目录）" : s.workspacePath()).append('\n');
+        b.append("- 通道：").append(s.agentId() == null ? "（平台路由）" : s.agentId())
+            .append(s.model() == null || s.model().isBlank() ? "" : " · 模型 " + s.model()).append('\n');
+        b.append("- 创建：").append(java.time.Instant.ofEpochMilli(s.createdAt()).atZone(zone).format(dt))
+            .append(" · 最后活动：").append(java.time.Instant.ofEpochMilli(s.updatedAt()).atZone(zone).format(dt)).append('\n');
+        b.append("- 共 ").append(rounds.size()).append(" 轮 / ").append(all.size()).append(" 条消息\n\n");
+        GlobalMem g = globalMem();
+        com.agenthub.core.Models.Workspace w = s.workspacePath() == null || s.workspacePath().isBlank() ? null : db.wsByPath(s.workspacePath());
+        String wm = w == null || w.memory() == null ? "" : w.memory();
+        String sm = s.memory() == null ? "" : s.memory();
+        b.append("---\n\n## 记忆（发给 Agent 的背景，不是对话）\n\n");
+        memSection(b, "全局规范", g.chars() == 0 ? "" : g.block(), "（空）");
+        memSection(b, "工作区记忆", wm, "（空）");
+        memSection(b, "会话摘要", sm, "（空）");
+        String agent = s.agentId() == null || s.agentId().isBlank() ? "Agent" : s.agentId();
+        for (int i = 0; i < rounds.size(); i++) {
+            b.append("\n---\n\n## 第 ").append(i + 1).append(" 轮\n\n");
+            for (Message m : rounds.get(i)) {
+                String c = m.content() == null ? "" : m.content();
+                String when = java.time.Instant.ofEpochMilli(m.ts()).atZone(zone).format(dt);
+                boolean partial = "assistant".equals(m.role()) && c.contains(TaskService.PARTIAL_MARK);
+                c = c.replace(TaskService.PARTIAL_MARK, "〔以下为部分结果：这一轮没跑完，后面没有了〕");
+                if ("user".equals(m.role())) c = IMAGE_MARK_SUFFIX.matcher(c).replaceFirst("");
+                b.append("### ").append("user".equals(m.role()) ? "我" : agent)
+                    .append(" · ").append(when);
+                if (m.taskId() != null && !m.taskId().isBlank()) b.append(" · 任务 `").append(m.taskId()).append('`');
+                if (!m.ctx() && !"user".equals(m.role())) b.append(" · 〔未入上下文〕");
+                b.append("\n\n").append(c.strip()).append("\n\n");
+                if (!m.ctx() && !"user".equals(m.role()))
+                    b.append("> 这一句没有喂给下一轮（失败回复或没通过回包体检），在这里留作记录。\n\n");
+                if (partial) b.append("> 这条回复只拿到一部分就被收掉了（取消、超时或通道中断），不是完整答复。\n\n");
+            }
+        }
+        return new SessionExport(b.toString(), rounds.size(), all.size());
+    }
+
+    private static void memSection(StringBuilder b, String name, String text, String empty) {
+        b.append("### ").append(name).append("\n\n");
+        b.append(text == null || text.isBlank() ? empty + "\n" : text.strip() + "\n").append('\n');
+    }
+
+
     /**
      * 侧栏的会话列表。
      * 路径空白＝跨工作区列最近 200 条（200 是 Db 那条 SQL 的窗口上限，不是「总共只有这些会话」）；

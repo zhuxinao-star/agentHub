@@ -474,10 +474,10 @@ public final class FsSearch {
      *  单个文件的新建/删除只作废罩得住它那一条（{@link #invalidateFile}），
      *  所以这里放宽到 30 秒，只是兜住「别的工具在后台改了目录」这种情况。 */
     public static final long WALK_TTL_MS = 30_000L;
-    private static final int WALK_CACHE_MAX = 16;
-    /** 正文缓存按字符算的上限（一个字符两字节，32M ≈ 64 MB），超了按最久没用的丢。 */
-    private static final long TEXT_CACHE_MAX_CHARS = 32L << 20;
-    private static final int TEXT_CACHE_MAX_FILES = 40_000;
+    private static final int WALK_CACHE_MAX = 6;
+    /** 正文缓存按字符算的上限（一个字符两字节，16M ≈ 32 MB；原来 32M 连同小写副本最多占 128MB 堆），超了按最久没用的丢。 */
+    private static final long TEXT_CACHE_MAX_CHARS = 16L << 20;
+    private static final int TEXT_CACHE_MAX_FILES = 20_000;
 
     private record WalkCached(Walked w, long at) {}
 
@@ -1746,7 +1746,7 @@ public final class FsSearch {
      *  {@link #invalidateFile} 按工作区根作废（见那一段）。 */
     public static final long LENS_TTL_MS = 120_000L;
     /** 缓存最多留几份，超了按最早写进去的丢。 */
-    public static final int LENS_CACHE_MAX = 24;
+    public static final int LENS_CACHE_MAX = 8;
 
     /** 统计结果缓存：键里带着「这一页的声明清单 + 文件修改时间」，所以文件一变就自然不命中。 */
     private static final Map<String, LensCached> LENS_CACHE = new java.util.concurrent.ConcurrentHashMap<>();

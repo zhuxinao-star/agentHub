@@ -227,6 +227,7 @@ async function connDel(id, name) {
 /* ==================== 操作台 ==================== */
 const st = {
   built: false, conns: [], connId: null, dbs: 16, keyspace: {},
+  openConn: null,            // 左栏展开着的那一个数据源（同一时刻只展开一个；展开才读它的分区）
   db: 0, match: "*", cursor: "0", keys: [], selected: null,
   detail: null, hex: false, seq: 0, loadSeq: 0,
 };
@@ -254,9 +255,7 @@ function shellHtml() {
   return `
   <div class="rd-page">
     <div class="rd-top">
-      <label class="rd-lb">连接
-        <select id="rdConn"></select>
-      </label>
+      <select id="rdConn" hidden></select>
       <span id="rdConnInfo" class="muted small"></span>
       <span class="rd-sp"></span>
       <button id="rdCheck" class="ghost mini" title="真的 PING 一次，再报版本与库数量">连接体检</button>
@@ -265,7 +264,7 @@ function shellHtml() {
     </div>
     <div class="rd-body">
       <aside class="rd-pane rd-dbspane">
-        <div class="rd-pane-h">数据库 <span id="rdDbHint" class="muted small"></span></div>
+        <div class="rd-pane-h">数据源 <span id="rdDbHint" class="muted small"></span></div>
         <div id="rdDbTree" class="rd-dbtree"><div class="empty">…</div></div>
       </aside>
       <section class="rd-pane rd-listpane">
@@ -342,10 +341,69 @@ async function boot() {
   if (!st.conns.some(c => Number(c.id) === Number(id))) id = Number(st.conns[0].id);
   st.connId = Number(id);
   sel.value = String(st.connId);
+  st.openConn = st.connId;
   const c = st.conns.find(x => Number(x.id) === st.connId);
   if (prefs.connId === st.connId && prefs.db != null) st.db = Number(prefs.db);
   else st.db = Number(c && c.db_index) || 0;
+  drawConnTree();
   await loadDbs(true);
+}
+
+/* 左栏＝数据源树（与 SQL 台左边同一形态）：一个数据源一张卡，点卡片头＝选中它并展开它下面的分区（db0…dbN）；
+   再点一次收起。库列表只对展开着的那一个读（读库要连一次实例），别的卡片只显示名字与地址。
+   选中哪个数据源（当前中间与右边在看的）用蓝底标出，当前库在分区里再标一次。 */
+function drawConnTree() {
+  const box = $("#rdDbTree");
+  if (!box) return;
+  if (!st.conns.length) { box.innerHTML = `<div class="empty">没有连接</div>`; return; }
+  const loaded = Number(st.openConn) === Number(st.connId);
+  box.innerHTML = st.conns.map(c => {
+    const id = Number(c.id);
+    const on = id === Number(st.connId);
+    const open = id === Number(st.openConn);
+    const dbs = open && loaded
+      ? `<div class="rd-ds-dbs">${Array.from({ length: st.dbs }, (_, i) => {
+          const n = st.keyspace["db" + i];
+          return `<button class="rd-db${i === st.db ? " on" : ""}" data-db="${i}" title="db${i}${n == null ? "" : "：" + n + " 个键"}">
+            <span class="rd-db-n">db${i}</span><span class="rd-db-c">${n == null ? "" : n}</span></button>`;
+        }).join("")}</div>`
+      : (open ? `<div class="rd-ds-dbs"><div class="empty">读库列表…</div></div>` : "");
+    return `<div class="rd-ds${on ? " on" : ""}">
+      <div class="rd-ds-h" data-conn="${id}" title="点一下：连这一家并展开它的分区（db0…dbN）；再点收起。${esc(c.host)}:${esc(c.port)}">
+        <span class="rd-ds-caret">${open ? "▾" : "▸"}</span>
+        <span class="rd-ds-name">${esc(c.name)}</span>
+        <span class="rd-ds-type">${esc(c.host)}</span>
+      </div>${dbs}</div>`;
+  }).join("");
+  $$(".rd-ds-h", box).forEach(h => h.onclick = () => {
+    const id = Number(h.dataset.conn);
+    if (id === Number(st.connId) && id === Number(st.openConn)) { st.openConn = null; drawConnTree(); return; }   // 再点收起，不换连接
+    pickConn(id);
+  });
+  $$("[data-db]", box).forEach(b => b.onclick = () => {
+    st.db = Number(b.dataset.db);
+    savePrefs();
+    drawConnTree();
+    scan(true);
+  });
+}
+
+/** 换到另一个数据源：回到它登记的默认库，分区展开，key 列表与右边详情清空再读。 */
+function pickConn(id) {
+  const c = st.conns.find(x => Number(x.id) === Number(id));
+  if (!c) return;
+  st.connId = Number(id);
+  st.openConn = st.connId;
+  st.keyspace = {};
+  st.keys = []; st.cursor = "0"; st.selected = null; st.detail = null;
+  renderDetailIdle();
+  $("#rdKeyList").innerHTML = `<div class="empty">读 key…</div>`;
+  $("#rdKeyCount").textContent = ""; $("#rdScanStat").textContent = "";
+  const prefs = loadPrefs();
+  st.db = Number(prefs.connId) === st.connId && prefs.db != null ? Number(prefs.db) : (Number(c.db_index) || 0);
+  savePrefs();
+  drawConnTree();
+  loadDbs(true);
 }
 
 async function pageCheck() {
@@ -359,38 +417,26 @@ async function pageCheck() {
 async function loadDbs(scanAfter) {
   if (!st.connId) return;
   const my = ++st.seq;
-  $("#rdDbTree").innerHTML = `<div class="empty">读库列表…</div>`;
-  const r = await api(`/api/redis/dbs?connId=${st.connId}`);
-  if (my !== st.seq) return;
+  const conn = st.connId;
+  drawConnTree();                                  // 先画出「读库列表…」那一张卡
+  const r = await api(`/api/redis/dbs?connId=${conn}`);
+  if (my !== st.seq || conn !== st.connId) return; // 期间换了数据源：这份回包不是现在这一家的
   if (!r || r.ok === false) {
-    $("#rdDbTree").innerHTML = `<div class="box err">${esc((r && r.error) || "库列表没读到")}</div>`;
+    $("#rdConnInfo").textContent = "";
+    const box = $("#rdDbTree");
+    const err = box.querySelector(".rd-ds-dbs");
+    if (err) err.innerHTML = `<div class="box err">${esc((r && r.error) || "库列表没读到")}</div>`;
     detailMsg((r && r.error) || "库列表没读到", true);
     return;
   }
   st.dbs = Number(r.databases) || 16;
   st.keyspace = r.keyspace || {};
   if (st.db >= st.dbs) st.db = 0;
-  $("#rdConnInfo").textContent = `${st.dbs} 个库`;
-  drawDbTree();
+  const cur = st.conns.find(x => Number(x.id) === Number(conn));
+  $("#rdConnInfo").textContent = `${cur ? cur.name : "当前连接"} · ${st.dbs} 个库`;
+  $("#rdDbHint").textContent = `${st.conns.length} 个连接`;
+  drawConnTree();
   if (scanAfter) scan(true);
-}
-
-function drawDbTree() {
-  const box = $("#rdDbTree");
-  if (!box) return;
-  const rows = [];
-  for (let i = 0; i < st.dbs; i++) {
-    const n = st.keyspace["db" + i];
-    rows.push(`<button class="rd-db${i === st.db ? " on" : ""}" data-db="${i}" title="db${i}${n == null ? "" : "：" + n + " 个键"}">
-      <span class="rd-db-n">db${i}</span><span class="rd-db-c">${n == null ? "" : n}</span></button>`);
-  }
-  box.innerHTML = rows.join("");
-  $$("[data-db]", box).forEach(b => b.onclick = () => {
-    st.db = Number(b.dataset.db);
-    savePrefs();
-    drawDbTree();
-    scan(true);
-  });
 }
 
 /* ---------- 扫 key ---------- */

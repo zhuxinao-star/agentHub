@@ -17,6 +17,19 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public Object any(Exception e) {
+        String cn = e.getClass().getName();
+        String msg = String.valueOf(e.getMessage());
+        // 两类不是真异常，别按 ERROR 打整段堆栈（原来 console.log 60 万行里 2,482 次「接口未捕获异常」，
+        // 1,595 次是 /props 404、约 440 次是浏览器关页面的 SSE 断连，纯噪音还刷爆日志）：
+        //   ① 客户端主动断开（SSE / 长轮询关页面）；
+        //   ② 不存在的路径（/props、/favicon.ico 这类浏览器自动请求）。
+        boolean gone = cn.contains("AsyncRequestNotUsable") || cn.contains("ClientAbort")
+            || msg.contains("Broken pipe") || msg.contains("Connection reset") || msg.contains("ServletOutputStream");
+        boolean notFound = cn.contains("NoHandlerFound") || cn.contains("NoResourceFound");
+        if (gone || notFound) {
+            LoggerFactory.getLogger(ApiExceptionHandler.class).debug("请求已断开或路径不存在（{}）: {}", cn, msg);
+            return java.util.Map.of("ok", false, "error", notFound ? "接口不存在" : "请求已断开");
+        }
         LoggerFactory.getLogger(ApiExceptionHandler.class).error("接口未捕获异常", e);
         String why = String.valueOf(e.getMessage());
         if (why == null || why.isBlank() || "null".equals(why)) why = e.getClass().getSimpleName();

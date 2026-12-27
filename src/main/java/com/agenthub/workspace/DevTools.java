@@ -1098,7 +1098,8 @@ public final class DevTools {
     public static Map<String, Object> runOne(String ws, String cmd, long timeoutSec) {
         if (cmd == null || cmd.isBlank()) return Map.of("error", "命令不能为空");
         if (cmd.length() > 2000) return Map.of("error", "命令太长（2000 封顶）");
-        long t = timeoutSec <= 0 ? 600 : Math.min(timeoutSec, 600);
+        // 600 秒是工具箱那条的默认封顶；签出大仓库要更久，调用方点名给到 3600 也认（再大按 3600）
+        long t = timeoutSec <= 0 ? 600 : Math.min(timeoutSec, 3600);
         Path cwd = ws == null || ws.isBlank() ? null : Paths.get(ws).toAbsolutePath().normalize();
         if (cwd != null && !Files.isDirectory(cwd)) return Map.of("error", "工作区目录不存在：" + ws);
         StringBuilder out = new StringBuilder();

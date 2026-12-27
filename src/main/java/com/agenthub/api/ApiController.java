@@ -140,7 +140,7 @@ public class ApiController {
      */
     @GetMapping("/api/overview")
     Map<String, Object> overview() {
-        List<Task> all = db.listTasks(200);
+        List<Task> all = db.taskMeta(200);
         Map<String, Integer> byState = new TreeMap<>();
         for (Task t : all) byState.merge(t.state.name(), 1, Integer::sum);
         double cost = all.stream().mapToDouble(t -> t.costUsd).sum();
@@ -187,10 +187,14 @@ public class ApiController {
      *  别拿全局 limit 当会话的口径——老会话的轮次会整条掉出窗口，界面就念成「这条会话没跑过」。 */
     @GetMapping("/api/tasks")
     List<Map<String, Object>> taskList(@RequestParam(defaultValue = "50") int limit,
-                                       @RequestParam(required = false) String session) {
+                                       @RequestParam(required = false) String session,
+                                       @RequestParam(defaultValue = "0") int brief) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Task t : db.listTasks(limit, session)) {
             Map<String, Object> m = taskJson(t);
+            // brief=1：列表轮询（3 秒一次）不要 result 全文——列表行只画状态/标题/模型，
+            // 全文只有点开详情才用；去掉后 60 条列表的体积大头就没了。
+            if (brief == 1) m.remove("result");
             // 只给没结束的任务多查一次事件：跑长任务时列表里也要看得见"最新一步在干什么"，
             // 已结束的不必查（否则每条任务两次查询，列表一长就慢）。
             if (t.state == Models.TaskState.running || t.state == Models.TaskState.awaiting_approval) {
@@ -246,9 +250,18 @@ public class ApiController {
      * archive 键只在档案目录真存在时才放：没有这个键＝这一轮没档案，不是档案是空的。
      */
     @GetMapping("/api/tasks/{id}")
-    Map<String, Object> taskDetail(@PathVariable String id) throws Exception {
+    Map<String, Object> taskDetail(@PathVariable String id,
+                                   @RequestParam(defaultValue = "0") int light) throws Exception {
         Task t = db.getTask(id);
         if (t == null) return Map.of("error", "not found");
+        // light=1：只回「这一轮跑完没有」要的几个字段（前端 2.5 秒一次的收尾判定走它）。
+        // 完整详情会把 500 条事件原文一起搬出来（实测大任务一次 5~9MB），每 2.5 秒搬一次纯属浪费。
+        if (light == 1) {
+            Map<String, Object> lm = new LinkedHashMap<>();
+            lm.put("id", t.id); lm.put("sessionId", t.sessionId);
+            lm.put("state", t.state.name()); lm.put("finishedAt", t.finishedAt);
+            return lm;
+        }
         Map<String, Object> m = taskJson(t);
         m.put("eventCount", db.countEvents(id));
         List<Map<String, Object>> kids = new ArrayList<>();
@@ -280,6 +293,23 @@ public class ApiController {
             m.put("archive", Map.of("dir", ar.toString(), "files", files));
         }
         return m;
+    }
+
+    /**
+     * 时间线往后的分页（第九十二批，用户实报「越来越卡」）：回 {@code after} 之后最多 {@code limit} 条事件
+     * （上限 500，与详情那一份同一口径）。
+     *
+     * <p>为什么要它：详情只回开头 500 条，以前剩下的全靠 SSE 流按 200 条一批续推——一条 4889 事件的轮次
+     * 点开后要在接下来二十多秒里被推二十几批，每批都重画一次时间线；而这条轮次早就跑完了，
+     * 根本没有什么「直播」可看。现在已结束的轮次不再挂流，界面在时间线末尾给「后面还有 N 步」，
+     * 点一次才从这里取下一段；在跑的轮次照旧走流。
+     */
+    @GetMapping("/api/tasks/{id}/events")
+    List<AgentEvent> taskEventsAfter(@PathVariable String id,
+                                     @RequestParam(defaultValue = "0") long after,
+                                     @RequestParam(defaultValue = "500") int limit) {
+        if (db.getTask(id) == null) return List.of();
+        return db.eventsAfter(id, Math.max(0, after), Math.max(1, Math.min(500, limit)));
     }
 
     /**
@@ -1162,12 +1192,15 @@ public class ApiController {
                         cursor = e.seq();
                         em.send(SseEmitter.event().name(e.type()).data(om.writeValueAsString(e)));
                     }
-                    Task t = db.getTask(id);
-                    if (t != null && t.state.terminal() && db.eventsAfter(id, cursor, 5).isEmpty()) {
+                    // 只查 state 一列（原来每 400ms 把整行含 result 读一遍）；间隔放到 800ms，
+                    // 推送的是增量事件，慢半拍不影响体感，但 DB 查询与 SSE 线程唤醒直接减半。
+                    String st = db.taskState(id);
+                    if (st != null && Models.TaskState.valueOf(st).terminal()
+                        && db.eventsAfter(id, cursor, 5).isEmpty()) {
                         em.send(SseEmitter.event().name("done").data("{}"));
                         break;
                     }
-                    Thread.sleep(400);
+                    Thread.sleep(800);
                 }
                 em.complete();
             } catch (Exception ignore) { em.complete(); }
@@ -1349,7 +1382,8 @@ public class ApiController {
     /**
      * 集成卡片里的「执行更新」：用户点了按钮才跑，按目录里登记过的 update.cmd 执行一次并同步返回输出。
      * 请求只认 id（命令不接受前端传入）；同一家同时只允许一条；执行完立刻后台重问更新源，
-     * 界面刷新时会重新探测本机版本。超时 240 秒，输出截尾最多 2 万字。
+     * 界面刷新时会重新探测本机版本。超时按 {@link Integrations#updateTimeoutSec()}（默认 30 分钟，
+     * 几家同时点会排队、排队也算在内），输出截尾最多 2 万字。
      */
     @PostMapping("/api/integrations/update-run")
     Map<String, Object> integrationUpdateRun(@RequestBody Map<String, Object> body) {
@@ -1360,7 +1394,7 @@ public class ApiController {
                 throw new IllegalStateException("这一条没登记完整的更新命令（update.pkg 与 update.cmd 都要有），平台不猜着跑。");
             }
             Integrations.Probe p = integrations.probe(e);
-            Map<String, Object> r = integrations.runUpdate(e, p, 240);
+            Map<String, Object> r = integrations.runUpdate(e, p, Integrations.updateTimeoutSec());
             updates.forceRefresh();
             return r;
         } catch (Exception ex) {
@@ -4676,6 +4710,67 @@ public class ApiController {
         return m;
     }
 
+    /**
+     * 新建目录（第九十四批，「添加工作区」时顺手建）：只建目录、不写任何文件。
+     * 过同一套写围栏（平台配置目录、密钥名、.git 一条都不减）；路径必须是绝对的、不能是盘符根；
+     * 已经是目录就什么都不做（幂等），是文件就拒绝。
+     */
+    @PostMapping("/api/fs/mkdir")
+    Map<String, Object> fsMkdir(@RequestBody Map<String, Object> body) {
+        String raw = strOrNull(body.get("path"));
+        if (raw == null || raw.isBlank()) return Map.of("error", "path 不能为空");
+        Path p = Path.of(raw.trim()).toAbsolutePath().normalize();
+        if (p.getParent() == null) return Map.of("error", "不能是盘符根目录：" + p);
+        try {
+            String why = FsBrowser.refuseAbs(p, readFences(), false);
+            if (why != null) return Map.of("error", why);
+            if (Files.exists(p) && !Files.isDirectory(p)) return Map.of("error", "这个路径已经是一个文件，不是目录：" + p);
+            Files.createDirectories(p);
+        } catch (Exception e) { return Map.of("error", "目录建不出来：" + e.getMessage()); }
+        log.info("界面新建目录 {}", p);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", true); m.put("path", p.toString());
+        return m;
+    }
+
+    /**
+     * 把 Git / SVN 签出到一个目录（第九十四批）：异步起任务、立刻回任务号，界面轮询 {@code /api/vcs/clone/{id}}。
+     * （{@code /api/vcs/checkout} 这个名字早被「切分支」占了，所以这里叫 clone：git clone / svn checkout 都是它。）
+     * 命令形状与输入白名单只有 {@link com.agenthub.workspace.Checkout} 一处；这里只负责围栏与转交。
+     */
+    @PostMapping("/api/vcs/clone")
+    Map<String, Object> vcsClone(@RequestBody Map<String, Object> body) {
+        String raw = strOrNull(body.get("dir"));
+        if (raw == null || raw.isBlank()) return Map.of("error", "dir 不能为空");
+        Path p;
+        try { p = Path.of(raw.trim()).toAbsolutePath().normalize(); }
+        catch (Exception e) { return Map.of("error", "目录路径不合法：" + raw); }
+        if (p.getParent() == null) return Map.of("error", "不能是盘符根目录：" + p);
+        try {
+            String why = FsBrowser.refuseAbs(p, readFences(), false);
+            if (why != null) return Map.of("error", why);
+        } catch (Exception e) { return Map.of("error", "这个目录路径过不了围栏检查：" + e.getMessage()); }
+        int depth = 0;
+        try { depth = body.get("depth") == null || String.valueOf(body.get("depth")).isBlank() ? 0
+            : Integer.parseInt(String.valueOf(body.get("depth")).trim()); }
+        catch (NumberFormatException ignore) { return Map.of("error", "浅克隆深度要填一个正整数（留空＝完整克隆）"); }
+        try {
+            return com.agenthub.workspace.Checkout.start(strOrNull(body.get("kind")), p,
+                strOrNull(body.get("url")), strOrNull(body.get("branch")), strOrNull(body.get("revision")), depth);
+        } catch (com.agenthub.workspace.Checkout.Refused e) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("error", e.getMessage()); m.put("state", "refused");
+            return m;
+        }
+    }
+
+    /** 签出任务的状态（running / ok / failed）与输出尾巴。任务号不认识回 error，不回 404。 */
+    @GetMapping("/api/vcs/clone/{id}")
+    Map<String, Object> vcsCloneGet(@PathVariable String id) {
+        Map<String, Object> m = com.agenthub.workspace.Checkout.get(id);
+        return m == null ? Map.of("error", "没有这个签出任务（平台重启过，或任务号不对）") : m;
+    }
+
     /** 删工作区的预演：这个目录下跑出来的任务与档案清单（工作区自己的工程目录不在里面，也删不到）。 */
     @GetMapping("/api/workspaces/{id}/purge-preview")
     Map<String, Object> workspacePurgePreview(@PathVariable long id) {
@@ -5201,6 +5296,29 @@ public class ApiController {
         out.put("totalMatches", r.totalMatches());
         out.put("truncated", r.truncated());
         out.put("rounds", rounds);
+        return out;
+    }
+
+    /** 会话导出成 Markdown（W9）：正文回在 JSON 里由浏览器下载，平台不落盘、不替用户选目录。
+     *  文件名里的会话标题只留字母数字与汉字，其余一律换成下划线——标题是用户随手的输入，
+     *  不能让它带着路径分隔符或控制字符进下载文件名。 */
+    @GetMapping("/api/sessions/{id}/export")
+    Map<String, Object> sessionExport(@PathVariable String id) {
+        Models.Session s = sessions.get(id);
+        if (s == null) return Map.of("error", "会话不存在: " + id);
+        SessionService.SessionExport e = sessions.exportMarkdown(id);
+        String title = s.title() == null ? "" : s.title();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < title.length() && i < 40; i++) {
+            char c = title.charAt(i);
+            sb.append(Character.isLetterOrDigit(c) ? c : '_');
+        }
+        String name = sb.toString().replaceAll("_+", "_").replaceAll("^_|_$", "");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("markdown", e.markdown());
+        out.put("rounds", e.rounds());
+        out.put("messages", e.messages());
+        out.put("filename", (name.isEmpty() ? "会话" : name) + "-" + id + ".md");
         return out;
     }
 

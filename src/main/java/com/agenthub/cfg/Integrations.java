@@ -30,10 +30,27 @@ public final class Integrations {
     private static final Logger log = LoggerFactory.getLogger(Integrations.class);
     private static final String RESOURCE = "/catalog/integrations.yaml";
     private static final int PROBE_TIMEOUT_SEC = 8;
-    private static final int UPDATE_TIMEOUT_SEC = 240;
+    /**
+     * 更新命令的上限。第九十三批从 240 秒放到 30 分钟（系统属性 {@code agenthub.updateTimeoutSec} 可改）。
+     *
+     * <p>为什么：本机日志坐实——npm 更新<b>成功</b>时也要跑 173～200 秒（12-17 claude、12-23 codex），
+     * 而 12-18 / 12-22 / 12-24 三次全是 242 秒被平台掐死、输出 0 字。被掐死的那一刻 npm 已经把旧版本
+     * 卸了、新的还没落完，这家通道当场就不能用；几条更新同时跑时抢同一个 npm 缓存与带宽，更容易越线。
+     * 对「装到一半」这条命令来说，早点收掉比多等一会儿危险得多，所以上限宁大勿小；
+     * 真卡死的命令 30 分钟后照样会被整棵进程树回收。
+     */
+    private static final int UPDATE_TIMEOUT_SEC = Integer.getInteger("agenthub.updateTimeoutSec", 1800);
+    /** 控制器与界面说明用的同一个数（只有一处口径）。 */
+    public static int updateTimeoutSec() { return UPDATE_TIMEOUT_SEC; }
     private static final long CACHE_MS = 60_000;
     /** 同一家通道同一时刻只允许一条更新命令在跑（防止连点两次 npm 互相踩文件）。 */
     private static final Set<String> UPDATING = ConcurrentHashMap.newKeySet();
+    /**
+     * 所有家的更新排一条队（公平锁）：npm 系的更新共用同一个缓存目录与出网带宽，并行跑会互相等锁、
+     * 每一条都变慢——用户实报「多个更新一起点，失败概率更大」正是这么来的。排队的请求原地等，
+     * 前一条跑完自动接着跑，不是把后来的拒掉。
+     */
+    private static final java.util.concurrent.locks.ReentrantLock UPDATE_LANE = new java.util.concurrent.locks.ReentrantLock(true);
 
     /**
      * 「怎么打开它 / 怎么登录 / 怎么验证登录成功」这三条命令。
@@ -573,7 +590,19 @@ public final class Integrations {
         long t0 = System.currentTimeMillis();
         Process proc = null;
         ProcTree tree = null;
+        boolean laneHeld = false;
         try {
+            // 排队等前一条更新让路（上限同样是整个超时）；没排上就如实说「没执行」，绝不动手
+            laneHeld = UPDATE_LANE.tryLock(Math.max(5, timeoutSec), TimeUnit.SECONDS);
+            if (!laneHeld) {
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ok", false); out.put("id", e.id()); out.put("name", e.name());
+                out.put("command", up.cmd().trim()); out.put("ms", System.currentTimeMillis() - t0);
+                out.put("output", ""); out.put("notRun", true);
+                out.put("error", "前面还有别家的更新在跑，等了 " + timeoutSec + " 秒没排上，这一条没有执行（本机文件没被动）");
+                return out;
+            }
+            long queuedMs = System.currentTimeMillis() - t0;
             String cmd = up.cmd().trim();
             boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
             List<String> argv = new ArrayList<>();
@@ -644,9 +673,23 @@ public final class Integrations {
             out.put("timedOut", !done);
             out.put("truncated", truncated);
             out.put("ms", ms);
+            out.put("queuedMs", queuedMs);
             out.put("output", output);
+            if (queuedMs > 1000) out.put("note", "前面有别的更新在跑，这一条排队等了 " + (queuedMs / 1000) + " 秒才开工");
             if (!done) out.put("error", "更新命令超时（" + timeoutSec + " 秒）已终止（退出码不可用）");
             else if (code != 0) out.put("error", "更新命令退出码 " + code + "（看下面输出末尾的原因）");
+            // 没跑成的更新要当场回答「这家现在还能不能用」：npm 系更新被中断时旧版本可能已经卸掉、
+            // 新的还没落完——这正是用户实报的「更新失败，整个通道不能用」。重探一次，找不到就明说并给补救办法。
+            if (!(done && code == 0)) {
+                try {
+                    if (!probe(e).found()) {
+                        out.put("missingAfter", true);
+                        out.put("error", String.valueOf(out.get("error"))
+                            + "。更新没跑完，这一家的命令现在找不到了（旧版本已被卸掉、新的没装上）——"
+                            + "再点一次「执行更新」通常就能装回来；装不回来就照卡片里登记的命令在终端里跑。");
+                    }
+                } catch (Exception ignore) { /* 重探本身失败不拖累更新结论 */ }
+            }
             log.info("集成中心执行更新 {}：{}（退出码 {}，{} ms，输出 {} 字）", e.id(), cmd, code, ms, output.length());
             return out;
         } catch (Exception ex) {
@@ -666,6 +709,7 @@ public final class Integrations {
             } else if (proc != null && proc.isAlive()) {
                 proc.destroyForcibly();
             }
+            if (laneHeld) UPDATE_LANE.unlock();
             UPDATING.remove(e.id());
         }
     }

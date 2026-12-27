@@ -248,7 +248,12 @@ public final class AcpAdapter implements AgentAdapter {
                 int code = -1;
                 try { code = p.waitFor(); } catch (InterruptedException e) { return; }
                 exitCode = code;
-                log.warn("[{}] ACP 子进程退出 exit={} 未决请求={} 个", ctx.taskId(), code, pending.size());
+                // 模型探测每 15 分钟挨个起一次 CLI，失败的（cursor 没登录、deveco 没装）以前每轮都刷一条 WARN，
+                // 日志累计 3 万行；探测的失败原因在 ModelCatalog 那条 warn 里已经写清，这里降成 debug。
+                if (ctx.taskId().startsWith("modelprobe-"))
+                    log.debug("[{}] ACP 子进程退出 exit={} 未决请求={} 个", ctx.taskId(), code, pending.size());
+                else
+                    log.warn("[{}] ACP 子进程退出 exit={} 未决请求={} 个", ctx.taskId(), code, pending.size());
                 String msg = "ACP 子进程已退出 exit=" + code + " stderr=" + oneLine(tailErr());
                 pending.values().forEach(f -> f.completeExceptionally(new IllegalStateException(msg)));
                 pending.clear();

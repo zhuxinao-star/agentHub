@@ -131,6 +131,8 @@ Object.keys(window.AgentHubViews || {}).forEach(k => { if (!VIEWS.includes(k)) V
 let view = 'console';
 let currentTask = null, es = null, selId = null, openTab = 'tl', liveSt = null;
 let taskSeq = 0, taskListSeq = 0;
+// 任务列表轮询自适应：没有进行中的轮次时 10 秒刷一次就够，有在跑的才保持 3 秒。
+let anyLive = false, lastTaskPollAt = 0;
 // 列表轮询的「没变就不重画」签名：数据没动就不换 innerHTML，连输入草稿/焦点/选中态都不会被打扰。
 let lastTaskListHtml = '', lastTaskCountText = '';
 let cfg = { approvalTimeoutSec: 30, verbose: true, fanoutSummary: true,
@@ -1869,9 +1871,12 @@ function igUpdateRow(e) {
       + (u.reason ? `<div class="muted small" style="flex:1 1 100%">${esc(u.reason)}</div>` : '')
       + '</div>';
     if (run) {
-      const status = busy ? '正在执行更新命令，完成后把输出显示在这里…'
-        : (run.ok ? `执行成功（退出码 0 · ${run.ms != null ? run.ms + ' ms' : '已结束'}）`
-          : `执行失败：${run.error || ('退出码 ' + (run.exitCode == null ? '未知' : run.exitCode))}`);
+      // 排队（前面有别家在更新）与「跑完这一家的命令找不到了」两句都要说在明面上：
+      // 前者解释为什么这次比平时慢，后者是用户最该马上知道的事（通道此刻不能用）。
+      const queued = run.queuedMs > 1000 ? `（排队等了 ${Math.round(run.queuedMs / 1000)} 秒）` : '';
+      const status = busy ? '正在执行更新命令，完成后把输出显示在这里…（装得慢是正常的，本机实测 npm 更新要 3 分钟上下）'
+        : (run.ok ? `执行成功（退出码 0 · ${run.ms != null ? Math.round(run.ms / 1000) + ' 秒' : '已结束'}）${queued}`
+          : `执行失败：${run.error || ('退出码 ' + (run.exitCode == null ? '未知' : run.exitCode))}${queued}`);
       html += `<div class="igline igupdrun small ${busy ? 'muted' : (run.ok ? 'ok' : 'err')}">`
         + `<b>更新结果</b>：${esc(status)}</div>`;
       if (run.output) html += `<pre class="igpre igupdout" data-mdcopy-host>${esc(run.output)}</pre>`;
@@ -1895,9 +1900,11 @@ async function igRunUpdate(id) {
   igOpenCards.add(id);
   igUpdRun[id] = { running: true, command: up.cmd, output: '', ok: false, at: Date.now() };
   renderIntegrations();
+  // 等待上限比后端那条（默认 30 分钟，排队也算在内）再宽 2 分钟：后端还在认真装的时候，
+  // 前端先放弃只会让人以为失败了——被放弃的那次其实还在跑。
   let r;
-  try { r = await jpost('/api/integrations/update-run', { id }, { timeoutMs: 300000 }); }
-  catch (err) { r = { ok: false, error: (err && err.message) || String(err) }; }
+  try { r = await jpost('/api/integrations/update-run', { id }, { timeoutMs: 1920000 }); }
+  catch (err) { r = { ok: false, error: ((err && err.message) || String(err)) + '（如果是等太久断开的：后端那条命令可能还在跑，别马上重复点）' }; }
   igUpdRun[id] = {
     running: false,
     ok: !!(r && r.ok),
@@ -1905,6 +1912,7 @@ async function igRunUpdate(id) {
     exitCode: r && r.exitCode,
     timedOut: !!(r && r.timedOut),
     ms: r && r.ms,
+    queuedMs: r && r.queuedMs,
     command: (r && r.command) || up.cmd,
     output: (r && r.output) || '',
     at: Date.now(),
@@ -4715,6 +4723,8 @@ function openWsModal(prefill) {
   $('#wsErr').hidden = true;
   $('#wsName').value = ''; $('#wsNote').value = '';
   $('#wsPath').value = prefill || tempDir || '';
+  $('#wsCo').value = ''; $('#wsUrl').value = ''; $('#wsBranch').value = ''; $('#wsDepth').value = '';
+  wsCoSync(); wsCoOut('');
   $('#wsCheck').textContent = '填好路径后会立刻做一次体检（是否 git 仓库 / 分支 / 有无未提交改动）。';
   showModal($('#wsModal'));
   if (!$('#wsPath').value) $('#wsName').focus(); else wsCheck();
@@ -4726,10 +4736,27 @@ async function wsCheck() {
   try {
     const s = await jget('/api/fs/stat?path=' + encodeURIComponent(p));
     if (s.error) { $('#wsCheck').textContent = s.error; return; }
-    $('#wsCheck').textContent = !s.exists ? '✗ 这个路径不存在或不是目录，保存会被拒绝。'
+    const co = $('#wsCo').value;
+    $('#wsCheck').textContent = !s.exists
+      ? (co ? '✓ 目录还不存在：保存时会先建目录，再把代码签出到这里。' : '✓ 目录还不存在：保存时会先把它建出来（只建空目录）。')
+      : s.entries && co ? `✗ 目录里已经有 ${s.entries} 项，不能在里面签出（平台不在有内容的目录里签出；换个新路径，或把「签出」改回「不签出」直接登记）。`
       : `✓ ${vcsPhrase(s)} · ${s.entries} 项 · 任务跑完自动生成 diff 交付物`;
   } catch (e) { $('#wsCheck').textContent = '体检失败：' + e.message; }
 }
+function wsCoSync() {
+  const co = $('#wsCo').value;
+  $('#wsCoBox').hidden = !co;
+  $('#wsBranchLbl').textContent = co === 'svn' ? '版本号（可空）' : '分支 / 标签（可空）';
+  $('#wsBranch').placeholder = co === 'svn' ? '例：12345' : '例：dev';
+  $('#wsDepthBox').hidden = co !== 'git';
+  $('#wsSave').textContent = co ? '建目录、签出并登记' : '登记工作区';
+}
+function wsCoOut(text) {
+  const el = $('#wsCoOut');
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+$('#wsCo').onchange = () => { wsCoSync(); wsCheck(); };
 $('#wsAdd').onclick = () => openWsModal('');
 $('#wsStat').onclick = () => loadWorkspaces(true);
 $('#wsPath').oninput = wsCheck;
@@ -4737,12 +4764,47 @@ $('#wsClose').onclick = () => hideModal($('#wsModal'));
 $('#wsBrowse').onclick = () => openDir('ws', $('#wsPath').value.trim());
 $('#wsSave').onclick = async () => {
   const err = $('#wsErr'); err.hidden = true;
-  const body = { name: $('#wsName').value.trim(), path: $('#wsPath').value.trim(), note: $('#wsNote').value.trim() };
-  if (!body.path) { err.textContent = '目录不能为空（可以先点「浏览…」选一个）'; err.hidden = false; return; }
-  const r = await jpost('/api/workspaces', body);
-  if (r.error) { err.textContent = r.error; err.hidden = false; return; }
-  hideModal($('#wsModal'));
-  await loadWorkspaces(view === 'workspaces');
+  const path = $('#wsPath').value.trim(), co = $('#wsCo').value;
+  const body = { name: $('#wsName').value.trim(), path, note: $('#wsNote').value.trim() };
+  if (!body.path) { err.textContent = '目录不能为空（可以先点「浏览…」选一个，或直接填一个还不存在的路径）'; err.hidden = false; return; }
+  const btn = $('#wsSave');
+  btn.disabled = true;
+  try {
+    // 目录不存在就先建（只建目录）
+    let st = null;
+    try { st = await jget('/api/fs/stat?path=' + encodeURIComponent(path)); } catch { /* 下面按不存在处理 */ }
+    if (!st || st.error || !st.exists) {
+      const mk = await jpost('/api/fs/mkdir', { path });
+      if (mk.error) { err.textContent = '目录建不出来：' + mk.error; err.hidden = false; return; }
+    }
+    if (co) {
+      // 签出是异步任务：轮询到结束，输出尾巴边等边看；失败就把原话留在弹层里，目录原样留着由你定夺
+      const named = $('#wsBranch').value.trim();   // 同一个输入框：git 是分支/标签，svn 是版本号
+      const r0 = await jpost('/api/vcs/clone', {
+        dir: path, kind: co, url: $('#wsUrl').value.trim(),
+        branch: co === 'git' ? named : '', revision: co === 'svn' ? named : '', depth: $('#wsDepth').value.trim() });
+      if (r0.error) { err.textContent = r0.error; err.hidden = false; return; }
+      let r = r0;
+      while (r.state === 'running') {
+        await new Promise(res => setTimeout(res, 1500));
+        const secs = Math.round((Date.now() - r.startedAt) / 1000);
+        wsCoOut(`签出中… 已等 ${secs} 秒，目录里已有 ${r.entries || 0} 项\n${r.output || ''}`);
+        try { r = await jget('/api/vcs/clone/' + encodeURIComponent(r.id)); } catch { /* 网络抖一下，下一轮再看 */ }
+      }
+      wsCoOut(r.output || '');
+      if (r.state !== 'ok') {
+        err.textContent = `签出没成功（${r.timedOut ? '超过 60 分钟被收掉' : '退出码 ' + r.exitCode}）。上面是 git / svn 的原话；`
+          + '目录里可能只有签了一半的内容，要重来就先清空它。需要输密码的仓库请先在终端里签出过一次，或者用 ssh 地址。';
+        err.hidden = false;
+        return;
+      }
+      wsCoOut('签出完成。\n' + (r.output || ''));
+    }
+    const r = await jpost('/api/workspaces', body);
+    if (r.error) { err.textContent = r.error; err.hidden = false; return; }
+    hideModal($('#wsModal'));
+    await loadWorkspaces(view === 'workspaces');
+  } finally { btn.disabled = false; }
 };
 
 /* ================= 会话：一个工作区下的连续对话（三层记忆） ================= */
@@ -13707,6 +13769,27 @@ function setSessTitle(id, title) {
   };
 }
 
+/* 会话导出成 Markdown（W9）：后端只把正文回在 JSON 里，文件由浏览器下载到用户自己选的地方——
+   平台不落盘、不替人选目录（导出件里有指令原文与路径，写进工程目录等于把对话提交进版本库）。 */
+$('#sExport').onclick = async () => {
+  const id = selSession, b = $('#sExport');
+  if (!id) return;
+  b.disabled = true;
+  let r;
+  try { r = await jget('/api/sessions/' + encodeURIComponent(id) + '/export'); }
+  catch (e) { r = { error: '请求失败：' + ((e && e.message) || e) }; }
+  b.disabled = false;
+  if (!r || r.error) { await ahAlert('导出失败：' + ((r && r.error) || '后端没有回内容')); return; }
+  const url = URL.createObjectURL(new Blob(['\ufeff' + r.markdown], { type: 'text/markdown;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = r.filename || (id + '.md');
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  const old = b.textContent;
+  b.textContent = `已导出 ${r.rounds} 轮 / ${r.messages} 条`;
+  setTimeout(() => { b.textContent = old; }, 1800);
+};
+
 let openSeq = 0;   // 重入防护（审查修复）：连点两条会话时旧回包晚到会把界面退回已放弃的那条
 async function openSession(id) {
   const my = ++openSeq;
@@ -15720,7 +15803,8 @@ function adoptLiveRound() {
 async function tryFinishLiveRound() {
   if (!askCtx || view !== 'sessions') return;
   let t;
-  try { t = await jget('/api/tasks/' + askCtx.taskId); } catch { return; }
+  // light=1：只回 state/id 这几个字段。原来每 2.5 秒拉一次完整详情（含最多 500 条事件原文，大任务 5~9MB）
+  try { t = await jget('/api/tasks/' + askCtx.taskId + '?light=1'); } catch { return; }
   if (!t || !t.id) { askCtx = null; livePrClose(); if (sessDetail) { renderMsgs(sessDetail); } return; }
   if (!DONE_STATE.includes(t.state)) return;      // 还没到终态（含赛马／串联父任务的 routed 挂账态）
   const d = await jget('/api/sessions/' + encodeURIComponent(askCtx.sessionId));
@@ -15843,9 +15927,12 @@ function taskRowHtml(t, kids, splitFlat, cls) {
 async function refreshTasks() {
   const my = ++taskListSeq;
   let taskRows;
-  try { taskRows = await jget('/api/tasks?limit=60'); } catch { return; }
+  // brief=1：列表轮询不带每个任务的 result 全文（列表行用不到，详情才取）
+  try { taskRows = await jget('/api/tasks?limit=60&brief=1'); } catch { return; }
   if (my !== taskListSeq) return;
   allTasks = taskRows;
+  anyLive = allTasks.some(t => !DONE_STATE.includes(t.state));
+  lastTaskPollAt = Date.now();
   if (view === 'console') renderConsoleTasks();
   paintMsgLive();
   if (view !== 'sessions') return;
@@ -15868,7 +15955,7 @@ async function refreshTasks() {
   let src = allTasks;
   if (perSession) {
     let loaded = true;
-    try { src = await jget('/api/tasks?limit=500&session=' + encodeURIComponent(sessionKey)); }
+    try { src = await jget('/api/tasks?limit=500&session=' + encodeURIComponent(sessionKey) + '&brief=1'); }
     catch { src = allTasks; loaded = false; }   // 会话级那次没取到，退回全局窗口：至少不空屏，但下面那句口径不许再吹"整条会话"
     // 请求期间可能已经换了会话、筛选或视图；旧回包不能贴上新会话的 key。
     if (my !== taskListSeq || selSession !== sessionKey || !$('#fSess').checked) return;
@@ -15915,7 +16002,9 @@ async function refreshTasks() {
       : scoped && wsIds ? '这个工作区的会话在最近 ' + src.length + ' 行里没有轮次（不勾「只看当前会话」可以看全部）。'
       : allTasks.length ? '没有匹配当前搜索/筛选的轮次。'
       : '还没有任何轮次。去「工作台」下发第一条——那就是在你选的工作区里开一条新会话。'}</div>`;
-  if (countText !== lastTaskCountText) { $('#taskCount').textContent = countText; lastTaskCountText = countText; }
+  // 这行统计不占屏（用户点单「说明不要了」）：口径挂到轮次列表的悬停里，想核对「列出几条、库里几条」时还能看到
+  const tc = $('#taskCount');
+  if (tc) { tc.textContent = ''; tc.hidden = true; $('#taskList').title = countText; }
   if (listHtml === lastTaskListHtml) return;   // 轮询数据没变：DOM 不动，保留焦点/选中/滚动
   lastTaskListHtml = listHtml;
   $('#taskList').innerHTML = listHtml;
@@ -16208,7 +16297,7 @@ async function openTask(id, fresh) {
     tl.__buf = null;                        // 每次重开详情都从干净状态开始合并
     liveSt = null;                            // 回放阶段不计数，计数从下面的 liveFromTask 之后开始
     tlReset(tl);
-    (t.events || []).forEach(e => { try { appendEvent(tl, e); } catch { } });
+    tlReplay(tl, t.events || []);
     // 这里不折叠：已经跑完的一轮就该从第 1 步顺着读，折叠是给「还在长」的直播用的
     // （折叠只发生在 tlFlush 里，也就是只有新事件推进来时才收）。
     if (!tl.__wired) {
@@ -16222,6 +16311,17 @@ async function openTask(id, fresh) {
     }
     liveFromTask(t, t.events);
     const lastSeq = (t.events || []).reduce((m, e) => Math.max(m, e.seq || 0), 0);
+    tl.__seq = lastSeq; tl.__more = 0;
+    // 打开这一轮的过程先落在开始行；只有还在跑的才跟到最新一步。
+    const running = ['running', 'queued', 'awaiting_approval'].includes(t.state);
+    tlBatch.stick = running;
+    tl.scrollTop = running ? tl.scrollHeight : 0;
+    // 已经结束的轮次不再挂实时流（第九十二批，用户实报「越来越卡」）：以前这里不管跑没跑完都从
+    // 第 500 条之后开流，流那边把剩下的全部按 200 条一批推过来——一条 4889 事件的轮次点开后
+    // 要在二十多秒里被推二十几批、每批重画一次，同时后台每 0.8 秒查三次库；而它早就跑完了，
+    // 没有任何「直播」可看。现在改成末尾一个「后面还有 N 步」，点一次取 500 条（tlMorePaint）。
+    if (!running) { tlMorePaint(tl, t); }
+    else {
     const stream = es = new EventSource(hubStreamUrl('/api/tasks/' + id + '/stream?after=' + lastSeq));
     // 订阅名单就从那张中文事件表派生（EV_LIVE）：以前这里手写了一份名单，
     // 后来新增的 channel_ready／progress（还有 project_brief、worktree 那几条）没补进来，
@@ -16245,10 +16345,7 @@ async function openTask(id, fresh) {
         pushEvent(tl, e);                    // 一帧一批：跟到底的几何判断也挪到批尾，每批最多读一次
       });
     });
-    // 打开这一轮的过程先落在开始行（从头读起）；只有还在跑的才跟到最新一步。
-    const running = ['running', 'queued', 'awaiting_approval'].includes(t.state);
-    tlBatch.stick = running;
-    tl.scrollTop = running ? tl.scrollHeight : 0;
+    }
   } else if (tlBatch.timer) {
     // 翻到「改动文件」这类页签会把 #tl 整个换掉：排着队的事件别再画进那个游离节点
     clearTimeout(tlBatch.timer); tlBatch.timer = 0; tlBatch.tl = null; tlBatch.q = [];
@@ -17892,6 +17989,66 @@ function appendEvent(tl, e) {
   tl.__buf = { type: e.type, text: e.text || '', node };
 }
 
+/* 回放（打开详情、点「加载后面」）：把连续的同类型正文（回复/思考）先合并成整块再一次成形，
+   整段用 DocumentFragment 一次接上。直播那条路（appendEvent）一条一条画是为了边收边出字，
+   回放没有这个必要——逐条画时每个增量都要把整块 Markdown 重渲染一遍，500 条事件实测要重画 221 次。
+   画出来的块与直播合并后的结果同一个样子：同一个头（首条的时间与类型）、同一份拼好的正文。
+   回放阶段 liveSt 是空的，计数不在这里做（liveFromTask 随后按份数一次性算）。 */
+function tlReplay(tl, events) {
+  if (!events || !events.length) return;
+  const tid = tl.dataset.tid || '';
+  const frag = document.createDocumentFragment();
+  let i = 0;
+  while (i < events.length) {
+    const e = events[i];
+    let text = e.text || '';
+    let j = i + 1;
+    if (e.type === 'message' || e.type === 'thought') {
+      while (j < events.length && events[j].type === e.type) { text += events[j].text || ''; j++; }
+    }
+    try {
+      const node = evNode(j > i + 1 ? Object.assign({}, e, { text }) : e, tid);
+      frag.appendChild(node);
+      tl.__buf = { type: e.type, text, node };
+    } catch { /* 一条坏事件不许拖垮整段回放 */ }
+    i = j;
+  }
+  tl.appendChild(frag);
+}
+
+/** 已结束轮次的「后面还有 N 步」：这一轮没有什么直播可看，剩下的按需取，不自动续推。
+    按钮做成一个节点插在时间线末尾（不是 #tl 的子节点，tlTrim 折叠时不会把它当一步折走）。 */
+function tlMorePaint(tl, t) {
+  const old = tl.parentElement && tl.parentElement.querySelector('.tlmore');
+  if (old) old.remove();
+  const shown = (t.events || []).length + (tl.__more || 0);
+  const left = Math.max(0, (Number(t.eventCount) || shown) - shown);
+  if (!left) return;
+  const box = document.createElement('div');
+  box.className = 'tlmore';
+  const b = document.createElement('button');
+  b.className = 'ghost mini';
+  b.title = '这一轮已经跑完，后面的事件不再自动续推（大轮次续推二十多秒、每批都卡一下）。点一次取后面 500 步，取完为止。';
+  b.textContent = `后面还有 ${left} 步没画在屏幕上 · 加载后面 ${Math.min(500, left)} 步`;
+  b.onclick = async () => {
+    const id = selId;
+    b.disabled = true; b.textContent = '正在取后面的…';
+    let evs = null;
+    try { evs = await jget('/api/tasks/' + encodeURIComponent(id) + '/events?after=' + (tl.__seq || 0) + '&limit=500'); }
+    catch { /* 网络抖一下：按钮还原，再点一次 */ }
+    if (selId !== id || currentTask !== t || !document.body.contains(tl)) return;   // 期间换了轮次：这趟作废
+    if (!evs || !evs.length) { tlMorePaint(tl, t); return; }
+    box.remove();
+    const keep = tl.__seq;
+    tlReplay(tl, evs);
+    tl.__more = (tl.__more || 0) + evs.length;
+    tl.__seq = evs.reduce((m, e) => Math.max(m, Number(e.seq) || 0), keep);
+    tlMorePaint(tl, t);
+  };
+  box.appendChild(b);
+  tl.insertAdjacentElement('afterend', box);
+}
+
 /* ================= 时间线一帧一批（第 8 轮把浏览器卡死的根因） =================
    实测：会话 s-5fb01bf3 的第 8 轮（t-606a1ea9）1252 条事件、#tl 铺出 642 个节点 / 1.45MB DOM。
    原先每来一条事件都做两件事：①重画那一块的 innerHTML ②读 tl.scrollHeight 判断「要不要跟到底」。
@@ -17969,7 +18126,11 @@ function liveFromTask(t, events) {
   const last = evs.length ? evs[evs.length - 1] : null;
   liveSt = {
     id: t.id, state: t.state, startedAt: Number(t.startedAt) || Number(t.createdAt) || 0,
-    count: evs.length, lastTs: last ? Number(last.ts) : 0,
+    // 条数念库里的总数：已结束的大轮次屏幕上先只画开头 500 步（其余按需取），
+    // 恒显条若写「一共 500 条」就是把「画了 500 条」说成了「只有 500 条」。
+    // 在跑的例外：屏幕外那些随后会被直播流逐条推上来（每条 count++），这里得从画了的条数起算，不然会多数一遍。
+    count: ['running', 'queued', 'awaiting_approval'].includes(t.state)
+      ? evs.length : Math.max(evs.length, Number(t.eventCount) || 0), lastTs: last ? Number(last.ts) : 0,
     lastKind: last ? (EV_ZH[last.type] || last.type) : '（还没有事件）',
     lastText: last ? clip(last.text || '', 90) : '',
   };
@@ -18018,13 +18179,29 @@ function resultBrief(dataJson) {
   const c = j.content !== undefined ? j.content : (j.text !== undefined ? j.text : j.output);
   return clip(typeof c === 'string' ? c : JSON.stringify(c === undefined ? j : c), 240);
 }
+/** 工具事件的「原文」折叠块：建节点时只放一行 summary，正文等真点开那一刻才成形（第九十二批）。
+    以前每条工具事件都先 parse + 美化 + 转义出最多 4000 字塞进 <pre>——一条 500 事件的轮次里
+    有两百多个这样的块，合计上百万字符全在 DOM 里躺着，却几乎没人点开；它们拖慢的不只是建节点，
+    更有后面每一次布局。原文就挂在 details 节点自己身上（__raw），关掉重开会再画一次，不另存一份。 */
 function rawFold(dataJson) {
   if (!dataJson) return '';
-  let pretty = String(dataJson);
-  try { pretty = JSON.stringify(JSON.parse(dataJson), null, 1); } catch {}
-  const cut = pretty.length > 4000 ? pretty.slice(0, 4000) + '\n…[截断]' : pretty;
-  return `<details class="raw"><summary>原文 ${dataJson.length} 字符（点开看）</summary><pre>${esc(cut)}</pre></details>`;
+  return `<details class="raw" data-raw><summary>原文 ${dataJson.length} 字符（点开看）</summary></details>`;
 }
+function rawFill(dt) {
+  if (dt.__filled || !dt.__raw) return;
+  dt.__filled = true;
+  let pretty = String(dt.__raw);
+  try { pretty = JSON.stringify(JSON.parse(dt.__raw), null, 1); } catch {}
+  const cut = pretty.length > 4000 ? pretty.slice(0, 4000) + '\n…[截断]' : pretty;
+  const pre = document.createElement('pre');
+  pre.textContent = cut;
+  dt.appendChild(pre);
+}
+// toggle 不冒泡，只能在外层用捕获接；界面到处 innerHTML 重画，绑在节点上会被抹掉。
+document.addEventListener('toggle', (ev) => {
+  const dt = ev.target;
+  if (dt && dt.tagName === 'DETAILS' && dt.hasAttribute('data-raw') && dt.open) rawFill(dt);
+}, true);
 function evNode(e, tid) {  const d = document.createElement('div');
   d.className = 'ev ' + e.type;
   let v = e.text;
@@ -18143,6 +18320,7 @@ function evNode(e, tid) {  const d = document.createElement('div');
   const rich = looksMd(v || '');
   d.innerHTML = `<span class="k">${fmtT(e.ts)} ${EV_ZH[e.type] || e.type}</span>`
     + `<span class="v">${rich ? mdBox(v) : esc(v || '')}${fold}</span>`;
+  if (fold && fold.indexOf('data-raw') >= 0) d.querySelector('details.raw').__raw = e.data;
   if (attThumbs) {
     d.insertAdjacentHTML('beforeend', attThumbs);
     bindAttThumbs(d);
@@ -18930,11 +19108,16 @@ $('#model').onchange = () => {
 // 直接打开 #/tools（刷新、手机上存的书签、分享出去的地址）时 toolsEnter() 撞上 TDZ，
 // 抛 "Cannot access 'toolsBound' before initialization"，整页数据加载就断在这一句，
 // 手机访问卡永远停在「读取中…」。首屏路由必须等全部顶层声明都跑完，所以挪到文件最末尾。
-setInterval(() => { if (!document.hidden && (view === 'sessions' || view === 'console')) refreshTasks(); }, 3000);
-setInterval(() => { if (!document.hidden) refreshApprovals(view === 'approvals'); }, 2000);
+setInterval(() => {
+  if (document.hidden || !(view === 'sessions' || view === 'console')) return;
+  // 没有进行中的轮次时降到 10 秒一刷（列表内容基本不变），有在跑的才保持 3 秒
+  if (!anyLive && Date.now() - lastTaskPollAt < 9000) return;
+  refreshTasks();
+}, 3000);
+setInterval(() => { if (!document.hidden) refreshApprovals(view === 'approvals'); }, 5000);
 setInterval(() => { if (!document.hidden) tickApCountdown(); }, 1000);
 setInterval(() => { if (!document.hidden) tickLiveBar(); }, 1000);
-setInterval(() => { if (!document.hidden) refreshHeader(); }, 10000);
+setInterval(() => { if (!document.hidden) refreshHeader(); }, 60000);
 setInterval(() => { if (!document.hidden && view === 'metrics') refreshMetrics(); }, 20000);
 setInterval(() => { if (!document.hidden) tickSessionAsk(); }, 2500);
 // 页面切到后台就停掉这些轮询；切回来立刻补一轮，不用等下一个周期。

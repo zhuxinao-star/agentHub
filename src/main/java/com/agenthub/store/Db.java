@@ -419,6 +419,28 @@ public final class Db {
     }
     /** 子任务按 created_at **正序**：赛马的席位顺序与串联的阶段顺序就是提交顺序，
      *  倒序会让「第一段/第二段」在界面上调个头。没有子任务回空表。 */
+    /** 列表页/看板只要状态与成本时用的轻查询：不读 prompt/result 这些大字段（overview 每 10 秒一次）。 */
+    public List<Task> taskMeta(int limit) {
+        return txn(c -> { try (PreparedStatement ps = c.prepareStatement(
+            "SELECT id,state,cost_usd FROM tasks ORDER BY created_at DESC LIMIT ?")) {
+            ps.setInt(1, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                List<Task> l = new ArrayList<>();
+                while (rs.next()) {
+                    Task t = new Task();
+                    t.id = rs.getString("id");
+                    t.state = TaskState.valueOf(rs.getString("state"));
+                    t.costUsd = rs.getDouble("cost_usd");
+                    l.add(t);
+                }
+                return l; } } });
+    }
+    /** 只读一条任务的状态（SSE 轮询判终态用）：不把 result 等大字段带出来。 */
+    public String taskState(String id) {
+        return txn(c -> { try (PreparedStatement ps = c.prepareStatement("SELECT state FROM tasks WHERE id=?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getString(1) : null; } } });
+    }
     public List<Task> children(String parentId) {
         return txn(c -> { try (PreparedStatement ps = c.prepareStatement(
             "SELECT * FROM tasks WHERE parent_id=? ORDER BY created_at")) {

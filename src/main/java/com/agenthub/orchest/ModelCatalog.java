@@ -129,6 +129,11 @@ public final class ModelCatalog {
     private final Map<String, Entry> cache = new LinkedHashMap<>();
     /** 正在排队／重读中的通道 id（同一家只排一个，界面连点不该刷出一堆探测进程）。 */
     private final Set<String> inFlight = new LinkedHashSet<>();
+    /** 连续探测失败退避：cursor 没登录、deveco 没装这类失败每 15 分钟重试一遍只是白起进程刷日志。 */
+    private final Map<String, Integer> failCounts = new LinkedHashMap<>();
+    private final Map<String, Long> failUntil = new LinkedHashMap<>();
+    private static final long FAIL_BACKOFF_BASE_MS = 30 * 60_000L;
+    private static final long FAIL_BACKOFF_MAX_MS = 6 * 3600_000L;
     /** 定时线程：只管"到点了把名单排一遍"，真正读在 queue 那条线程上。 */
     private final java.util.concurrent.ScheduledExecutorService timer =
         java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
@@ -207,6 +212,7 @@ public final class ModelCatalog {
                 if (p == null) continue;
                 long t0 = System.currentTimeMillis();
                 Read r = readNow(p);
+                noteProbeResult(id, r.fallback());
                 Catalog c = r.catalog();
                 synchronized (lock) {
                     if (c != null) {
@@ -243,10 +249,35 @@ public final class ModelCatalog {
      * 标记由 drainLoop 取出后摘掉；那一家已经从注册表里消失时 drainLoop 会跳过而不摘，
      * 于是这个 id 长期算「在队」——但 forAgent 对不存在的通道在更早一步就返回了，界面读不到这个状态。
      */
-    private void enqueue(String agentId) {
+    private void enqueue(String agentId) { enqueue(agentId, false); }
+
+    /** force＝用户点「立即重读」：无视退避，并且把失败计数清零重来。 */
+    private void enqueue(String agentId, boolean force) {
+        if (force) {
+            synchronized (lock) { failCounts.remove(agentId); failUntil.remove(agentId); }
+        } else if (inBackoff(agentId)) {
+            return;
+        }
         boolean add;
         synchronized (lock) { add = inFlight.add(agentId); }
         if (add) queue.add(agentId);
+    }
+
+    /** 一次探测的结果：成功清退避；失败按 30 分钟 → 1 小时 → 2 小时… 指数退避，封顶 6 小时。 */
+    private void noteProbeResult(String agentId, boolean failed) {
+        synchronized (lock) {
+            if (!failed) { failCounts.remove(agentId); failUntil.remove(agentId); return; }
+            int n = failCounts.merge(agentId, 1, Integer::sum);
+            long wait = FAIL_BACKOFF_BASE_MS << Math.min(4, n - 1);
+            failUntil.put(agentId, System.currentTimeMillis() + Math.min(FAIL_BACKOFF_MAX_MS, wait));
+        }
+    }
+
+    private boolean inBackoff(String agentId) {
+        synchronized (lock) {
+            Long u = failUntil.get(agentId);
+            return u != null && System.currentTimeMillis() < u;
+        }
     }
 
     /** 这一家此刻在不在重读队列里。只用来填 Catalog.refreshing（界面那句「正在后台重读」），
@@ -275,7 +306,7 @@ public final class ModelCatalog {
         // 后者在一轮失败、保住旧名单时会永远老于时限，界面每 10 秒就重排一次探测。
         boolean expired = e == null
             || System.currentTimeMillis() - e.attemptAt() > cfg.modelCacheTtlSec * 1000L;
-        if (expired || forceRefresh) enqueue(agentId);
+        if (expired || forceRefresh) enqueue(agentId, forceRefresh);
         boolean queued = isQueued(agentId);
         if (e == null) return inject(p, neverRead(p, queued));
         Catalog c = e.catalog();
@@ -792,10 +823,15 @@ public final class ModelCatalog {
         try {
             Path dir = cfg.dataDir.resolve("modelprobe").resolve(p.id());
             java.nio.file.Files.createDirectories(dir);
+            // 探测档案只留最近一轮：同一个目录反复追加会让 frames/stdout 无限涨（实测已到 516MB）。
+            // 而且探测只要名单，不需要原始帧——固定不写 verbose，只留 events.jsonl 这一份小档。
+            for (String f : new String[]{"frames.jsonl", "stdout.log", "stderr.log", "events.jsonl"}) {
+                try { java.nio.file.Files.deleteIfExists(dir.resolve(f)); } catch (Exception ignore) { }
+            }
             AgentAdapter.RunContext ctx = new AgentAdapter.RunContext("modelprobe-" + p.id(), p,
                 "(模型候选探测：不发提示词)", dir.toString(), false, false,
                 new NoopSink(), (taskId, title, opts) -> null,
-                ar = new TaskArchive(dir, cfg.verbose), cfg.root, null, null, null, List.of(),
+                ar = new TaskArchive(dir, false), cfg.root, null, null, null, List.of(),
                 // 模型探测只握手会话，不带附加可读目录
                 List.of());
             AcpAdapter.ModelProbe mp = AcpAdapter.probeModels(ctx);
