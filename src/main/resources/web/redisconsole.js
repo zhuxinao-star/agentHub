@@ -228,6 +228,7 @@ async function connDel(id, name) {
 const st = {
   built: false, conns: [], connId: null, dbs: 16, keyspace: {},
   openConn: null,            // 左栏展开着的那一个数据源（同一时刻只展开一个；展开才读它的分区）
+  focusConn: null,           // 单击选中的那张卡（只是一圈虚框，不连）
   db: 0, match: "*", cursor: "0", keys: [], selected: null,
   detail: null, hex: false, seq: 0, loadSeq: 0,
 };
@@ -341,17 +342,23 @@ async function boot() {
   if (!st.conns.some(c => Number(c.id) === Number(id))) id = Number(st.conns[0].id);
   st.connId = Number(id);
   sel.value = String(st.connId);
-  st.openConn = st.connId;
   const c = st.conns.find(x => Number(x.id) === st.connId);
   if (prefs.connId === st.connId && prefs.db != null) st.db = Number(prefs.db);
   else st.db = Number(c && c.db_index) || 0;
+  // 默认全部折叠（用户点单）：不替用户挑一个连上，中间与右边先空着，等双击
+  st.openConn = null;
+  st.keyspace = {};
   drawConnTree();
-  await loadDbs(true);
+  $("#rdConnInfo").textContent = "";
+  if (openId) { pickConn(Number(openId)); return; }      // 从工具箱「打开」进来的：点名了这一家，直接展开
+  $("#rdKeyList").innerHTML = `<div class="empty">双击左边一个数据源，展开它的分区</div>`;
+  renderDetailIdle();
 }
 
-/* 左栏＝数据源树（与 SQL 台左边同一形态）：一个数据源一张卡，点卡片头＝选中它并展开它下面的分区（db0…dbN）；
-   再点一次收起。库列表只对展开着的那一个读（读库要连一次实例），别的卡片只显示名字与地址。
-   选中哪个数据源（当前中间与右边在看的）用蓝底标出，当前库在分区里再标一次。 */
+/* 左栏＝数据源树（与 SQL 台左边同一形态）：一个数据源一张卡，默认全部折叠。
+   单击＝只选中这张卡（一圈虚框，不连）；双击＝连这一家并展开它下面的分区（db0…dbN），再双击收起。
+   库列表只对展开着的那一个读（读库要连一次实例），别的卡片只显示名字与地址。
+   当前连着的那家蓝底，当前库在分区里再标一次。 */
 function drawConnTree() {
   const box = $("#rdDbTree");
   if (!box) return;
@@ -359,7 +366,7 @@ function drawConnTree() {
   const loaded = Number(st.openConn) === Number(st.connId);
   box.innerHTML = st.conns.map(c => {
     const id = Number(c.id);
-    const on = id === Number(st.connId);
+    const on = id === Number(st.connId) && !!st.openConn;
     const open = id === Number(st.openConn);
     const dbs = open && loaded
       ? `<div class="rd-ds-dbs">${Array.from({ length: st.dbs }, (_, i) => {
@@ -368,16 +375,22 @@ function drawConnTree() {
             <span class="rd-db-n">db${i}</span><span class="rd-db-c">${n == null ? "" : n}</span></button>`;
         }).join("")}</div>`
       : (open ? `<div class="rd-ds-dbs"><div class="empty">读库列表…</div></div>` : "");
-    return `<div class="rd-ds${on ? " on" : ""}">
-      <div class="rd-ds-h" data-conn="${id}" title="点一下：连这一家并展开它的分区（db0…dbN）；再点收起。${esc(c.host)}:${esc(c.port)}">
+    return `<div class="rd-ds${on ? " on" : ""}" data-card="${id}">
+      <div class="rd-ds-h" data-conn="${id}" title="双击：连这一家并展开它的分区（db0…dbN）；再双击收起。单击只是选中这张卡。${esc(c.host)}:${esc(c.port)}">
         <span class="rd-ds-caret">${open ? "▾" : "▸"}</span>
         <span class="rd-ds-name">${esc(c.name)}</span>
         <span class="rd-ds-type">${esc(c.host)}</span>
       </div>${dbs}</div>`;
   }).join("");
+  const focus = String(st.focusConn || "");
+  $$(".rd-ds", box).forEach(cd => cd.classList.toggle("focus", cd.dataset.card === focus));
   $$(".rd-ds-h", box).forEach(h => h.onclick = () => {
+    st.focusConn = h.dataset.conn;                       // 只改 class，不重画 innerHTML：重画会把鼠标下的节点换掉，双击的第二下就落空
+    $$(".rd-ds", box).forEach(cd => cd.classList.toggle("focus", cd.dataset.card === h.dataset.conn));
+  });
+  $$(".rd-ds-h", box).forEach(h => h.ondblclick = () => {
     const id = Number(h.dataset.conn);
-    if (id === Number(st.connId) && id === Number(st.openConn)) { st.openConn = null; drawConnTree(); return; }   // 再点收起，不换连接
+    if (id === Number(st.connId) && id === Number(st.openConn)) { st.openConn = null; drawConnTree(); return; }   // 再双击收起，不换连接
     pickConn(id);
   });
   $$("[data-db]", box).forEach(b => b.onclick = () => {

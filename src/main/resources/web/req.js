@@ -243,10 +243,13 @@
       ? `<div class="rqtask">任务 ${esc(r.task.id)} · ${esc(r.task.state)} · 只读档=${r.task.allowWrite ? '否（异常）' : '是'} <span class="muted">每 2 秒自动刷新</span></div>`
       : (r.task ? `<div class="rqtask ${r.task.state === 'succeeded' ? '' : 'bad'}">上一发任务 ${esc(r.task.id)} · ${esc(r.task.state)}${r.task.error ? ' · ' + esc(r.task.error) : ''}</div>` : '');
     // 失败不是死路：把「换一家通道/模型再来」直接摆在这条原因下面，不用先去右上角找按钮。
+    // 上一发任务其实成功了、只是卡没解析出来（比如模型把换行敲进了 JSON）：给「重新解析」，不重跑、不花额度
+    const canReparse = !busy && !r.card && (r.runs || []).some(x => x.state === 'succeeded');
     const errLine = r.lastError ? `<div class="badbox">
         <div>${esc(r.lastError)}</div>
         ${busy ? '<div class="muted mini" style="margin-top:4px">这一发还在跑，等它收口再重试。</div>'
           : `<div class="row" style="margin-top:6px">
+               ${canReparse ? `<button class="primary mini" id="rqReparse" title="上一发调研的任务其实跑成功了，只是当时没读出落地卡。点这里拿那一次的原文重新解析，不重跑、不花额度；读出来就落到「待确认」">重新解析上一发的结果</button>` : ''}
                <button class="ghost mini" id="rqRetry" title="原文不用重贴；会先让你选这次用哪家 Agent / 模型">继续调研（可换 Agent / 模型）</button>
                <span class="muted mini">上一发失败不会锁死这条需求。</span></div>`}
       </div>` : '';
@@ -290,6 +293,14 @@
     const g0 = host.querySelector('#rqGround'); if (g0) g0.onclick = openGround;
     const os0 = host.querySelector('#rqOpenSess'); if (os0) os0.onclick = () => gotoSession(cur.sessionId);
     const rt = host.querySelector('#rqRetry'); if (rt) rt.onclick = openGround;
+    const rp = host.querySelector('#rqReparse'); if (rp) rp.onclick = async () => {
+      rp.disabled = true; rp.textContent = '解析中…';
+      const rid = cur.id;
+      let r2;
+      try { r2 = await jpost('/api/req/' + encodeURIComponent(rid) + '/reparse', {}); } catch (e) { r2 = { error: String(e && e.message || e) }; }
+      if (r2 && r2.error) { ahAlert('重新解析没成：' + r2.error); rp.disabled = false; rp.textContent = '重新解析上一发的结果'; return; }
+      await loadDetail(rid); paintList();
+    };
   }
 
   function questionOf(qid) {

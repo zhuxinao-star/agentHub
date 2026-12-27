@@ -66,6 +66,7 @@
 
 /* 数据源树：一个数据源一张卡（与 SQL 台左栏同一形态）；当前连着的那张蓝底，展开的卡片下面才是分区 */
 #v-redis .rd-ds { border: 1px solid transparent; border-radius: 7px; margin-bottom: 3px; }
+#v-redis .rd-ds.focus { outline: 1px dashed var(--muted); outline-offset: 1px; }
 #v-redis .rd-ds.on { background: var(--sel); border-color: var(--acc); }
 #v-redis .rd-ds-h {
   display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none;

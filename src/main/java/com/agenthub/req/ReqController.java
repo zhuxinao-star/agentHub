@@ -47,6 +47,12 @@ public class ReqController {
         return service.get(id);
     }
 
+    /** 重新解析上一发跑成功却没读出落地卡的调研（不重跑、不花额度）。 */
+    @PostMapping("/api/req/{id}/reparse")
+    public Map<String, Object> reparse(@PathVariable String id) {
+        return service.reparse(id);
+    }
+
     /**
      * 发起调研。body 可选：{@code agent} / {@code model} 点名这次用哪家通道与哪个模型；
      * 字段缺省＝沿用需求会话原绑定，空串＝显式回到自动路由 / 通道默认。

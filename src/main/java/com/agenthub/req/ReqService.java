@@ -193,6 +193,44 @@ public final class ReqService {
         }
     }
 
+    /**
+     * 重新解析（不重跑）：上一发调研其实跑成了，只是当时解析器读不出那张卡（解析器修好之后）。
+     * 从运行记录里找最近一发「任务成功」的调研，拿它的原文再解析一次；解析出来就落到「待确认」。
+     * 找不到这样的成功记录、或还是读不出来，都如实回报，不悄悄换一次新调研（那要花额度）。
+     */
+    public synchronized Map<String, Object> reparse(String id) {
+        try {
+            Map<String, Object> row = require(id);
+            if (cardExists(id)) throw new IllegalArgumentException("这条已经有落地卡了，不用重新解析");
+            if (busy(row)) throw new IllegalArgumentException("这一条正有调研/查证在跑，等它收口再试");
+            String tid = "";
+            try {
+                for (JsonNode r : OM.readTree(s(row.get("runs")))) {
+                    if ("ground".equals(s(r.path("kind").asText())) && "succeeded".equals(s(r.path("state").asText())))
+                        tid = r.path("taskId").asText();
+                }
+            } catch (Exception ignore) { }
+            Task t = tid.isEmpty() ? null : db.getTask(tid);
+            if (t == null || t.state != com.agenthub.core.Models.TaskState.succeeded)
+                throw new IllegalArgumentException("这条需求没有「任务跑成功、只是没解析出卡」的调研记录，只能重新发起调研");
+            try {
+                Map<String, Object> card = parseCard(t.result, row);
+                long now = now();
+                dao.saveCard(id, cardVersion(id) + 1, OM.writeValueAsString(card), t.result, checksJson(card), now);
+                dao.setTask(id, "review", null, null, null, null, now);
+                appendRun(id, "reparse", t, null);
+                log.info("需求 {} 重新解析：任务 {} 的落地卡读出来了", id, t.id);
+                return detail(dao.get(id));
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("还是解析不出来：" + rootMsg(e));
+            }
+        } catch (RuntimeException e) {
+            return err("重新解析失败：" + e.getMessage());
+        } catch (Exception e) {
+            return err("重新解析失败：" + e.getMessage());
+        }
+    }
+
     /** 发起（或重新发起）调研：在需求专用会话里入队一条只读任务。 */
     public synchronized Map<String, Object> ground(String id) {
         return ground(id, null, null);
@@ -537,11 +575,73 @@ public final class ReqService {
     static JsonNode extractJson(String text) {
         try {
             Matcher m = Pattern.compile("```json\\s*([\\s\\S]*?)```", Pattern.CASE_INSENSITIVE).matcher(text);
-            if (m.find()) return OM.readTree(m.group(1).trim());
-            int a = text.indexOf('{'), b = text.lastIndexOf('}');
-            if (a >= 0 && b > a) return OM.readTree(text.substring(a, b + 1));
+            String body = m.find() ? m.group(1).trim() : null;
+            if (body == null) {
+                int a = text.indexOf('{'), b = text.lastIndexOf('}');
+                if (a < 0 || b <= a) return null;
+                body = text.substring(a, b + 1);
+            }
+            JsonNode n = lenient(body);
+            return n == null ? null : tidyKeys(n);
         } catch (Exception ignore) { }
         return null;
+    }
+
+    /**
+     * 宽容读一份模型写出来的 JSON（用户实报「明明成功了却显示失败」）。
+     *
+     * <p>实测 t-64613b4b：模型在一条验收标准的键名中间直接敲了换行（{@code "given": "…",⏎⏎"when": …}）。
+     * 严格 JSON 不许字符串里有裸控制字符，整张卡当场判废——而那张卡的目标、7 条验收、12 条对账其实都在，
+     * 任务也跑成功了，用户看到的是「模型回复里没有可解析的落地卡」，等于把一次成功的调研说成了失败。
+     * 这里两步放宽：① 字符串里的裸换行/制表按空白读进来（Jackson 的 ALLOW_UNESCAPED_CONTROL_CHARS）；
+     * 读不动再退一步手工把这些字符转义掉重读；② 键名两头的空白一律去掉——{@code "⏎⏎when"} 就是 {@code "when"}。
+     * 只放宽「写法」，不放宽「内容」：缺 goal / 验收不齐照样过不了 validate。
+     */
+    private static final ObjectMapper LENIENT = new ObjectMapper()
+        .enable(com.fasterxml.jackson.core.json.JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS.mappedFeature());
+
+    private static JsonNode lenient(String body) {
+        try { return LENIENT.readTree(body); } catch (Exception ignore) { }
+        try { return LENIENT.readTree(escapeControls(body)); } catch (Exception ignore) { }
+        return null;
+    }
+
+    /** 把字符串字面量内部的裸换行/回车/制表转成转义写法；字符串外面的空白不动（那是正常的排版）。 */
+    static String escapeControls(String s) {
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        boolean inStr = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inStr && c == '\\' && i + 1 < s.length()) { sb.append(c).append(s.charAt(++i)); continue; }
+            if (c == '"') { inStr = !inStr; sb.append(c); continue; }
+            if (inStr) {
+                if (c == '\n') { sb.append("\\n"); continue; }
+                if (c == '\r') { sb.append("\\r"); continue; }
+                if (c == '\t') { sb.append("\\t"); continue; }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    /** 递归去掉每个对象键名两头的空白（只动键名，不动值）。 */
+    private static JsonNode tidyKeys(JsonNode n) {
+        if (n == null) return null;
+        if (n.isObject()) {
+            com.fasterxml.jackson.databind.node.ObjectNode out = OM.createObjectNode();
+            var fields = n.fields();
+            while (fields.hasNext()) {
+                var e = fields.next();
+                out.set(e.getKey().trim(), tidyKeys(e.getValue()));
+            }
+            return out;
+        }
+        if (n.isArray()) {
+            com.fasterxml.jackson.databind.node.ArrayNode out = OM.createArrayNode();
+            for (JsonNode c : n) out.add(tidyKeys(c));
+            return out;
+        }
+        return n;
     }
 
     private void validate(Map<String, Object> card) {
