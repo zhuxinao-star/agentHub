@@ -32,9 +32,26 @@ const isTerminal = (s) => ['succeeded', 'failed', 'cancelled'].includes(s);
 // 「并发时隔离」，跟标签挨在一起读成「并发写隔离 并发时隔离」，看着像界面自己重复了一遍）
 const WT_MODE_ZH = { fanout:'仅赛马时开', always:'凡写任务都开', never:'不开（同目录直写）' };
 // 串联（W3）只有两段，段名是后端 tasks.stage 的取值，界面不再造第三种
-const STAGE_ZH = { dev:'开发段', review:'审查段' };
-const STAGE_ORDER = { dev: 0, review: 1 };
-function isChain(t) { return t && t.agentId === 'orchestrator:chain'; }
+const STAGE_ZH = { plan: '方案段', dev: '开发段', review: '审查段' };
+const STAGE_ORDER = { plan: 0, dev: 1, review: 2 };
+/* 串联的三种形态（第九十七批加了「方案 → 实现」）。父任务的 agentId 是哪种、就照哪种说话：
+   几段、药丸上写什么、哪段只读、哪一段要等前一段跑完才建。界面文字只从这里取，不在各处再手写「两段」。
+   段名里改文件的那一段统一叫「开发段」（方案 → 实现链里它就是实现方）。 */
+const CHAIN_KIND = {
+  'orchestrator:chain': { n: 2, label: '开发→审查', tab: '两段串联', ro: '审查段固定只读', write: '开发段', stages: ['dev', 'review'] },
+  'orchestrator:plan': { n: 2, label: '方案→实现', tab: '方案与实现', ro: '方案段固定只读', write: '开发段（实现）', stages: ['plan', 'dev'] },
+  'orchestrator:plan-review': { n: 3, label: '方案→实现→审查', tab: '三段串联', ro: '方案段与审查段固定只读', write: '开发段（实现）', stages: ['plan', 'dev', 'review'] },
+};
+function chainKind(t) { return t ? CHAIN_KIND[t.agentId] || null : null; }
+function isChain(t) { return !!chainKind(t); }
+/** 这条链按形态该有、但库里还没建出来的段（后面的段要等前面的跑完才创建）：[{stage, why}]。 */
+function chainPending(t, kids) {
+  const k = chainKind(t);
+  if (!k) return [];
+  const have = new Set((kids || []).map(c => c.stage));
+  return k.stages.filter(s => !have.has(s)).map(s => ({ stage: s,
+    why: s === 'plan' ? '方案段是第一段' : (s === 'dev' ? '要等方案段跑完且成功才建' : '要等实现段跑完且成功才建') }));
+}
 const EV_ZH = { run_started:'开始', status:'状态', message:'回复', thought:'思考',
   tool_call:'工具调用', tool_result:'工具结果', plan_update:'计划', usage:'用量',
   approval:'审批', ask_user:'方案确认', artifact:'交付物 diff', artifact_none:'没有生成 diff（有原因）', changed_files:'变更文件', result:'最终结果',
@@ -926,6 +943,7 @@ async function refreshHeader() {
   cfg.worktreeDir = o.worktreeDir || '';
   cfg.chainReviewer = o.chainReviewer || '';
   cfg.chainReviewChars = o.chainReviewChars || 6000;
+  cfg.chainPlanChars = o.chainPlanChars || 12000;
   cfg.notify = o.notify || null;
   // null 保持原样由 renderBriefBar 说成「还没取到」——服务连不上时不能把「不知道」显示成「关着」
   cfg.projectBrief = o.projectBrief || cfg.projectBrief;
@@ -1105,6 +1123,11 @@ function renderAgentSelect() {
   // 会话页的执行通道下拉吃同一份名单：顶栏每 10 秒刷一次，未选中会话时也要一直显示着默认值，
   // 不能是个空框（选中会话时那份由 openSession 按会话自己的设置填，这里不冲它）。
   if (!selSession) agentOptions($('#sAgent'), '');
+  else if ($('#sAgent') && $('#sAgent').options.length <= 1 && sessDetail) {
+    // 冷打开会话页（深链 / F5）时 agents 名单还没回来，openSession 只能把会话的执行通道夹成空；
+    // 名单回来后在这里补一次选项还原会话自己的选择，不用切页面
+    agentOptions($('#sAgent'), sessDetail.agentId || '');
+  }
   syncSAgentOff();
   renderOrchestPacks();
   updateWriteHint();
@@ -1117,7 +1140,7 @@ function renderAgentsTable(list0) {
   // 紧凑版（第六十一批改，用户实报「列表太不好看，说明全摊开」）：一行一条单行高，
   // 长说明全部收进 title（悬停可见）；「只读/写档」整列并进「文件」列的悬停。
   $('#agentsTable').innerHTML = `<table class="tb agenttb"><tr>
-      <th>Agent</th><th>通道</th><th>档</th><th>能力</th><th>文件</th><th>模型</th><th>自定义模型</th><th>带图</th><th>探活</th><th>维护</th><th>关联模型</th></tr>
+      <th>Agent</th><th>通道</th><th>档</th><th>能力</th><th>文件</th><th>模型</th><th>自定义模型</th><th>带图</th><th>探活</th><th>评估</th></tr>
     ${list.map(a => {
       const up = a.health === 'UP' || String(a.health).startsWith('UP(');
       const fileTxt = a.agentLoop ? '代办' : a.writer ? '代写' : (a.fileAccess ? '读写' : '对话');
@@ -1133,42 +1156,41 @@ function renderAgentsTable(list0) {
           + (a.imageTakes && a.imageNeedsVisionModel && a.imageInput !== 'gateway'
             ? '。图由命令行递进去，真正读它的还是网关那台被点名的模型：带图要自己挑视觉模型' : '')
         : '这家还没实测过传图：在 config/agents.yaml 给它补 imageInput 后重启，才带得动图';
-      return `<tr${a.enabled ? '' : ' class="agentoff"'}><td><span class="dot ${a.enabled ? (up ? 'up' : 'down') : 'off'}"></span>${esc(a.name)}
-          ${a.enabled ? '' : '<span class="pill off" title="暂时不用这一家：条目还在 config/agents.yaml 里，只是不再出现在下发名单里；历史任务与运行档案一个没动">已停用</span>'}
+      // 能力评估的五个维度（顺序与后端 AgentCaps.DIMS、catalog/agent-capabilities.yaml 一致）
+      const caps = a.caps || null;
+      const capsTop = caps ? Object.entries(caps).sort((x, y) => y[1] - x[1])[0] : null;
+      const capPill = caps
+        ? `<span class="pill" title="能力评估：最擅长「${esc(CAP_DIMS_ZH[capsTop[0]] || capsTop[0])}」${capsTop[1]} 分 · 点这一行展开看五维评分与依据">擅长 ${esc(CAP_DIMS_ZH[capsTop[0]] || capsTop[0])} ${capsTop[1]}</span>`
+        : '<span class="pill readonly" title="这一家还没有能力评估：在 config/agent-capabilities.yaml 里按 id 补一条，重启后这里就有了">未评估</span>';
+      return `<tr${a.enabled ? '' : ' class="agentoff"'} data-arow="${esc(a.id)}"><td class="clip" title="${escA(a.name + '（' + a.id + '）' + (a.enabled ? '' : ' · 已停用：条目还在 config/agents.yaml 里，只是不再出现在下发名单里；历史任务与运行档案一个没动'))}"><span class="dot ${a.enabled ? (up ? 'up' : 'down') : 'off'}"></span>${esc(a.name)}
+          ${a.enabled ? '' : '<span class="pill off">已停用</span>'}
           <span class="muted small">${esc(a.id)}</span></td>
-        <td>${esc(a.kind)}</td>
-        <td><span class="pill ${esc(a.costTier)}">${esc(a.costTier)}</span></td>
-        <td>${esc((a.capabilities || []).join('/') || '—')}</td>
-        <td title="${escA(fileWhy + (a.costTier === 'free' ? ' · 免费通道' : ''))}">${fileTxt}</td>
-        <td title="${escA(modelDetail)}">${a.modelSelectable
+        <td class="clip" title="${esc(a.kind)}">${esc(a.kind)}</td>
+        <td><span class="pill ${esc(a.costTier)}" title="成本档（config/agents.yaml 的 costTier）：勾了「只用免费通道」时，非 free 的通道会被硬过滤掉${a.costTier === 'free' ? ' · 免费通道' : ''}">${esc(a.costTier)}</span></td>
+        <td class="clip" title="${escA('声明的能力：' + ((a.capabilities || []).join('/') || '—'))}">${esc((a.capabilities || []).join('/') || '—')}</td>
+        <td class="clip" title="${escA(fileWhy + (a.costTier === 'free' ? ' · 免费通道' : ''))}">${fileTxt}</td>
+        <td class="clip" title="${escA(modelDetail)}">${a.modelSelectable
             ? `<span class="pill free">可换</span>`
             : '<span class="pill readonly">固定</span>'}
           ${a.configModels && a.configModels.length ? `<span class="muted small">${a.configModels.length} 个</span>` : ''}</td>
-        <td title="${escA(a.customModelWhy || '')}">${a.customModel === 'platform'
-            ? '<span class="pill free">支持 · 走模型平台</span>'
-            : a.customModel === 'cli' ? '<span class="pill free">支持 · 可注入</span>'
-            : a.customModel === 'acp' ? '<span class="pill free">支持 · 可关联</span>'
-            : '<span class="pill readonly">不支持</span>'}
-          ${a.boundModels && a.boundModels.length ? `<span class="muted small">已关联 ${a.boundModels.length}</span>` : ''}</td>
-        <td title="${escA(imgDetail + (a.imageMax ? ' · 一次最多 ' + a.imageMax + ' 张' : ''))}">${a.imageTakes
+        <td class="clip" title="${escA(a.customModelWhy || '')}">${a.customModel === 'platform'
+            ? '<span class="pill free">平台</span>'
+            : a.customModel === 'cli' ? '<span class="pill free">可注入</span>'
+            : a.customModel === 'acp' ? '<span class="pill free">可关联</span>'
+            : '<span class="pill readonly">不支持</span>'}${a.customModel && a.customModel !== 'none'
+            ? `<button class="ghost mini" data-am="${esc(a.id)}"
+                title="自定义模型：${escA(a.customModelWhy || '')}。点开把「模型平台」上的模型（本机 8317 网关 + 各登记平台）手动关联到这一家的模型下拉里${a.boundModels && a.boundModels.length ? '（已关联 ' + esc(a.boundModels.join('、')) + '）' : ''}">${a.boundModels && a.boundModels.length ? '关联 ' + a.boundModels.length : '关联'}</button>`
+            : ''}</td>
+        <td class="clip" title="${escA(imgDetail + (a.imageMax ? ' · 一次最多 ' + a.imageMax + ' 张' : ''))}">${a.imageTakes
             ? `<span class="pill free">吃图</span>${a.imageMax ? ` <span class="muted small">×${a.imageMax}</span>` : ''}`
             : '<span class="pill readonly">没实测</span>'}</td>
-        <td title="${esc(a.health)}">${esc(a.health)}</td>
-        <td>${a.id === 'gateway'
-            ? '<button class="ghost mini" disabled title="赛马的汇总结论、会话摘要都写死用这条免费通道：删了或停了那两件事会静默失效。要换网关地址请改 config/agenthub.yaml 的 gateway.*">不可移除</button>'
-            : `<button class="ghost mini" data-atog="${esc(a.id)}" data-on="${a.enabled ? 'false' : 'true'}"
-                title="${a.enabled
-                  ? '暂时不用这一家：只把 config/agents.yaml 里这一条的 enabled 改成 false，条目、本机 CLI、历史任务都不动。之后点同一枚「启用」随时回来'
-                  : '重新启用这一家：它回到下发名单里（改的就是那一行 enabled）'}">${a.enabled ? '停用' : '启用'}</button>
-              <button class="ghost mini" data-adel="${esc(a.id)}"
-                title="从 config/agents.yaml 里摘掉这一条（本机那个命令行工具不动，之后随时能再接回来）。点开会先摊开要砍掉哪几行，确认才写盘">移除</button>`}</td>
-        <td>${a.customModel && a.customModel !== 'none'
-            ? `<button class="ghost mini" data-am="${esc(a.id)}"
-                title="把「模型平台」上的模型（本机 8317 网关 + 各登记平台）手动关联到这一家的模型下拉里">${a.boundModels && a.boundModels.length ? '关联模型 ' + a.boundModels.length : '关联模型'}</button>`
-            : '<button class="ghost mini" disabled title="' + escA(a.customModelWhy || '这一家不支持关联模型') + '">—</button>'}</td></tr>`;
+        <td class="clip" title="${esc(a.health)}">${esc(a.health)}</td>
+        <td class="clip capc">${capPill}<button class="ghost mini more" data-amore="${esc(a.id)}"
+            title="更多：启用 / 停用、移除这一家">»</button></td></tr>`
+      + agentCapsRow(a);
     }).join('')}</table>
     <div class="hint">注册表 <b>${list.length}</b> 家 · 在用 <b>${list.length - off}</b> 家 · <b>已停用 ${off}</b> 家${off
-      ? '（点行上的「启用」就回来）' : ''}。各列的完整说明悬停在对应单元格上；下方的字段说明折叠着，点开看。</div>
+      ? '（行尾 » 里点「启用」就回来）' : ''}。<b>点任意一行</b>展开那一家的能力评估（五维评分、最适合的角色、限制与依据）；各格放不下的字悬停看全文；行尾 » 是停用 / 移除。</div>
     <details class="hint"><summary>字段说明（点开）</summary>
       「停用」与「移除」是两件事：<b>停用</b>只改这一条的 <code>enabled</code> 那一行（暂时不用，随时回来）；
       <b>移除</b>把整段条目从 <code>config/agents.yaml</code> 里砍掉（写盘前整份备份，砍掉哪几行先摊给你看）。两者都不碰本机那个命令行工具。<br>
@@ -1194,7 +1216,72 @@ function renderAgentsTable(list0) {
     openAgentDelModal(b.dataset.adel, a ? a.name : b.dataset.adel);
   });
   $$('#agentsTable [data-atog]').forEach(b => b.onclick = () => toggleAgentEnabled(b));
-  $$('#agentsTable [data-am]').forEach(b => b.onclick = () => amOpen(b.dataset.am));
+  $$('#agentsTable [data-am]').forEach(b => b.onclick = ev => { ev.stopPropagation(); amOpen(b.dataset.am); });
+  // 点行＝展开 / 收起这一家的能力评估（按钮与 » 自己拦住冒泡）
+  $$('#agentsTable tr[data-arow]').forEach(tr => tr.onclick = () => {
+    const id = tr.dataset.arow;
+    agentOpen.has(id) ? agentOpen.delete(id) : agentOpen.add(id);
+    const y = window.scrollY;
+    renderAgentsTable(agents);
+    window.scrollTo(0, y);
+  });
+  $$('#agentsTable [data-amore]').forEach(b => b.onclick = ev => { ev.stopPropagation(); agentMenuOpen(b); });
+}
+/* 能力评估（第九十七批）：哪几家展开着（重画时保持）。维度顺序与后端 AgentCaps.DIMS 一致。 */
+const agentOpen = new Set();
+const CAP_DIMS_ZH = { design: '设计方案', coding: '编码实现', review: '审查评审', docs: '文档处理', debug: '排查定位' };
+/** 展开行：一句话结论、最擅长的角色、五维评分条、限制与依据；没评估过的只说「还没有」。 */
+function agentCapsRow(a) {
+  if (!agentOpen.has(a.id)) return '';
+  const c = a.caps;
+  const bars = c ? Object.keys(CAP_DIMS_ZH).filter(k => c[k] != null).map(k => `
+      <div class="capbar" title="${esc(CAP_DIMS_ZH[k])} ${c[k]} / 5"><span class="capnm">${esc(CAP_DIMS_ZH[k])}</span>
+        <span class="captr"><i style="width:${Math.round(c[k] / 5 * 100)}%"></i></span><b>${c[k]}</b></div>`).join('') : '';
+  return `<tr class="caprow"><td colspan="10">${!c
+      ? `<div class="muted">这一家还没有能力评估：在 <code>config/agent-capabilities.yaml</code> 里按 id 补一条（格式照 jar 内 <code>catalog/agent-capabilities.yaml</code>），重启后这里就有。</div>`
+      : `<div class="caps"><div class="capbars">${bars}</div>
+        <div class="capinfo">
+          <div><span class="pill free">最适合：${esc(a.capsBest || '—')}</span>
+            ${a.capsScored ? '<span class="pill" title="评分有本机真实运行数据作依据">有实测数据</span>' : '<span class="pill readonly" title="本机没跑过几条，分数是按模型特点做的预判">预判 · 样本少</span>'}
+            ${esc(a.capsSummary || '')}</div>
+          ${a.capsCaveats ? `<div class="muted"><b>注意</b>：${esc(a.capsCaveats)}</div>` : ''}
+          ${a.capsEvidence ? `<div class="muted small"><b>依据</b>：${esc(a.capsEvidence)}</div>` : ''}
+          <div class="muted small">评分是人工评估的结论（0~5 分）；要改：复制 <code>catalog/agent-capabilities.yaml</code> 到 <code>config/</code> 下同名文件，按 id 整条覆盖。</div>
+        </div></div>`}</td></tr>`;
+}
+/** 行尾的 »：启用 / 停用与移除收在这里（用户点单「行内只留一两枚，其余收进 »」）。 */
+function agentMenuOpen(btn) {
+  closeAgentMenu();
+  const a = agents.find(x => x.id === btn.dataset.amore);
+  if (!a) return;
+  const m = document.createElement('div');
+  m.className = 'navpop agentmenu'; m.id = 'agentMenu';
+  m.innerHTML = (a.id === 'gateway'
+      ? `<button class="ghost mini" disabled title="赛马的汇总结论、会话摘要都写死用这条免费通道：删了或停了那两件事会静默失效。要换网关地址请改 config/agenthub.yaml 的 gateway.*">不可停用 / 移除</button>`
+      : `<button class="ghost mini" data-atog="${esc(a.id)}" data-on="${a.enabled ? 'false' : 'true'}"
+            title="${a.enabled
+              ? '暂时不用这一家：只把 config/agents.yaml 里这一条的 enabled 改成 false，条目、本机 CLI、历史任务都不动。之后点同一枚「启用」随时回来'
+              : '重新启用这一家：它回到下发名单里（改的就是那一行 enabled）'}">${a.enabled ? '停用这一家' : '启用这一家'}</button>
+          <button class="ghost mini" data-adel="${esc(a.id)}"
+            title="从 config/agents.yaml 里摘掉这一条（本机那个命令行工具不动，之后随时能再接回来）。点开会先摊开要砍掉哪几行，确认才写盘">移除这一家</button>`)
+    + `<div class="muted small">${esc(a.name)} · ${esc(a.id)}</div>`;
+  document.body.appendChild(m);
+  const r = btn.getBoundingClientRect();
+  m.style.top = Math.min(window.innerHeight - m.offsetHeight - 8, r.bottom + 4) + 'px';
+  m.style.left = Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth)) + 'px';
+  m.querySelectorAll('[data-atog]').forEach(b => b.onclick = () => { closeAgentMenu(); toggleAgentEnabled(b); });
+  const d = m.querySelector('[data-adel]');
+  if (d) d.onclick = () => { closeAgentMenu(); openAgentDelModal(a.id, a.name); };
+  setTimeout(() => document.addEventListener('click', agentMenuAway), 0);
+}
+function agentMenuAway(e) {
+  const m = $('#agentMenu');
+  if (m && !m.contains(e.target) && !e.target.closest('[data-amore]')) closeAgentMenu();
+}
+function closeAgentMenu() {
+  document.removeEventListener('click', agentMenuAway);
+  const m = $('#agentMenu');
+  if (m) m.remove();
 }
 
 /* ---------- Agent ← 模型平台 的手动关联（用户点单「把支持自定义大模型的列出来，能手动把模型平台的模型注入到 agent」） ----------
@@ -2514,6 +2601,7 @@ const PACK_WS = {
   cb: '#fanout', box: '#fanoutBox', list: '#fanoutList', stat: '#fanStat', def: '#fanDef',
   write: '#allowWrite', budget: '#budgetZero', agent: '#agent',
   chain: '#chain', checkBox: '#chainBox', rev: '#chainRev', who: '#chainWho', chars: '#chainChars',
+  plan: '#plan', planBox: '#planBox', planner: '#planPlanner', planChars: '#planChars', pmodel: '#planModel',
   dir: () => currentDir(),
   sel: null,
 };
@@ -2522,6 +2610,8 @@ const PACK_SESS = {
   cb: '#sFanout', box: '#sFanoutBox', list: '#sFanoutList', stat: '#sFanStat', def: '#sFanDef',
   write: '#sWrite', budget: '#sBudget', agent: '#sAgent',
   chain: '#sChain', checkBox: '#sChainBox', rev: '#sChainRev', who: '#sChainWho', chars: '#sChainChars',
+  plan: '#sPlan', planBox: '#sPlanBox', planner: '#sPlanPlanner', planChars: '#sPlanChars',
+  pmodel: '#sPlanModel', dev: '#sPlanDev', dmodel: '#sPlanDevModel',
   dir: () => (sessDetail && sessDetail.workspace) || '',
   sel: null,
 };
@@ -2676,18 +2766,84 @@ function renderChain(pack) {
   }
   const chars = $(pack.chars);
   if (chars) chars.textContent = cfg.chainReviewChars;
+  // 「方案 → 实现」那一格跟着一起铺（各处都是成对重画，这里顺带铺省得每个调用点都补一行）
+  if ($(pack.plan)) renderPlan(pack);
 }
 /** 两个 pack 一起重画的地方（换了 Agent 名单、改了目录体检、打开会话…）。 */
-function renderOrchestPacks() { PACKS.forEach(p => { renderFanout(p); renderChain(p); }); }
-/** 赛马与串联互斥：勾一个就把另一个显式取消并说明，不靠后端报错让人猜。会话那一套要跟着落库。 */
+function renderOrchestPacks() { PACKS.forEach(p => { renderFanout(p); renderChain(p); renderPlan(p); }); }
+
+/* ================= 方案 → 实现（第九十七批） =================
+   一家只读出方案，另一家照方案实现。方案段交给谁：留「自动」＝后端按能力评估挑设计分最高、
+   且不与开发段同一家；下拉按设计分从高到低排（分数来自 /api/agents 的 caps，没评估的沉底）。
+   与赛马互斥；与「开发完自动审查」可以同时勾＝方案 → 开发 → 审查三段。 */
+function renderPlan(pack) {
+  const cb = $(pack.plan);
+  if (!cb) return;
+  const box = $(pack.planBox);
+  if (box) box.hidden = !cb.checked;
+  const sel = $(pack.planner);
+  const pc = $(pack.planChars);
+  if (pc) pc.textContent = cfg.chainPlanChars || 12000;
+  if (!sel) return;
+  // 会话这扇窗：以 sessDetail 为准（冷打开会话时 agents 名单还没回来，下拉只有「自动」一项，
+  // 此时 sel.value 是被夹成 'auto' 的，不能拿它当用户的选择；等名单补回来要还原会话本来的点名）
+  const sessMode = pack === PACK_SESS && sessDetail;
+  const keep = sessMode ? (sessDetail.planner || 'auto') : sel.value;
+  const keptOff = keep && keep !== 'auto' ? agents.find(a => a.id === keep && !a.enabled) : null;
+  const ds = a => (a.caps && a.caps.design != null) ? a.caps.design : -1;
+  const sorted = agents.filter(a => a.enabled).sort((a, b) => ds(b) - ds(a));
+  sel.innerHTML = '<option value="auto">（自动：挑设计分最高、且不与开发段同一家的）</option>'
+    + sorted.map(a => `<option value="${esc(a.id)}">${esc(a.name)}${ds(a) >= 0 ? ' · 设计 ' + a.caps.design : ' · 未评估'}</option>`).join('')
+    + (keptOff ? `<option value="${esc(keptOff.id)}" disabled>${esc(keptOff.name)}（已停用 · 到「Agents」页点启用）</option>` : '');
+  sel.value = keptOff ? keptOff.id
+    : (keep && [...sel.options].some(o => o.value === keep) ? keep : 'auto');
+  // 方案段模型：按方案段那家读名单（「自动」没有固定一家 → 灰掉，写明用那家自己的默认模型）
+  const pm = $(pack.pmodel);
+  if (pm) {
+    const pid = sel.value && sel.value !== 'auto' ? sel.value : '';
+    const want = pack === PACK_SESS && sessDetail ? (sessDetail.plannerModel || '') : (pm.value || '');
+    if (!pid) {
+      pm.innerHTML = '<option value="">（自动：方案段那家自己的默认模型）</option>';
+      pm.disabled = true; delete pm.dataset.agent; delete pm.dataset.fetchedAt;
+    } else {
+      fillModelSelect(pack.pmodel, pid, want, null, false).then(() => {
+        if ([...pm.options].some(o => o.value === want)) pm.value = want;
+      }).catch(() => {});
+    }
+  }
+  // 会话这扇窗里同时能点实现段（执行）的通道与模型——与顶栏 #sAgent / #sModel 是同一份设置，互相跟着走
+  const dev = pack.dev ? $(pack.dev) : null;
+  if (dev) {
+    const curA = sessMode ? (sessDetail.agentId || '') : (($(pack.agent) && $(pack.agent).value) || '');
+    agentOptions(dev, curA);
+    dev.value = curA;
+    const dm = $(pack.dmodel);
+    if (dm) {
+      const wantM = (sessDetail && sessDetail.model) || '';
+      if (!curA) {
+        dm.innerHTML = '<option value="">（先选实现段通道）</option>'; dm.disabled = true;
+      } else {
+        fillModelSelect(pack.dmodel, curA, wantM, null, false).then(() => {
+          if ([...dm.options].some(o => o.value === wantM)) dm.value = wantM;
+        }).catch(() => {});
+      }
+    }
+  }
+}
+/** 赛马与两种串联互斥：勾一个就把另一个显式取消并说明，不靠后端报错让人猜。会话那一套要跟着落库。 */
 function orchestExclusive(pack, which) {
-  const self = $(which === 'fan' ? pack.cb : pack.chain);
-  const other = $(which === 'fan' ? pack.chain : pack.cb);
-  if (!self || !other || !self.checked) return;
-  other.checked = false;
-  if (which === 'chain') pack.sel = null;   // 刚被取消的赛马名单不留着，重新勾时回到默认参赛席
+  const self = $(pack[which]);
+  if (!self || !self.checked) return;
+  let hit = false;
+  for (const k of (which === 'fan' ? ['chain', 'plan'] : ['fan'])) {
+    const o = $(pack[k]);
+    if (!o || !o.checked) continue;
+    o.checked = false; hit = true;
+    if (k === 'fan') pack.sel = null;   // 刚被取消的赛马名单不留着，重新勾时回到默认参赛席
+  }
+  if (!hit) return;
   if (pack === PACK_SESS && selSession) {
-    patchSession(which === 'fan' ? { chain: false } : { fanout: false, fanoutAgents: [] });
+    patchSession(which === 'fan' ? { chain: false, plan: false, reviewer: null, planner: null, plannerModel: null } : { fanout: false, fanoutAgents: [] });
   }
 }
 
@@ -3681,6 +3837,9 @@ function syncModalZ() {
 function showModal(el) {
   if (!el) return;
   const i = modalStack.indexOf(el);
+  // 已经露在屏上就别再往栈顶挪：文件编辑页每切一次标签页都会 showModal(#fileModal)，
+  // 挪上去就把压在它上面的查找弹层盖没了（「Ctrl+F 切换页签不关闭」在文件页看着没生效的根因）。
+  if (i >= 0 && !el.hidden) { syncModalZ(); return; }
   if (i >= 0) modalStack.splice(i, 1);
   modalStack.push(el);
   el.hidden = false;
@@ -3862,6 +4021,16 @@ function fsRowRepoKind(row) {
     const p = el.querySelector(':scope > .pill.git, :scope > .pill.svn');
     if (p) return p.classList.contains('git') ? 'git' : 'svn';
     if (el.dataset && el.dataset.rk) return el.dataset.rk;
+    // 编辑器左栏那棵树不画仓库标签（.pill），只在行末挂操作按钮：
+    // 行上有「切分支」按钮（data-br，只有 git 才有）⇒ git；只有「更新」按钮（data-up）⇒ svn。
+    // 补这一条之前，编辑器树里仓库根行的 rk 认不出来，右键就少了「更新远程代码 / 切换分支」。
+    if (el.classList && el.classList.contains('fsn')) {
+      const acts = el.querySelector(':scope > .fsacts');
+      if (acts) {
+        if (acts.querySelector('[data-br]')) return 'git';
+        if (acts.querySelector('[data-up]')) return 'svn';
+      }
+    }
   }
   return null;
 }
@@ -3976,13 +4145,18 @@ function ctxTreeMenu(e, row) {
         subLoad: () => ctxBranchSub(abs),
         title: '展开本地/远程分支清单，点一条就切（不 stash、不 --force）；\n切过去会打架的未提交改动会被 git 拦下，平台自动打开完整弹层逐个处置' },
     ] : []),
-    ...(rk === 'git' && row.querySelector('[data-up]') ? [
+    // git 也开放给仓库里的任意目录/文件行（用户点单）：
+    // git 没有文件粒度，点子目录/文件实际跑的是整仓 git pull --ff-only，弹层里会把更新范围写明。
+    ...(rk === 'git' ? [
       { label: '更新远程代码…',
-        title: 'git pull --ff-only：把远端最新的提交拿到当前分支（只快进，不 rebase、不 --force；会改本地文件，点开弹层还要再按一次才执行）',
-        run: () => openUpdateModal(abs) },
+        title: row.querySelector('[data-up]')
+          ? 'git pull --ff-only：把远端最新的提交拿到当前分支（只快进，不 rebase、不 --force；会改本地文件，点开弹层还要再按一次才执行）'
+          : 'git pull --ff-only 拉取整个仓库（git 只有仓库粒度，点的是仓库里的' + (dir ? '目录' : '文件')
+            + '也会更新整仓；只快进，不 rebase、不 --force；点开弹层还要再按一次才执行）',
+        run: () => openUpdateModal(abs, !dir) },
     ] : []),
     // svn 的更新有文件/目录粒度（svn update <文件> 只拉这一个文件的最新版，第七十八批用户点单），
-    // 所以 svn 副本里的文件行、子目录行也给了入口；git 只有仓库粒度，条目仍只挂根行。
+    // 副本里的任意文件行、子目录行都能点。
     ...(rk === 'svn' ? [
       { label: dir ? '更新远程代码…' : '更新这个文件（svn）…',
         title: dir
@@ -4565,7 +4739,7 @@ async function ctxRename(abs, cur, dir) {
   ahSay('已改名 ' + cur + ' → ' + t + (tab ? '（这一条还开在编辑器标签页里，那一页指的是旧名字，'
     + '要接着看就在新名字的树上再点一次）' : '') + ' · ' + (r.note || ''));
 }
-/** 会话树那一行：号能拷、结果能看；改名与删除不在这里重复一套——点开这条会话，上面那一排就有。 */
+/** 会话树那一行：号能拷、结果能看；改名/删除/导出/立即重读在行尾 ⋯ 菜单里（第九十八批）。 */
 function ctxSessMenu(e, row) {
   const id = row.dataset.id || '';
   const title = String((row.querySelector('.t') || {}).textContent || '').trim();
@@ -4575,8 +4749,8 @@ function ctxSessMenu(e, row) {
     { label: '打开这条会话', title: '与左键点这一行同一条路', run: () => openSession(id) },
     { label: '按会话号看结果', title: '弹那扇可拖可拽的小窗，列出这条会话名下的每一轮（只读库）',
       run: () => { $('#resQid').value = id; resLookUp(id); } },
-    { label: '改名 / 删除这条会话', disabled: true,
-      title: '这两件要先看到这条会话的档案与预演，所以摆在那一屏上：点开这条会话，上面那一排就是' },
+    { label: '改名 / 删除 / 立即重读', disabled: true,
+      title: '这几件在行尾 ⋯ 菜单里（鼠标移到这一行右边那枚 ⋯ 上点开就是）；删除会先摊开预演清单' },
   ], e.clientX, e.clientY, {});
 }
 /** 交付物结构图上的节点：那份图是从 Markdown 文字里 parse 出来的（treeParse），节点只有名字与说明，
@@ -4885,6 +5059,8 @@ function renderSessEmpty() {
   sessDetail = null;
   $('#sessBar').hidden = true;
   $('#sessTitle').textContent = '会话';
+  const sc = $('#sessCopy');
+  if (sc) { sc.hidden = true; sc.textContent = '会话号'; sc.dataset.copysid = ''; sc.onclick = null; }
   $('#sessErr').hidden = true;
   $('#sessMsgs').innerHTML = '<div class="muted">还没有选中会话。左边点一条接着问，或点上面「+ 新会话」在这个工作区下开一条新的。</div>';
   // 空档要把「为什么这一档没内容」写在脸上：以前只有一行灰字，用户读成「记忆没了」
@@ -4962,11 +5138,13 @@ function renderSessTree() {
             ? '<span class="pill nofile" title="这条会话默认勾了「允许改文件」，但它绑的是纯对话通道（fileAccess=false）：下一轮也只会回文本，不会动文件">可写·仅对话</span>'
             : '<span class="pill write" title="这条会话的默认档：勾了「允许改文件」，且绑的通道确实有文件能力">可写</span>') : ''}${s.model ? `<span class="pill">${esc(s.model)}</span>` : ''}</div>
         <div class="sid">${esc(s.id)}</div>
+        <button class="ghost mini srowmore" type="button" data-smore="${esc(s.id)}" data-ic="⋯"
+          aria-label="这条会话的操作" title="这条会话的操作：导出 Markdown、改名、删除会话、立即重读">⋯</button>
       </div>`; }).join('')}`;
   }).join('');
   $$('#sessTree [data-ws]').forEach(el => el.onclick = (e) => {
     if (e.target.closest('[data-fold]') || e.target.closest('[data-newws]') || e.target.closest('[data-wshide]')
-      || e.target.closest('[data-wsdel]')) return;
+      || e.target.closest('[data-wsdel]') || e.target.closest('[data-smore]')) return;
     // 换落点只换落点：以前这里连带把 selSession 清空，记忆抽屉随即被 renderSessEmpty 擦成一行灰字，
     // 用户看到的就是「记忆区内容没了」（后端那 6 层一条没丢，是这一档没渲染）。混淆的真正来源是
     // #sessMeta 只写「所属工作区」，看不出「输入框这一句发到哪条会话」与「文件/搜索落点是哪棵目录」
@@ -5006,11 +5184,75 @@ function renderSessTree() {
     }
   });
   $$('#sessTree [data-s]').forEach(el => el.onclick = () => gotoSession(el.dataset.s));
+  // 行尾 ⋯（第九十八批，用户点单）：原先顶栏那四颗（导出/改名/删除/立即重读）收进这里，点开才显示。
+  $$('#sessTree [data-smore]').forEach(el => el.onclick = (ev) => {
+    ev.stopPropagation();
+    sessMenuOpen(el, el.dataset.smore);
+  });
   if (wsFocusPending) {
     wsFocusPending = false;
     const on = box.querySelector('.wsg.on');
     if (on) on.scrollIntoView({ block: 'nearest' });
   }
+}
+
+/** 会话行尾 ⋯ 的菜单：导出 Markdown / 改名 / 删除会话 / 立即重读（第九十八批）。
+ *  位置与外部点击收起的做法跟 Agents 列表行尾 »（agentMenuOpen）同一套。
+ *  「立即重读」那颗按钮由 setModelHint 按当前模型状态动态挂进侧栏隐藏宿主 [data-mdbtn="sModelHint"]，
+ *  这里只按需取用、点击时现查——菜单开着期间模型状态变了也不会点到旧按钮。 */
+function sessMenuFind(id) {
+  for (const g of sessTree) {
+    const f = (g.sessions || []).find(x => x.id === id);
+    if (f) return f;
+  }
+  return null;
+}
+function sessMenuOpen(btn, id) {
+  closeSessMenu();
+  const s = sessMenuFind(id);
+  if (!s) return;
+  // 「立即重读」读的是当前打开那条会话的模型名单（按钮挂在前会话顶栏），只有点当前会话那一行才放开。
+  const reload = id === selSession ? document.querySelector('[data-mdbtn="sModelHint"] [data-mdreload]') : null;
+  const reloadWhy = reload ? '丢掉这份模型名单缓存，现在重新向通道读一次名单（约 5~25 秒，期间仍可用旧名单下发任务）'
+    : (id === selSession ? '这条会话还没有指定执行通道（或模型名单没在读），没有可重读的'
+      : '先点开这条会话，再在它的 ⋯ 菜单里立即重读（重读的是当前打开那条会话的模型名单）');
+  const m = document.createElement('div');
+  m.className = 'navpop agentmenu'; m.id = 'sessMenu';
+  m.innerHTML =
+    `<button class="navpopitem" data-sact="export" title="把这条会话的每一轮导出成 Markdown 文件，由浏览器下载到你选的地方（平台不落盘）"><span class="ic">⇩</span>导出 Markdown</button>`
+    + `<button class="navpopitem" data-sact="rename" title="给这条会话改个名字"><span class="ic">✎</span>改名</button>`
+    + `<button class="navpopitem" data-sact="del" title="删掉这条会话：先摊开预演清单（会删哪些记录与档案），确认才动手"><span class="ic">🗑</span>删除会话</button>`
+    + `<button class="navpopitem" data-sact="reload" ${reload ? '' : 'disabled'}
+        title="${reloadWhy}"><span class="ic">↻</span>立即重读</button>`
+    + `<div class="muted small">${esc(s.title || '新会话')} · ${esc(s.id)}</div>`;
+  document.body.appendChild(m);
+  const r = btn.getBoundingClientRect();
+  m.style.top = Math.min(window.innerHeight - m.offsetHeight - 8, r.bottom + 4) + 'px';
+  m.style.left = Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth)) + 'px';
+  m.querySelectorAll('[data-sact]').forEach(b => b.onclick = () => {
+    const act = b.dataset.sact;
+    if (act === 'export') { closeSessMenu(); exportSession(id); }
+    else if (act === 'rename') { closeSessMenu(); renameSessionOpen(id, s.title || ''); }
+    else if (act === 'del') {
+      closeSessMenu();
+      openDelModal('session', id, '删除会话「' + (s.title || id) + '」',
+        (s.msgCount || 0) + ' 条对话 · 记忆与摘要一起清');
+    } else if (act === 'reload') {
+      closeSessMenu();
+      const rb = document.querySelector('[data-mdbtn="sModelHint"] [data-mdreload]');
+      if (rb) rb.click();
+    }
+  });
+  setTimeout(() => document.addEventListener('click', sessMenuAway), 0);
+}
+function sessMenuAway(e) {
+  const m = $('#sessMenu');
+  if (m && !m.contains(e.target) && !e.target.closest('[data-smore]')) closeSessMenu();
+}
+function closeSessMenu() {
+  document.removeEventListener('click', sessMenuAway);
+  const m = $('#sessMenu');
+  if (m) m.remove();
 }
 
 /** 在指定工作区开一条新会话并切过去。「+ 新会话」（顶部，跟随当前落点）和分组右边那个按钮共用这一份。 */
@@ -6337,7 +6579,7 @@ async function fsKidsLoad(el, kids) {
   const pkg = el.classList.contains('jarfile') || el.classList.contains('pomfile') || p.indexOf('!/') >= 0;
   if (!pkg && fsMemo.has(p)) {
     const c = fsMemo.get(p);
-    kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; fsApplySel(kids); return true;
+    kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; kids.dataset.rk = c.rk || ''; fsApplySel(kids); return true;
   }
   kids.innerHTML = '<div class="fsNote">读取中…</div>';
   try {
@@ -6345,7 +6587,10 @@ async function fsKidsLoad(el, kids) {
     const html = fsEntriesHtml(r.entries || [], samePath(p, fsRoot))
       + fsNoteHtml(r, samePath(p, fsRoot), repoAbove(kids));
     kids.dataset.repo = r.statusRepo || repoAbove(kids);
-    if (!pkg) fsMemo.set(p, { html, repo: kids.dataset.repo });
+    // 这一层属于 git 还是 svn：行是兄弟结构（行＋.fsKids），右键往上爬 DOM 撞不到仓库根的药丸，
+    // 所以把仓库形态记在每一层 .fsKids 上，fsRowRepoKind 爬到它就能认出「任意子目录/文件」的仓库类型
+    kids.dataset.rk = r.statusKind || '';
+    if (!pkg) fsMemo.set(p, { html, repo: kids.dataset.repo, rk: kids.dataset.rk });
     kids.innerHTML = html; fsApplySel(kids);
     return true;
   } catch (e) {
@@ -6403,6 +6648,7 @@ async function loadFsTree(fresh) {
   // 换了工作区就把文件树那份勾选清掉：勾选是按绝对路径存的，留着上一个工作区的会让「提交」跨目录。
   // 刷新（fsRoot 被置空后回到这里）不算换工作区，勾选保留。
   if (dir !== fsRoot && fsRoot) { fsSel.clear(); fsSt.clear(); fsSyncBar(); }
+  const fsPrevScroll = box.scrollTop;   // 重画 innerHTML 会把滚动位置归零：同一个工作区重开时放回原位
   fsRoot = dir; fsMemo.clear();
   // 行爬不到仓库标签时的兜底口径（第八十一批）：工作副本根自己不是一行，挂在头部（fsPaintRootVcs），
   // 于是树里第一层的文件行、以及父链上没有 pill 的行，往外爬一路爬到 #fsTree 也见不到标签——
@@ -6427,10 +6673,13 @@ async function loadFsTree(fresh) {
     fsApplySel(box);
     expSync();
     // 失效口（改名/粘贴/重读）重画前记下的摊开名单按原样摊回去——以前一刷新全缩回去（第六十四批，用户点单）
-    if (fsReopen.length) {
-      const l = fsReopen; fsReopen = [];
-      treeKeepOpen(box, fsKidsLoad, l).then(() => histReanchor(box)).catch(() => { });
-    } else histReanchor(box);
+    const fsKeep = fsReopen.length
+      ? (() => { const l = fsReopen; fsReopen = []; return treeKeepOpen(box, fsKidsLoad, l).catch(() => { }); })()
+      : Promise.resolve();
+    fsKeep.finally(() => {
+      box.scrollTop = Math.min(fsPrevScroll, Math.max(0, box.scrollHeight - box.clientHeight));
+      histReanchor(box);
+    });
     // 改动清单预热（第五十六批）：抽屉一打开/一换工作区，就把这份工作区的清单在后台备好——
     // 等你点「改动清单」时后端已经是热的（仓库快照与找仓库缓存 30 秒滑动续期），点了基本即现。
     // 冷跑的大头是每仓库一次进程启动，机器忙时单条能到数秒（实测日志 4.6 秒/仓库），不能让用户在点击那一刻现等。
@@ -6758,8 +7007,9 @@ async function openUpdateModal(dir, asFile) {
               : '<br><b>更新范围：只这一个目录</b>（svn 按目录拉，工作副本里别的目录不动）')
         : '<br><b>更新范围：整个工作副本</b>')
     : kind === 'git'
-      ? (sub ? '<br><b>更新范围：整个仓库 ' + esc(repo) + '</b>（点的是仓库里的一个目录，但 git 的拉取只有仓库这一级，'
-          + '不存在「只拉这一个目录」）' : '<br><b>更新范围：整个仓库</b>')
+      ? (sub ? '<br><b>更新范围：整个仓库 ' + esc(repo) + '</b>（点的是仓库里的' + (isFile ? '一个文件' : '一个目录')
+          + '，但 git 的拉取只有仓库这一级，不存在「只拉这' + (isFile ? '一个文件' : '一个目录') + '」）'
+        : '<br><b>更新范围：整个仓库</b>')
       : '';
   $('#upNow').innerHTML = `${isFile ? '文件' : '目录'}：<code>${esc(dir)}</code><br>仓库：<code>${esc(repo)}</code>`
     + (kind === 'git' ? ` · 当前分支：<b>${esc(r.detached ? '游离 HEAD（不在任何分支上）' : (r.head || '未读到'))}</b>`
@@ -8023,12 +8273,25 @@ async function gsRun(host) {
   stat.className = 'muted';
   stat.textContent = '正在搜 ' + baseName(dir) + ' …';
   hits.innerHTML = '<div class="muted">正在走这棵目录树（只读，不写任何东西）…</div>';
+  const qs = '&q=' + encodeURIComponent(q) + '&exclude=' + encodeURIComponent(ex)
+    + '&include=' + encodeURIComponent(GS.inc || '') + '&scope=' + encodeURIComponent(gsScopeParam());
+  // 文件名＋正文模式：正文那一趟在大工程里要读很多文件，先在后台发起完整搜索，
+  // 同时并行问一趟「只比文件名」（一趟目录走查，亚秒级）；文件名命中先画出来，不用干等正文扫完。
+  let fullP = jget('/api/fs/search?path=' + encodeURIComponent(dir) + '&mode=' + encodeURIComponent(mode) + qs);
+  fullP.catch(() => { });
+  if (mode === 'both') {
+    try {
+      const rn = await jget('/api/fs/search?path=' + encodeURIComponent(dir) + '&mode=name' + qs);
+      if (seq !== GS.seq) return;
+      if (rn && !rn.error && rn.hits && rn.hits.length) {
+        gsPaint(host, rn, q.trim());
+        stat.textContent = '文件名命中先列出来了，正文还在搜…';
+      }
+    } catch (e) { /* 只是提前给一屏文件名命中，失败就等完整结果 */ }
+  }
   let r;
   try {
-    r = await jget('/api/fs/search?path=' + encodeURIComponent(dir) + '&q=' + encodeURIComponent(q)
-      + '&mode=' + encodeURIComponent(mode) + '&exclude=' + encodeURIComponent(ex)
-      + '&include=' + encodeURIComponent(GS.inc || '')
-      + '&scope=' + encodeURIComponent(gsScopeParam()));
+    r = await fullP;
   } catch (e) {
     if (seq !== GS.seq) return;
     stat.textContent = '搜索请求失败';
@@ -8088,8 +8351,17 @@ function gsDropPlace() {
 addEventListener('resize', () => { if (!$('#gsDrop').hidden) gsDropPlace(); });
 
 /** 顶栏框：停顿 300 毫秒自动搜，回车立刻搜。 */
+if (window.AHHist) {
+  window.AHHist.attach($('#gsQ'), 'global.search', { onlyEmpty: true });
+  window.AHHist.attach($('#edQ'), 'global.search', { onlyEmpty: true });
+}
+const gsRemember = (host) => {
+  const v = ($(host === 'ed' ? '#edQ' : '#gsQ').value || '').trim();
+  if (v && window.AHHist) window.AHHist.add('global.search', v);
+};
 $('#gsQ').oninput = () => { clearTimeout(GS.timer); GS.timer = setTimeout(() => gsRun('pop'), 300); };
-$('#gsQ').onkeydown = (e) => { if (e.key === 'Enter') { clearTimeout(GS.timer); gsRun('pop'); } };
+$('#gsQ').onkeydown = (e) => { if (e.key === 'Enter') { clearTimeout(GS.timer); gsRemember('pop'); gsRun('pop'); } };
+$('#gsQ').addEventListener('change', () => gsRemember('pop'));
 $('#gsQ').onfocus = () => { if (GS.last && $('#gsQ').value.trim()) { $('#gsDrop').hidden = false; gsDropPlace(); } };
 $('#gsMode').onchange = () => { if (!$('#gsDrop').hidden || GS.last) gsRun('pop'); };
 $('#gsClose').onclick = gsDropHide;
@@ -8142,6 +8414,7 @@ $('#gsDrop').addEventListener('click', (e) => {
   const row = e.target.closest('.gsrow');
   if (!row) return;
   e.preventDefault();
+  gsRemember('pop');
   gsDropHide();
   edOpen(row.dataset.gsf, Number(row.dataset.gsl) || 0);
 });
@@ -8149,10 +8422,12 @@ $('#edRes').addEventListener('click', (e) => {
   const row = e.target.closest('.gsrow');
   if (!row) return;
   e.preventDefault();
+  gsRemember('ed');
   edOpen(row.dataset.gsf, Number(row.dataset.gsl) || 0);
 });
 $('#edQ').oninput = () => { clearTimeout(GS.timer); GS.timer = setTimeout(() => gsRun('ed'), 300); };
-$('#edQ').onkeydown = (e) => { if (e.key === 'Enter') { clearTimeout(GS.timer); gsRun('ed'); } };
+$('#edQ').onkeydown = (e) => { if (e.key === 'Enter') { clearTimeout(GS.timer); gsRemember('ed'); gsRun('ed'); } };
+$('#edQ').addEventListener('change', () => gsRemember('ed'));
 $('#edResClose').onclick = () => { $('#edRes').hidden = true; };
 /* 搜索结果条失焦自动收（第六十四批补③，用户点单）：跟主页全局搜索同一条路——点别处就收，
    不用再手动点「收起」。三个豁免：焦点回到搜索框自己（继续打字）、焦点还在结果区内部、
@@ -9968,7 +10243,7 @@ async function edKidsLoad(el, kids) {
   const pkg = el.classList.contains('jarfile') || el.classList.contains('pomfile') || p.indexOf('!/') >= 0;
   if (!pkg && EDT.memo.has(p)) {
     const c = EDT.memo.get(p);
-    kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; return true;
+    kids.innerHTML = c.html; kids.dataset.repo = c.repo || ''; kids.dataset.rk = c.rk || ''; return true;
   }
   // pom.xml 那一层要真跑一次 mvn（第一次尤其慢）：别只写「读取中…」，把在等什么说清；
   // 超过 3 秒再补一句，免得用户以为卡死。结果回来（或出错）都会把这块换掉，计时器在 finally 收掉。
@@ -9989,7 +10264,8 @@ async function edKidsLoad(el, kids) {
     const above = repoAbove(kids);
     const html = edTreeEntriesHtml(r.entries || [], false) + fsNoteHtml(r, false, above);
     kids.dataset.repo = r.statusRepo || above;
-    if (!pkg) EDT.memo.set(p, { html, repo: kids.dataset.repo });
+    kids.dataset.rk = r.statusKind || '';   // 同上：编辑器左栏这棵树的行也是兄弟结构，仓库形态挂每层 .fsKids
+    if (!pkg) EDT.memo.set(p, { html, repo: kids.dataset.repo, rk: kids.dataset.rk });
     kids.innerHTML = html;
     edTreeMarkOpen();
     return true;
@@ -10912,7 +11188,7 @@ function edJumpLine(t, line) {
    ③ 跨文件批量（下半，默认收起）：按当前工作区扫描 → 明细摊出来 → 再点一次确认才落盘。
       写盘在后端走 /api/fs/replace，每一份都过 fs/save 那四道门；开着且有未保存改动的页签
       由前端放进 exclude，后端碰都不碰。 */
-const EDR = { hits: [], at: -1, bat: null, batSeq: 0, busy: false, arm: 0 };
+const EDR = { hits: [], at: -1, bat: null, batSeq: 0, busy: false, arm: 0, anchor: null, lastSel: null };
 let edRepTimer = 0;
 
 /** 这一刻是 CM6 内核在当前页签上吗（与 edJumpLine 同一个判法）。 */
@@ -10923,6 +11199,7 @@ function edRepKernelOn(t) {
 
 /** 打开弹层：查找框预填当前选中的那一段（单行、不超 120 字才填，多行大段不给查找添乱）。 */
 function edRepOpen() {
+  EDR.anchor = null; EDR.lastSel = null;   // 每次打开都从此刻的光标位置重新起算
   const t = edCur();
   if (t && t.loaded) {
     let sel = '';
@@ -10950,8 +11227,8 @@ function edRepOpen() {
 }
 
 /** 收弹层。编辑器整层收起/最小化时由 hideModal 的 fileModal 分支静默带上，不给用户多一道手续。 */
-function edRepClose() { hideModal($('#edRepModal')); }
-function edRepQuietHide() { if (!$('#edRepModal').hidden) hideModal($('#edRepModal')); }
+function edRepClose() { edRepRemember(); EDR.anchor = null; EDR.lastSel = null; hideModal($('#edRepModal')); }
+function edRepQuietHide() { edRepRemember(); if (!$('#edRepModal').hidden) hideModal($('#edRepModal')); }
 
 /* 查找替换弹层：非模态 + 可拖（用户点名）。
    根因跟编辑器那层一样：.modal 是一整屏遮罩，把框外每一寸点击都吃掉，查找时想顺手点一下正文都点不动。
@@ -11035,7 +11312,7 @@ function edRepScan(go, keepAt) {
   edRepPaintPos();
   why.textContent = EDR.hits.length ? '' : `这一页正文里没有「${q}」`;
   edRepPaintBtns(editable, EDR.hits.length > 0);
-  if (go && EDR.hits.length) edRepStep(1);
+  if (go && EDR.hits.length) edRepStep(1, { keepFocus: true });   // 输入查找字时自动定位：焦点留在查找框，不抢到正文
 }
 
 function edRepPaintPos() {
@@ -11051,23 +11328,71 @@ function edRepPaintBtns(editable, hasHits) {
   $('#repNext').disabled = !hasHits;
 }
 
-function edRepStep(step) {
+/** 当前光标在正文里的字符下标：CM6 取活动端 head；旧文本框按选区方向取活动端。 */
+function edRepCaretOff(t) {
+  if (edRepKernelOn(t)) return EDCM.view.state.selection.main.head;
+  const ta = $('#edText');
+  if (!ta) return 0;
+  return ta.selectionDirection === 'backward' ? (ta.selectionStart || 0) : (ta.selectionEnd || 0);
+}
+
+/** 当前选区的 [from, to] 字符下标（CM6 用 range 的 from/to；旧文本框用 selectionStart/End）。 */
+function edRepSelRange(t) {
+  if (edRepKernelOn(t)) {
+    const s = EDCM.view.state.selection.main;
+    return [s.from, s.to];
+  }
+  const ta = $('#edText');
+  if (!ta) return [0, 0];
+  const a = ta.selectionStart || 0, b = ta.selectionEnd || 0;
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+function edRepStep(step, opts) {
   const t = edCur();
   if (!EDR.hits.length || !t || !t.loaded || $('#edWrap').hidden) { edRepPaintPos(); return; }
-  EDR.at = (EDR.at + step + EDR.hits.length) % EDR.hits.length;
+  const n = EDR.hits.length;
+  const caret = edRepCaretOff(t);
+  // 用户口径：从光标定位的位置开始查，查到末尾再从第一行接上（反向同理）。
+  // 查找起点（EDR.anchor）在打开查找时记下；输入查找字连续自动定位时一直沿用这个起点，
+  // 只有用户手动点了正文别处（当前选区不再是上次自动定位出来的那段）才换起点。
+  const selRange = edRepSelRange(t);
+  const lastSel = EDR.lastSel;
+  const selIsAuto = !!(lastSel && selRange[0] === lastSel[0] && selRange[1] === lastSel[1]);
+  if (!selIsAuto) EDR.anchor = caret;
+  const anchor = EDR.anchor == null ? caret : EDR.anchor;
+  const curHit = EDR.at >= 0 ? EDR.hits[EDR.at] : null;
+  const onCur = !!(selIsAuto && curHit && caret >= curHit[0] && caret <= curHit[1]);
+  if (step === 0 && EDR.at >= 0) {
+    // 调用方已经指定停在第几处（替换后回显）：序号不动，只把它亮出来
+  } else if (EDR.at < 0 || !onCur) {
+    if (step < 0) {
+      let idx = -1;
+      for (let i = n - 1; i >= 0; i--) if (EDR.hits[i][0] < anchor) { idx = i; break; }
+      EDR.at = idx >= 0 ? idx : n - 1;
+    } else {
+      let idx = -1;
+      for (let i = 0; i < n; i++) if (EDR.hits[i][0] >= anchor) { idx = i; break; }
+      EDR.at = idx >= 0 ? idx : 0;
+    }
+  } else {
+    EDR.at = (EDR.at + step + n) % n;
+  }
   edRepPaintPos();
   const h = EDR.hits[EDR.at];
   if (edRepKernelOn(t)) {
     const v = EDCM.view, doc = v.state.doc;
     const from = Math.min(Math.max(0, h[0]), doc.length), to = Math.min(Math.max(from, h[1]), doc.length);
     v.dispatch({ selection: { anchor: from, head: to }, effects: AHCM.EditorView.scrollIntoView(from, { y: 'center' }) });
-    v.focus();
+    EDR.lastSel = [from, to];
+    if (!(opts && opts.keepFocus)) v.focus();
     $('#edPos').textContent = `${doc.lineAt(from).number} 行`;
     return;
   }
   const ta = $('#edText');
-  ta.focus();
+  if (!(opts && opts.keepFocus)) ta.focus();
   ta.setSelectionRange(h[0], h[1]);
+  EDR.lastSel = [h[0], h[1]];
   const before = ta.value.slice(0, h[0]).split('\n').length - 1;
   const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18.6;
   ta.scrollTop = Math.max(0, before * lh - ta.clientHeight / 2);
@@ -11117,10 +11442,12 @@ function edRepAll() {
   if (edRepKernelOn(t)) {
     const v = EDCM.view;
     v.dispatch({ selection: { anchor: first, head: first + rep.length }, effects: AHCM.EditorView.scrollIntoView(first, { y: 'center' }) });
+    EDR.lastSel = [first, first + rep.length];
     v.focus();
   } else {
     const ta = $('#edText');
     ta.setSelectionRange(first, first + rep.length);
+    EDR.lastSel = [first, first + rep.length];
     const before = ta.value.slice(0, first).split('\n').length - 1;
     const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18.6;
     ta.scrollTop = Math.max(0, before * lh - ta.clientHeight / 2);
@@ -11246,24 +11573,31 @@ async function edRepBatGo() {
 /** 编辑器重画（切页签/开关视图）时弹层还开着的那一档：文件名、计数跟着换页签走。 */
 function edRepOnRepaint() {
   if ($('#edRepModal').hidden) return;
+  EDR.anchor = null; EDR.lastSel = null;   // 换了页签/重画：起点按新页签的光标重算
   const t = edCur();
   $('#repFile').textContent = t ? t.name : '（还没打开文件）';
   $('#repFile').title = t ? t.path : '';
   edRepScan(false);
 }
 
-$('#repQ').oninput = () => edRepScan(false);
+function edRepRemember() {
+  const v = ($('#repQ') && $('#repQ').value || '').trim();
+  if (v && window.AHHist) window.AHHist.add('file.find', v);
+}
+if (window.AHHist) window.AHHist.attach($('#repQ'), 'file.find');
+$('#repQ').oninput = () => edRepScan(true);
 $('#repQ').onkeydown = (e) => {
   if (e.key !== 'Enter') return;
   e.preventDefault();
-  if (!EDR.hits.length) edRepScan(true); else edRepStep(e.shiftKey ? -1 : 1);
+  edRepRemember();
+  if (!EDR.hits.length) edRepScan(true); else edRepStep(e.shiftKey ? -1 : 1, { keepFocus: true });   // 焦点留在查找框，Enter 可连续跳
 };
 $('#repCase').onchange = () => edRepScan(false);
 $('#repR').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); edRepOne(); } };
-$('#repPrev').onclick = () => edRepStep(-1);
-$('#repNext').onclick = () => edRepStep(1);
-$('#repOne').onclick = () => edRepOne();
-$('#repAll').onclick = () => edRepAll();
+$('#repPrev').onclick = () => { edRepRemember(); edRepStep(-1); };
+$('#repNext').onclick = () => { edRepRemember(); edRepStep(1); };
+$('#repOne').onclick = () => { edRepRemember(); edRepOne(); };
+$('#repAll').onclick = () => { edRepRemember(); edRepAll(); };
 $('#edRepClose').onclick = () => edRepClose();
 $('#repBatTgl').onclick = () => edRepBatToggle();
 $('#repBatScan').onclick = () => edRepBatScan();
@@ -13756,39 +14090,43 @@ $('#resCopy').onclick = async () => {
   addEventListener('resize', () => { if (!el.hidden) resBoxRestore(); });
 })();
 
-/** 会话标题那一行：标题 + 会话号（可复制）。改名等就地刷新也走这里，否则号会被 textContent 冲掉。 */
+/** 会话标题那一行：标题只写纯文字；会话号复制固定在最右端（第九十八批，用户点单「会话复制还是放最右边」）。
+ *  改名等就地刷新也走这里，否则标题与号会被冲掉。 */
 function setSessTitle(id, title) {
-  $('#sessTitle').innerHTML = `会话 · ${esc(title || '新会话')} `
-    + `<button class="ghost mini sidbtn" data-copysid="${esc(id)}" `
-    + `title="这条会话的号（s-xxxxxxxx）。点一下复制，报问题时直接贴这个号">会话号 ${esc(id)} · 复制</button>`;
-  $('#sessTitle [data-copysid]').onclick = async () => {
-    const b = $('#sessTitle [data-copysid]');
-    try { await navigator.clipboard.writeText(b.dataset.copysid); b.textContent = '会话号已复制'; }
-    catch (e) { ahPrompt('手动复制这条会话号：', b.dataset.copysid); return; }
+  const t = $('#sessTitle');
+  t.textContent = '会话 · ' + (title || '新会话');
+  // 顶栏只给标题 22vw，太长会省略；悬停先看全名，后面 paintSessMeta 的档案长文由 tipWrite 接在这句之后
+  // （必须同时写 data-tip-base，否则 tipWrite 第一次会拿 index.html 里那句档案提示当底，把全名顶掉）。
+  t.dataset.tipBase = t.textContent;
+  t.title = t.textContent;
+  const b = $('#sessCopy');
+  if (!b) return;
+  b.hidden = false;
+  b.dataset.copysid = id;
+  b.textContent = '会话号 ' + id + ' · 复制';
+  b.onclick = async () => {
+    try { await navigator.clipboard.writeText(id); b.textContent = '会话号已复制'; }
+    catch (e) { ahPrompt('手动复制这条会话号：', id); return; }
     setTimeout(() => { b.textContent = '会话号 ' + id + ' · 复制'; }, 1200);
   };
 }
 
 /* 会话导出成 Markdown（W9）：后端只把正文回在 JSON 里，文件由浏览器下载到用户自己选的地方——
-   平台不落盘、不替人选目录（导出件里有指令原文与路径，写进工程目录等于把对话提交进版本库）。 */
-$('#sExport').onclick = async () => {
-  const id = selSession, b = $('#sExport');
+   平台不落盘、不替人选目录（导出件里有指令原文与路径，写进工程目录等于把对话提交进版本库）。
+   第九十八批：入口从顶栏按钮改到会话行尾 ⋯ 菜单，按点开的那一行会话号导出。 */
+async function exportSession(id) {
   if (!id) return;
-  b.disabled = true;
   let r;
   try { r = await jget('/api/sessions/' + encodeURIComponent(id) + '/export'); }
   catch (e) { r = { error: '请求失败：' + ((e && e.message) || e) }; }
-  b.disabled = false;
   if (!r || r.error) { await ahAlert('导出失败：' + ((r && r.error) || '后端没有回内容')); return; }
   const url = URL.createObjectURL(new Blob(['\ufeff' + r.markdown], { type: 'text/markdown;charset=utf-8' }));
   const a = document.createElement('a');
   a.href = url; a.download = r.filename || (id + '.md');
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  const old = b.textContent;
-  b.textContent = `已导出 ${r.rounds} 轮 / ${r.messages} 条`;
-  setTimeout(() => { b.textContent = old; }, 1800);
-};
+  ahSay(`已导出这条会话：${r.rounds} 轮 / ${r.messages} 条`);
+}
 
 let openSeq = 0;   // 重入防护（审查修复）：连点两条会话时旧回包晚到会把界面退回已放弃的那条
 async function openSession(id) {
@@ -13837,6 +14175,11 @@ async function openSession(id) {
   if ($(PACK_SESS.rev)) {
     $(PACK_SESS.rev).value = d.reviewAgent || '';
     renderChain(PACK_SESS);
+  }
+  if ($(PACK_SESS.plan)) {
+    $(PACK_SESS.plan).checked = !!d.plan;
+    $(PACK_SESS.planner).value = d.planner || 'auto';   // 没点名＝自动（options 已由上面的 renderChain 铺好）
+    renderPlan(PACK_SESS);
   }
   if (d.workspace) ensureDirStat(d.workspace);   // 「赛马+允许改文件会不会被硬拦」那行要有目录体检才说得准
   paintSessMeta(d);
@@ -14828,10 +15171,14 @@ function paintSessMeta(d) {
 function sessModeLine(s) {
   const nm = id => { const a = agents.find(x => x.id === id); return a ? a.name : String(id || '—'); };
   const n = (s.fanoutAgents || []).length;
-  if (s.chain) {
+  if (s.chain || s.plan) {
     const r = s.reviewAgent || cfg.chainReviewer || 'gateway';
-    return `<span class="sttxt ok">串联 · 开发→审查</span>（每一问都跑两段；审查段＝${esc(nm(r))}`
-      + (s.reviewAgent ? '，这条会话点名' : '，按配置默认') + '，固定只读）';
+    const pl = s.planner && s.planner !== 'auto' ? s.planner : '';
+    const kind = s.plan && s.chain ? '方案→开发→审查' : (s.plan ? '方案→开发' : '开发→审查');
+    return `<span class="sttxt ok">串联 · ${kind}</span>（每一问都跑${s.plan && s.chain ? '三' : '两'}段`
+      + (s.plan ? `；方案段＝${pl ? esc(nm(pl)) : '自动挑设计分最高的那家'}` : '')
+      + (s.chain ? `；审查段＝${esc(nm(r))}${s.reviewAgent ? '，这条会话点名' : '，按配置默认'}` : '')
+      + '，方案段与审查段固定只读）';
   }
   if (s.fanout) return n >= 2
     ? `<span class="sttxt ok">赛马 · ${n} 家并行</span>（${esc((s.fanoutAgents || []).map(nm).join(' vs '))} · 跑完由免费网关出一份汇总写回会话）`
@@ -14856,15 +15203,23 @@ function sessTreeSync(s) {
   }
 }
 
-async function patchSession(body) {
-  if (!selSession) return;
-  const r = await jpatch('/api/sessions/' + encodeURIComponent(selSession), body);
-  if (r.error) { sessFail('改会话失败：' + r.error); return; }
-  const e0 = $('#sessErr'); if (e0) e0.hidden = true;   // 改成功了就别把上一次的拦话留在那儿
-  sessDetail = Object.assign({}, sessDetail, r);
+async function patchSession(body, id) {
+  const sid = id || selSession;
+  if (!sid) return;
+  const r = await jpatch('/api/sessions/' + encodeURIComponent(sid), body);
+  const isCur = sid === selSession;
+  if (r.error) {
+    if (isCur) sessFail('改会话失败：' + r.error);
+    else ahAlert('改会话失败：' + r.error);
+    return;
+  }
   sessTreeSync(r);            // 左树那一份同步改掉：左边那一行立刻跟着变
-  setSessTitle(selSession, r.title);
-  paintSessMeta(sessDetail);   // 与打开会话时同一条渲染：改完名字/换完工作区，档案与落点分叉那句话一起跟着走
+  if (isCur) {
+    const e0 = $('#sessErr'); if (e0) e0.hidden = true;   // 改成功了就别把上一次的拦话留在那儿
+    sessDetail = Object.assign({}, sessDetail, r);
+    setSessTitle(sid, r.title);
+    paintSessMeta(sessDetail);   // 与打开会话时同一条渲染：改完名字/换完工作区，档案与落点分叉那句话一起跟着走
+  }
   renderSessTree();
 }
 
@@ -14876,8 +15231,12 @@ $('#sAgent').onchange = async () => {
   $('#sModel').value = '';
   await patchSession({ model: null, mode: null });
   renderChain(PACK_SESS);   // 「审查段与开发段是同一家」这行跟着换的执行者说
+  if ($('#sPlanDev')) $('#sPlanDev').value = $('#sAgent').value || '';
 };
-$('#sModel').onchange = () => patchSession({ model: $('#sModel').value || null });
+$('#sModel').onchange = () => {
+  patchSession({ model: $('#sModel').value || null });
+  if ($('#sPlanDevModel')) $('#sPlanDevModel').value = $('#sModel').value || '';
+};
 /* 会话模式（第七十九批）：只有 ACP 通道自报了 configOptions[id=mode]（如华为 DevEco 的 build/plan/goal）
    才摆这个下拉；名单读自 /api/agents/{id}/models 的 modes 字段（探测成功那轮落盘的 modes.json）。
    没报的通道整只藏——宁可不给选，也不摆一个永远空的下拉，更绝不现编模式名。 */
@@ -14984,6 +15343,30 @@ $('#sChainRev').onchange = () => {
   renderChain(PACK_SESS);
   patchSession({ reviewer: $('#sChainRev').value || null });
 };
+$('#sPlan').onchange = () => {
+  orchestExclusive(PACK_SESS, 'plan');
+  const on = $('#sPlan').checked;
+  patchSession({ plan: on, planner: on ? ($('#sPlanPlanner').value || 'auto') : null });
+  if (on) sCfgOpen('#sPlanBox', '先出方案再实现 · 方案段与实现段（改动即时生效，记在这条会话上）');
+  renderChain(PACK_SESS);
+};
+$('#sPlanPlanner').onchange = () => {
+  // 换了方案段通道：原来点名的模型是上一家的，一并清掉回到新那家的默认
+  patchSession({ planner: $('#sPlanPlanner').value || 'auto', plannerModel: null }).then(() => renderPlan(PACK_SESS));
+};
+$('#sPlanModel').onchange = () => {
+  patchSession({ plannerModel: $('#sPlanModel').value || null });
+};
+$('#sPlanDev').onchange = async () => {
+  const v = $('#sPlanDev').value || '';
+  $('#sAgent').value = v;
+  await $('#sAgent').onchange();   // 与顶栏换通道同一条路：改会话、重读模型/模式名单、清掉旧的实现段模型
+};
+$('#sPlanDevModel').onchange = () => {
+  const v = $('#sPlanDevModel').value || '';
+  $('#sModel').value = v;
+  patchSession({ model: v || null });
+};
 $('#sFanDef').onclick = () => {
   PACK_SESS.sel = new Set(defaultFan());
   renderFanout(PACK_SESS);
@@ -14991,17 +15374,21 @@ $('#sFanDef').onclick = () => {
 };
 /* 会话改名（第六十一批补，用户点单）：原来是原生 prompt()——桌面版 webview 不支持，改成平台 modal 弹层。
    Enter＝提交；Esc 交给全局的 closeTopModal（modalStack 顶层就是这一层）。 */
-$('#sRen').onclick = () => {
-  if (!sessDetail) return;
-  $('#srIn').value = sessDetail.title || '';
+let sessRenId = '';
+function renameSessionOpen(id, title) {
+  if (!id) return;
+  sessRenId = id;
+  $('#srIn').value = title || '';
   $('#srMsg').textContent = '';
   showModal($('#sessRenModal'));
   setTimeout(() => { const el = $('#srIn'); el.focus(); el.select(); }, 60);
-};
+}
 async function sessRenGo() {
   const t = $('#srIn').value.trim();
   if (!t) { $('#srMsg').textContent = '名字不能为空'; return; }
-  await patchSession({ title: t });
+  const id = sessRenId || selSession;
+  if (!id) { hideModal($('#sessRenModal')); return; }
+  await patchSession({ title: t }, id);
   hideModal($('#sessRenModal'));
 }
 $('#srOk').onclick = sessRenGo;
@@ -15009,13 +15396,6 @@ $('#srClose').onclick = () => hideModal($('#sessRenModal'));
 $('#srIn').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); sessRenGo(); }
 });
-$('#sDel').onclick = () => {
-  if (!selSession) return;
-  const n = sessDetail ? sessDetail.msgCount : 0;
-  openDelModal('session', selSession,
-    '删除会话「' + (sessDetail ? sessDetail.title : selSession) + '」',
-    n + ' 条对话 · 记忆与摘要一起清');
-};
 $('#sessNew').onclick = () => newSessionIn(selWs || '');
 
 /* 通用输入弹层（第六十四批，用户点单）：全站残留的原生 prompt() 全部改走这里——
@@ -15896,16 +16276,16 @@ function taskRowHtml(t, kids, splitFlat, cls) {
         ${t.stage ? `<span class="pill" title="串联（开发→审查）的「${esc(STAGE_ZH[t.stage] || t.stage)}」">串·${esc(STAGE_ZH[t.stage] || t.stage)}</span>`
           : (t.parentId ? '<span class="pill" title="赛马子任务">子</span>' : '')}
         ${t.parentId ? `<a class="tlink" href="#/task/${esc(t.parentId)}" title="这一行只是${t.stage ? '串联的一个分段' : '赛马的一家'}，与父任务是同一问：点开看整条链（${esc(t.parentId)}）">同一问 ↗</a>` : ''}
-        ${isChain(t) ? '<span class="pill" title="两段串联任务：开发段完成后自动起审查段（只读复核）">开发→审查</span>'
+        ${isChain(t) ? `<span class="pill" title="串联任务（${esc(chainKind(t).label)}）：${chainKind(t).n === 3 ? '方案段出方案，开发段照方案实现，开发段完成后自动起审查段（只读复核）' : chainKind(t).stages[0] === 'plan' ? '方案段先只读出方案，做完后平台自动起开发段照方案实现' : '开发段完成后自动起审查段（只读复核）'}">${esc(chainKind(t).label)}</span>`
           + `<span class="pill" title="${folded
-            ? '一次下发＝这一问：开发段与审查段折在这一行里，本行不跑模型、只汇总两段。点行上的「展开分段」看每一段，详情里另有「两段串联」页签'
-            : (splitFlat ? '你勾了「分段单列」：这一问的开发段与审查段各自占一行（老行为）。本行仍不跑模型、只汇总两段，取消勾选就折回来'
-              : '这一问名下的分段已经摊开在下面几行（点「收起分段」回到一问一行）。本行不跑模型、只汇总两段')
-          }">一问两段 · ${folded ? '分段折在本行' : (splitFlat ? '分段单列中' : '分段已摊开')}</span>` : ''}
+            ? `一次下发＝这一问：${chainKind(t).n} 段折在这一行里，本行不跑模型、只汇总各段。点行上的「展开分段」看每一段，详情里另有「${esc(chainKind(t).tab)}」页签`
+            : (splitFlat ? `你勾了「分段单列」：这一问的 ${chainKind(t).n} 段各自占一行（老行为）。本行仍不跑模型、只汇总各段，取消勾选就折回来`
+              : `这一问名下的分段已经摊开在下面几行（点「收起分段」回到一问一行）。本行不跑模型、只汇总各段`)
+          }">一问${chainKind(t).n === 3 ? '三' : '两'}段 · ${folded ? '分段折在本行' : (splitFlat ? '分段单列中' : '分段已摊开')}</span>` : ''}
         ${kids.length ? `<span class="segsum" title="这一问名下各分段现在的真实状态（父行只汇总，不跑模型）">${kids.map(k =>
             `<span class="st ${k.state}">${esc(k.stage ? (STAGE_ZH[k.stage] || k.stage) : (k.agentId || '分段'))} ${esc(ST_ZH[k.state] || k.state)}</span>`).join('')
-          }${isChain(t) && !kids.some(k => k.stage === 'review')
-            ? '<span class="pill readonly" title="审查段要等开发段跑完才创建，所以库里现在还没有这一段——不是丢了，也不是没跑">审查段 还没开始</span>' : ''}</span>` : ''}
+          }${isChain(t) ? chainPending(t, kids).map(p =>
+            `<span class="pill readonly" title="${p.why}，所以库里现在还没有这一段——不是丢了，也不是没跑">${esc(STAGE_ZH[p.stage])} 还没开始</span>`).join('') : ''}</span>` : ''}
         ${t.sessionId ? `<a class="tlink" href="#/session/${esc(t.sessionId)}" title="回到问出这一轮的会话（${esc(t.sessionId)}），接着往下问">会话</a>` : '<span class="pill" title="这一轮没有对应会话（0.9 之前下发的历史记录；界面上现在只有会话，一轮就是会话里的一次下发）">无会话</span>'}
         ${t.workdir ? `<span class="pill" title="强关联的工作目录：${esc(t.workdir)}">📁${esc(clip(baseName(t.workdir), 18))}</span>` : ''}
         ${t.budgetZero ? '<span class="pill free">免费模式</span>' : ''}
@@ -16057,6 +16437,38 @@ $('#fSess').onchange = refreshTasks;
 $('#fSplit').onchange = refreshTasks;
 
 /* ================= 任务详情 ================= */
+/** 任务详情里「停在审批请求上」那一块的正文；renderTaskDetail 与 refreshApprovals 共用一份口径。 */
+function apInlineBoxHtml(t) {
+  if (!t || !waitingAp(t)) return '';
+  const nst = cfg.notify;
+  const apHere = apReq.get(t.id);
+  return `<div class="box warn"><b>该 Agent 停在审批请求上</b>，就在下面这一步等你放行或拒绝（不用切去审批视图）：
+       ${apHere ? `<div class="ops" style="margin:7px 0">${apOptionBtns(apHere)}</div>` : '<span class="muted small">正在取这条审批的选项…</span>'}
+       ${apCdHtml(apAt.get(t.id))}。
+       ${nst && nst.onApproval && nst.enabled && nst.delivers
+        ? `到点前 ${nst.leadSec} 秒会再弹一条桌面提醒（当前通道：<b>${esc(nst.modeText || nst.mode)}</b>${nst.lastResult
+            ? ` · 这个服务最后一次实发：<span title="${escA(nst.lastResult)}">${esc(zhNotifyResult(nst.lastResult))}</span>` : ''}）。`
+        : nst && !nst.delivers
+          ? `（本机<b>没有可用的桌面通知通道</b>，只能靠这条倒计时；任务与审批流程不受影响，原因写在审批视图顶部那条里）`
+          : !nst || !nst.enabled
+            ? `（${nst ? '桌面提醒当前是关的：notify.enabled=false' : '还没取到通知状态，这不代表提醒是关着的'}，只能靠这条倒计时；可在审批视图顶部查状态）`
+            : '（审批提醒这一条在配置里关了：notify.on-approval=false；可在审批视图顶部查状态）'}
+       （这是安全闸门按设计拦的，不是故障）</div>`;
+}
+/** 待审批名单刷新后，把已打开的任务详情里那块审批提示同步补上（按钮随审批一起出现，不用重点轮次详情）。 */
+let apSlotKey = '';
+function refreshDetailApproval() {
+  const slot = $('#apInlineSlot');
+  if (!slot || !currentTask) return;
+  const a = apReq.get(currentTask.id);
+  const key = waitingAp(currentTask) ? ('wait:' + (a && a.id || '')) : '';
+  if (apSlotKey === key) return;   // 同一份审批（含倒计时）不重画，免得把正在点的焦点晃掉
+  apSlotKey = key;
+  const html = apInlineBoxHtml(currentTask);
+  slot.innerHTML = html;
+  if (html) bindApActions(slot);
+}
+
 async function openTask(id, fresh) {
   const my = ++taskSeq;
   selId = id;
@@ -16100,7 +16512,7 @@ async function openTask(id, fresh) {
       <span class="k">工作区</span><span class="v">${t.workdir ? esc(t.workdir) : '（未给目录，纯对话）'}</span>
       ${t.runDir ? `<span class="k">执行目录</span><span class="v">${esc(t.runDir)}
         <span class="pill free" title="并发改动已隔离：这家 Agent 用的是从你工作区 HEAD 新检出的独立 git 工作树，你的目录里一个字节都没改。改动看下面的 diff 交付物，要落回你的目录就点「一键采纳」；任务一结束（含失败/取消）工作树自动回收。">独立工作树 · 你的目录未被写入</span></span>` : ''}
-      <span class="k">权限档</span><span class="v">${writeState(t, t.children || []).line}${isChain(t) ? ' · <b>审查段固定只读</b>（写只发生在开发段）' : ''}${t.budgetZero ? ' · 免费模式' : ''}</span>
+      <span class="k">权限档</span><span class="v">${writeState(t, t.children || []).line}${isChain(t) ? ` · <b>${esc(chainKind(t).ro)}</b>（写只发生在${esc(chainKind(t).write)}）` : ''}${t.budgetZero ? ' · 免费模式' : ''}</span>
       <span class="k">项目说明</span><span class="v">${briefEvLine(brEv, t)}
         <span class="muted small" title="${escA('这条任务的下发口径：null＝跟随 config 的 project-brief.enabled，true/false＝这条点名。真正带了什么以左边这条留痕为准。')}">· 本条点名＝${t.injectBrief === true ? '注入' : t.injectBrief === false ? '不注入' : '跟随配置'}</span></span>
       <span class="k">成本</span><span class="v">${t.metrics && t.metrics.cost_usd == null
@@ -16108,21 +16520,7 @@ async function openTask(id, fresh) {
       <span class="k">时间</span><span class="v">建 ${fmtDT(t.createdAt)} · 起 ${fmtDT(t.startedAt)} · 止 ${fmtDT(t.finishedAt)}</span>
     </div>`;
 
-  const nst = cfg.notify;
-  const apHere = apReq.get(t.id);
-  const apBox = waitingAp(t)
-    ? `<div class="box warn"><b>该 Agent 停在审批请求上</b>，就在下面这一步等你放行或拒绝（不用切去审批视图）：
-       ${apHere ? `<div class="ops" style="margin:7px 0">${apOptionBtns(apHere)}</div>` : ''}
-       ${apCdHtml(apAt.get(t.id))}。
-       ${nst && nst.onApproval && nst.enabled && nst.delivers
-        ? `到点前 ${nst.leadSec} 秒会再弹一条桌面提醒（当前通道：<b>${esc(nst.modeText || nst.mode)}</b>${nst.lastResult
-            ? ` · 这个服务最后一次实发：<span title="${escA(nst.lastResult)}">${esc(zhNotifyResult(nst.lastResult))}</span>` : ''}）。`
-        : nst && !nst.delivers
-          ? `（本机<b>没有可用的桌面通知通道</b>，只能靠这条倒计时；任务与审批流程不受影响，原因写在审批视图顶部那条里）`
-          : !nst || !nst.enabled
-            ? `（${nst ? '桌面提醒当前是关的：notify.enabled=false' : '还没取到通知状态，这不代表提醒是关着的'}，只能靠这条倒计时；可在审批视图顶部查状态）`
-            : '（审批提醒这一条在配置里关了：notify.on-approval=false；可在审批视图顶部查状态）'}
-       （这是安全闸门按设计拦的，不是故障）</div>` : '';
+  const apBox = apInlineBoxHtml(t);
 
   /* 重试这一块的口径（改这里之前先看完）：
      - 分段任务（串联的 dev/review 段）只在这条时间线上原地重跑，<b>不给换家</b>——后端换家会直接报错，
@@ -16139,7 +16537,7 @@ async function openTask(id, fresh) {
         <b>重试前可以换一家通道 / 换一个模型</b>
         <div class="row" style="gap:6px">
           <select id="rAgent" ${isFan ? 'disabled' : ''}
-            title="${isChain(t) ? '整条链重发时这里改的是<b>开发段</b>那一家；审查段仍用上一轮那家。'
+            title="${isChain(t) ? '整条链重发时这里改的是<b>' + esc(chainKind(t).write) + '</b>那一家；其余各段仍用上一轮那几家。'
               : '留空＝交给平台按 routes.yaml 路由；选定＝强制这一家执行。'}"></select>
           <select id="rModel" disabled title="重发这一条时点名的模型；留空＝用所选通道自己的默认"></select>
         </div>
@@ -16151,31 +16549,31 @@ async function openTask(id, fresh) {
           <span class="hint err" id="rErr" hidden></span>
         </div>
         <div class="hint">指令、工作区、权限档、所属会话与这条会话的记忆都跟着原任务走；这次失败的记录与运行档案原样保留，重发是<b>另开一条新任务</b>（分段的「只重跑这一段」才原地复用段行）。${
-          isChain(t) ? ` 这条是两段串联的父任务：开发段原本是 <b>${esc(devKid ? devKid.agentId : '（还没跑出开发段）')}</b>，换的就是这一家。` : ''}${
+          isChain(t) ? ` 这条是串联（${esc(chainKind(t).label)}）的父任务：${esc(chainKind(t).write)}原本是 <b>${esc(devKid ? devKid.agentId : '（还没跑出开发段）')}</b>，换的就是这一家；方案段、审查段照旧。` : ''}${
           isFan ? ' 这条是赛马父任务：重发＝按上一轮那几家<b>并跑</b>，这里不能换成一家；要单跑一家就回首页或会话用那家单独下发一次。' : ''}</div>
       </div>` : '';
   const errBox = t.error ? `<div class="box err"><b>${esc(t.errorTitle || '执行失败')}${t.errorKind ? '（分类：' + esc(t.errorKind) + '）' : ''}</b>
       ${esc(t.errorAdvice || '')}
       <div class="raw">原始报错：${esc(t.error)}</div>
       ${canRetry ? `<div style="margin-top:9px"><button id="retryBtn" class="ghost" title="${t.stage
-        ? '只重跑这一段：段行原地复用，另一段与整条时间线不动；开发段重跑成功后会自动再起审查段'
+        ? '只重跑这一段：段行原地复用，其余各段与整条时间线不动；这一段重跑成功后会接着往下走（该起下一段就起）'
         : '同指令、同 Agent、同目录、同权限档再开一个新任务；这次失败的记录与档案原样保留。想换成别家或别的模型再跑，点开后就地选'}">${t.stage ? '只重跑这一段' : '重试这条任务'}</button>${retryPick}</div>` : ''}
     </div>` : '';
 
   const tabs = [['tl','事件时间线'],['files','改动文件'],
     ['metrics','运行指标'],['archive','运行档案'],
-    ['cmp', isChain(t) ? '两段串联' : '赛马对比']];
+    ['cmp', isChain(t) ? chainKind(t).tab : '赛马对比']];
   const kids = (t.children || []).slice().sort((a, b) =>
     (STAGE_ORDER[a.stage] ?? 9) - (STAGE_ORDER[b.stage] ?? 9));
   const chainBox = isChain(t) && kids.length
-    ? `<div class="box info"><b>两段串联进度</b>
+    ? `<div class="box info"><b>${esc(chainKind(t).tab)}进度</b>
         ${kids.map(c => `<span class="st ${c.state}">${STAGE_ZH[c.stage] || c.stage} ${ST_ZH[c.state] || c.state}</span>
           <span class="muted small">${esc(c.agentId)}</span>
           ${isTerminal(c.state)
             ? `<button class="ghost mini stageRetry" data-stage="${esc(c.id)}"
-                title="只重跑这一段：段行原地复用，上一轮的事件与运行档案都留着，另一段的结果不动。开发段重跑成功后会自动再起审查段。">只重跑这一段</button>` : ''}
+                title="只重跑这一段：段行原地复用，上一轮的事件与运行档案都留着，其余各段的结果不动。这一段重跑成功后会接着往下走。">只重跑这一段</button>` : ''}
           <a class="tlink" href="#/task/${esc(c.id)}" title="看这一段自己的时间线、指标与运行档案">看这一段</a>`).join(' · ')}
-        <div class="muted small">整条链的结论在下面的结果里（开发段产出 + 审查段清单）；两段各自的任务号是 ${esc(t.id)}-dev / ${esc(t.id)}-review。</div></div>`
+        <div class="muted small">整条链的结论在下面的结果里（各段产出依次汇总）；各段的任务号是 ${esc(kids.map(c => c.id).join(' / '))}。</div></div>`
     : '';
   const paneCmp = kids.length > 1 && isChain(t)
     ? `<div class="cmp">${kids.map(c => `<div class="col">
@@ -16184,7 +16582,7 @@ async function openTask(id, fresh) {
           c.startedAt && c.finishedAt ? fmtMs(c.finishedAt - c.startedAt) : '—'}
           · 权限 ${c.allowWrite ? '写档' : '只读'}</div>
         <div class="row"><button class="ghost mini stageRetry" data-stage="${esc(c.id)}"
-            title="只重跑这一段：另一段与整条时间线不动；开发段重跑成功后会自动再起审查段">只重跑这一段</button>
+            title="只重跑这一段：其余各段与整条时间线不动；这一段重跑成功后会接着往下走">只重跑这一段</button>
           <a class="tlink" href="#/task/${esc(c.id)}">这一段的时间线</a></div>
         <div class="body">${bodyBox(c.result || c.error || '（进行中）')}</div></div>`).join('')}</div>`
     : (t.children && t.children.length > 1)
@@ -16194,10 +16592,14 @@ async function openTask(id, fresh) {
           c.startedAt && c.finishedAt ? fmtMs(c.finishedAt - c.startedAt) : '—'}</div>
         <div class="body">${bodyBox(c.result || c.error || '（进行中）')}</div></div>`).join('')}</div>`
     : (isChain(t)
-      ? '<div class="muted">串联还没跑出第二段：开发段结束（且成功）后平台会自动起审查段。</div>'
-      : '<div class="muted">这条任务不是赛马（多 Agent 对比）任务。下发时勾「多 Agent 赛马对比」才会并排跑几家；勾「开发完自动审查」则是开发 → 审查两段串联。</div>');
+      ? `<div class="muted">串联还没跑出第二段：${chainKind(t).stages[0] === 'plan' ? '方案段' : '开发段'}结束（且成功）后平台会自动起下一段。</div>`
+      : '<div class="muted">这条任务不是赛马（多 Agent 对比）任务。下发时勾「多 Agent 赛马对比」才会并排跑几家；勾「开发完自动审查」是开发 → 审查两段，勾「先出方案再实现」是方案 → 开发两段（两个都勾＝三段）。</div>');
 
-  $('#detail').innerHTML = head + chainBox + apBox + errBox +
+  // 审批提示块给一个固定占位槽：审批是异步到达的（轮询拿到的比详情渲染晚），
+  // 过去只在这一行渲染时算一次，后到的审批要重点一次「轮次详情」才把放行/拒绝按钮画出来。
+  // 现在 refreshApprovals 拿到新待审批后直接往这个槽里补，不用点任何东西。
+  apSlotKey = '';   // 详情整个重画了：让下一次轮询按新 DOM 重新同步审批槽
+  $('#detail').innerHTML = head + chainBox + `<div id="apInlineSlot">${apBox}</div>` + errBox +
     `<div class="tabs">${tabs.map(([k, n]) =>
       `<button class="tab ${k === openTab ? 'on' : ''}" data-tab="${k}" title="切换查看">${n}</button>`).join('')}</div>
      <div class="tabpane" id="pane"></div>`;
@@ -18457,6 +18859,7 @@ async function refreshApprovals(withHistory) {
   pendingAp.clear();
   apReq.clear();
   pending.forEach(a => { pendingAp.add(a.taskId); apAt.set(a.taskId, a.createdAt); apReq.set(a.taskId, a); });
+  refreshDetailApproval();
   const apLive = new Set(pending.map(a => a.taskId));
   for (const k of [...apAt.keys()]) if (!apLive.has(k)) apAt.delete(k);
   // 草稿按审批 id 存，审批不在待处置名单里了就把那条草稿一起清掉：留着会在下一张问卷上凭空出现旧正文
@@ -18916,6 +19319,10 @@ $('#submit').onclick = async () => {
     allowWrite: $('#allowWrite').checked,
     chain: chain,
     reviewer: chain && $('#chainRev').value ? $('#chainRev').value : undefined,
+    // 方案 → 实现（第九十七批）：planner 留「自动」时后端按能力评估挑设计分最高的一家
+    plan: $('#plan').checked,
+    planner: $('#plan').checked ? ($('#planPlanner').value || 'auto') : undefined,
+    plannerModel: $('#plan').checked && $('#planModel').value ? $('#planModel').value : undefined,
     // 三态要发得出来：跟随配置＝字段不传（后端 null），注入/不注入＝true/false。
     // 用 checkbox 就只剩「勾/没勾」，会把「没配」读成「不要」，所以这里是下拉。
     injectBrief: !$('#briefMode') || $('#briefMode').value === 'follow'
@@ -18994,6 +19401,11 @@ $('#chain').onchange = () => {
   renderFanout(PACK_WS); renderChain(PACK_WS);
 };
 $('#chainRev').onchange = () => renderChain(PACK_WS);
+$('#plan').onchange = () => {
+  orchestExclusive(PACK_WS, 'plan');
+  renderChain(PACK_WS);
+};
+$('#planPlanner').onchange = () => renderPlan(PACK_WS);
 $('#briefMode').onchange = renderBriefBar;
 $('#fanDef').onclick = () => { PACK_WS.sel = new Set(defaultFan()); renderFanout(PACK_WS); };
 $('#purgeBtn').onclick = async () => {
@@ -19114,7 +19526,7 @@ setInterval(() => {
   if (!anyLive && Date.now() - lastTaskPollAt < 9000) return;
   refreshTasks();
 }, 3000);
-setInterval(() => { if (!document.hidden) refreshApprovals(view === 'approvals'); }, 5000);
+setInterval(() => { if (!document.hidden) refreshApprovals(view === 'approvals'); }, 2500);
 setInterval(() => { if (!document.hidden) tickApCountdown(); }, 1000);
 setInterval(() => { if (!document.hidden) tickLiveBar(); }, 1000);
 setInterval(() => { if (!document.hidden) refreshHeader(); }, 60000);
@@ -19198,17 +19610,110 @@ function toolsBind() {
       + (m.length > 1 ? ' · 组: ' + m.slice(1).map(x => x == null ? '∅' : x).join(' | ') : '')).join('\n');
   };
   // --- HTTP 自测 ---
+  const TLHTTP_KEY = 'agenthub.httpHistory';
+  const tlHttpNamed = h => !!(h && h.name && String(h.name).trim());
+  const tlHttpHistLoad = () => {
+    try {
+      const a = JSON.parse(localStorage.getItem(TLHTTP_KEY) || '[]');
+      const arr = Array.isArray(a) ? a.filter(x => x && typeof x === 'object') : [];
+      // 命名过的永久保留且排最前（不占 50 条上限）；未命名的只留最近 50 条
+      const named = arr.filter(tlHttpNamed).slice(0, 300);
+      const plain = arr.filter(h => !tlHttpNamed(h)).slice(0, 50);
+      return named.concat(plain);
+    } catch (e) { return []; }
+  };
+  const tlHttpHistSave = () => {
+    // 排序：已命名的在前，各自保持原有先后；清理/截断只针对未命名的
+    const named = tlHttpHist.filter(tlHttpNamed).slice(0, 300);
+    const plain = tlHttpHist.filter(h => !tlHttpNamed(h)).slice(0, 50);
+    tlHttpHist = named.concat(plain);
+    try {
+      localStorage.setItem(TLHTTP_KEY, JSON.stringify(tlHttpHist));
+    } catch (e) {
+      // 本地存储快满：先丢最老的未命名，再丢最老的已命名，尽量保住记录
+      try {
+        let p = plain.slice(0, 20), n = named.slice(0, 120);
+        tlHttpHist = n.concat(p);
+        localStorage.setItem(TLHTTP_KEY, JSON.stringify(tlHttpHist));
+      } catch (e2) { /* 还是写不进就本次窗口内留着 */ }
+    }
+  };
+  let tlHttpHist = tlHttpHistLoad();
+  const tlHttpHistPaint = () => {
+    const box = $('#tlHttpHist');
+    if (!box) return;
+    if (!tlHttpHist.length) {
+      box.innerHTML = '<div class="muted small" style="padding:2px 4px">还没有调用记录：填好方法/URL 点【发送】就会记在这里（未命名保留最近 50 次，刷新页面也还在；点【命名】可永久保留并排在最前）。</div>';
+      return;
+    }
+    box.innerHTML = tlHttpHist.map((h, i) => {
+      const named = tlHttpNamed(h);
+      const nm = named ? String(h.name).trim() : '';
+      return `<div class="tlhttp-it${named ? ' named' : ''}" data-i="${i}" title="点击把这一条填回上面的方法／URL／请求头／请求体${named ? '；已命名：永久保留并排在最前' : ''}">
+        ${named ? `<span class="tlhttp-nm" title="已命名（永久保留、排在最前，不计入 50 条上限）：${esc(nm)}">${esc(nm)}</span>` : ''}
+        <span class="tlhttp-m">${esc(h.method || 'GET')}</span>
+        <span class="tlhttp-u" title="${esc(h.url || '')}">${esc(h.url || '')}</span>
+        <span class="muted small tlhttp-s">${h.ok ? ('HTTP ' + esc(h.status)) : '失败'}${h.ms != null ? ' · ' + esc(h.ms) + 'ms' : ''}</span>
+        <span class="muted small tlhttp-t">${h.t ? new Date(h.t).toLocaleString() : ''}</span>
+        <button class="ghost mini" data-act="name" title="${named ? '重命名这条记录（留空则取消命名、恢复按最近 50 条清理）' : '给这条记录命名并永久保留（命名后不再被清理，排在前面）'}">${named ? '改名' : '命名'}</button>
+        <button class="ghost mini" data-act="resend" title="按这条记录填入并再发一次">发送</button>
+        <button class="ghost mini" data-act="del" title="删掉这一条记录">×</button>
+      </div>`;
+    }).join('');
+  };
+  $('#tlHttpHist').addEventListener('click', async e => {
+    const row = e.target.closest('.tlhttp-it');
+    if (!row) return;
+    const i = Number(row.dataset.i), h = tlHttpHist[i];
+    if (!h) return;
+    const act = e.target.closest('[data-act]');
+    if (act && act.dataset.act === 'del') {
+      tlHttpHist.splice(i, 1); tlHttpHistSave(); tlHttpHistPaint(); return;
+    }
+    if (act && act.dataset.act === 'name') {
+      const cur = tlHttpHist[i];
+      if (!cur) return;
+      const v = await ahPrompt('给这条调用记录起个名字（命名后永久保留、排在前面，不会被清理；留空则取消命名）', cur.name || '');
+      if (v === null) return;
+      cur.name = String(v).trim();
+      tlHttpHistSave(); tlHttpHistPaint();
+      return;
+    }
+    const mSel = $('#tlHttpMethod');
+    mSel.value = h.method || 'GET';
+    if (mSel.value !== (h.method || 'GET')) mSel.value = 'GET';
+    $('#tlHttpUrl').value = h.url || '';
+    $('#tlHttpHeaders').value = h.headers || '';
+    $('#tlHttpBody').value = h.body || '';
+    if (act && act.dataset.act === 'resend') $('#tlHttpSend').click();
+  });
+  $('#tlHttpHistClear').onclick = () => {
+    // 只清未命名的；命名过的按约定一直保留（要删某一条已命名的点行内 ×）
+    tlHttpHist = tlHttpHist.filter(tlHttpNamed);
+    tlHttpHistSave(); tlHttpHistPaint();
+  };
+  tlHttpHistPaint();
   $('#tlHttpSend').onclick = async () => {
     const url = $('#tlHttpUrl').value.trim(), msg = $('#tlHttpMsg'), out = $('#tlHttpOut');
     if (!url) { msg.textContent = '先填 URL'; return; }
+    const method = $('#tlHttpMethod').value;
+    const headersText = $('#tlHttpHeaders').value, bodyText = $('#tlHttpBody').value;
     const headers = {};
-    $('#tlHttpHeaders').value.split('\n').forEach(l => {
+    headersText.split('\n').forEach(l => {
       const i = l.indexOf(':');
       if (i > 0) headers[l.slice(0, i).trim()] = l.slice(i + 1).trim();
     });
     msg.textContent = '请求中…';
-    const r = await jpost('/api/tools/http', { method: $('#tlHttpMethod').value, url,
-      headers, body: $('#tlHttpBody').value });
+    const r = await jpost('/api/tools/http', { method, url, headers, body: bodyText });
+    // 调用记录：成功失败都记（新的一条排在未命名的最上面；已命名的永久保留在最前）；
+    // 请求头/体过大时截断免得塞爆本地存储
+    tlHttpHist.unshift({
+      t: Date.now(), method, url, ok: !!(r && !r.error), status: r && r.status, ms: r && r.ms,
+      headers: headersText.length > 8000 ? headersText.slice(0, 8000) : headersText,
+      body: bodyText.length > 20000 ? bodyText.slice(0, 20000) : bodyText
+    });
+    tlHttpHistSave();   // 里面排序（命名在前）并把未命名的截到最近 50 条
+    tlHttpHistPaint();
     if (!r || r.error) { msg.textContent = ''; out.textContent = '✗ ' + ((r && r.error) || '请求失败'); return; }
     msg.textContent = r.status + ' · ' + r.ms + 'ms · ' + r.bytes + ' 字节';
     let body = r.body || '';

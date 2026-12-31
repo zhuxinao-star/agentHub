@@ -382,10 +382,39 @@ tr.agentoff td .pill { opacity: .7; }
 table.tb, table.mt { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
 table.tb th, table.mt th { text-align: left; color: var(--fg2); font-weight: 600; background: var(--card2); }
 table.tb th, table.tb td, table.mt th, table.mt td { padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-/* Agents 页紧凑表（第六十一批改）：单行高、能力列窄排、整表横向可滚不挤竖字 */
+/* Agents 页紧凑表（第六十一批改）：单行高、能力列窄排。
+   第九十七批（用户点单「不要横向滚动条，一行展示所有内容，展示不完的 tips 显示」）：
+   整表钉死 100% 宽 + table-layout:fixed，每格按比例分宽；放不下的字省略号截掉、全文在 title 里。
+   原来是 display:block + overflow-x:auto（11 列挤出滚动条），现在整张表永远与卡片同宽。
+   维护按钮收进行尾的 »（.agentmenu 弹层），行里只剩「擅长 ××」药丸与 »。 */
+table.agenttb { table-layout: fixed; width: 100%; }
 table.agenttb td, table.agenttb th { padding: 5px 8px; vertical-align: middle; white-space: nowrap; }
-table.agenttb { display: block; overflow-x: auto; }
-table.agenttb td .muted.small { white-space: nowrap; }
+table.agenttb th { font-size: 12px; color: var(--muted); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+table.agenttb td.clip { overflow: hidden; text-overflow: ellipsis; }
+table.agenttb td.clip .muted.small { display: inline; }
+table.agenttb td.capc .pill { margin-right: 4px; }
+table.agenttb td.capc .more { margin-left: 0; }
+table.agenttb tr[data-arow] { cursor: pointer; }
+table.agenttb tr[data-arow]:hover td { background: var(--hover); }
+table.agenttb button.more { padding: 1px 7px; font-weight: 700; }
+/* 列宽（10 列）：Agent 列最宽放名字＋id，其余按内容长短分 */
+table.agenttb th:nth-child(1) { width: 17%; } table.agenttb th:nth-child(2) { width: 8.5%; }
+table.agenttb th:nth-child(3) { width: 5.5%; } table.agenttb th:nth-child(4) { width: 13%; }
+table.agenttb th:nth-child(5) { width: 6.5%; } table.agenttb th:nth-child(6) { width: 10%; }
+table.agenttb th:nth-child(7) { width: 11%; } table.agenttb th:nth-child(8) { width: 8%; }
+table.agenttb th:nth-child(9) { width: 10%; } table.agenttb th:nth-child(10) { width: 10.5%; }
+/* 展开行：左边五维评分条、右边结论与依据 */
+table.agenttb tr.caprow td { white-space: normal; background: var(--card2); padding: 10px 12px 12px 28px; cursor: pointer; }
+.caps { display: flex; gap: 10px 22px; flex-wrap: wrap; align-items: flex-start; }
+.capbars { flex: 0 0 230px; display: flex; flex-direction: column; gap: 5px; }
+.capbar { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.capbar .capnm { flex: 0 0 52px; color: var(--fg2); }
+.capbar .captr { flex: 1 1 auto; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.capbar .captr i { display: block; height: 100%; background: var(--acc); border-radius: 4px; }
+.capbar b { flex: 0 0 20px; text-align: right; font-weight: 600; }
+.capinfo { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; line-height: 1.55; }
+.agentmenu { padding: 8px; display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+.agentmenu button { text-align: left; }
 .mt .ok { color: var(--ok); }
 table.tb td:first-child { white-space: nowrap; }
 .kv { display: grid; grid-template-columns: 92px 1fr; gap: 4px 10px; font-size: 13px; }
@@ -1811,7 +1840,7 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
    实测（1680x1050，赛马会话）：卡内容 1186px 高、盒子只 940px，多出来的 246px 直接画到卡片外面，
    压住了下面那一行的轮次列表与详情——赛马才炸是因为参赛席名单把 #sessBar 从 166px 顶到 804px。
    旁边那条 .side 一直是 overflow:auto，这里补上同一个规矩：限高的盒子必须自己滚，不许往外溢。 */
-.sess .scolly { max-height: calc(100vh - 110px); display: flex; flex-direction: column; overflow: auto; }
+.sess .scolly { max-height: calc(100vh - 110px); display: flex; flex-direction: column; overflow: auto; container-type: inline-size; }
 
 /* ---------- 右侧抽屉：记忆与文件共用一个位置，互斥展开 ----------
    两个都收起时这一格只剩一条竖标签；点标签展开对应那一栏，另一栏自动收起——一屏最多看一个。
@@ -1897,11 +1926,11 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
    顶栏这一排放得下就是一排，放不下让它自己换行：拉开到 48 以后，1400 宽 + 右边抽屉打开那一档主栏只剩 487px，
    四颗按钮要 501px——原来写 nowrap，实测最后一颗「按会话号看结果」被切掉 14px（字都看不全，还压到抽屉那边）。
    换行只在这一档发生，宽档一个像素都没变；宁可多一行，也不要切字。 */
-.sessbtns { flex: none; flex-wrap: wrap; }
-.sessbtns, .foldbar { padding-left: 15%; gap: 8px; }
-.sessbtns button + button, .foldbar button.mini + button.mini { margin-left: 40px; }
-.sessbtns button, .foldbar button.mini { margin-left: 0; }
-.sessbtns button { flex: none; white-space: nowrap; }
+/* 第九十八批：顶栏那四颗（导出/改名/删除/立即重读）收进会话行尾 ⋯ 菜单，.sessbtns 不再用；
+   .foldbar 仍给独占一行的老场景留 15% 缩进，会话顶栏里由 .sesshead .foldbar 归零。 */
+.foldbar { padding-left: 15%; gap: 8px; }
+.foldbar button.mini + button.mini { margin-left: 40px; }
+.foldbar button.mini { margin-left: 0; }
 .msgs { flex: 1 1 auto; min-height: 200px; max-height: 52vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 10px; background: var(--card2); }
 /* 一轮＝一条提问 + 它后面的所有回答。折叠时只留这一行头部（第几轮/任务号/问题首行/状态/时间恒显）。 */
 /* 这里不能写 overflow:hidden：它会让 .rhead 的 sticky 失效（吸顶就变成"跟着滚走"）。圆角改由首尾子元素自己收。 */
@@ -1922,19 +1951,45 @@ button.resround.on { outline: 2px solid var(--acc); outline-offset: 1px; font-we
 .round > .msg.assistant { border-left: 3px solid var(--ok); }
 .foldbar { display: flex; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; } /* 间距不在这条里写：由上面 .sessbtns,.foldbar 那条统一管 */
 .foldbar .muted { font-size: 12px; }
+/* 会话页顶栏精简（第九十七批，用户点单「四行能不能优化」）：四行并成两行。
+   ① 标题行：轮次工具条（全部展开/折叠/弹屏/搜指令）并进「会话」标题那一行的右半边，不再独占一行；
+   ② 第一行：通道 / 模型 / 模式 三个下拉在左，导出 / 改名 / 删除会话 / 按会话号看结果 四颗靠右成簇——
+      原来那 15% 缩进与 40px 拉开是给独占一行时用的，挤在同一行后只留 6px，主栏窄到放不下时整簇自己换行；
+   ③ 第二行：五个勾横排不换行（gap 10/16 照旧）。
+   配置块（赛马名单、审查段、方案段）勾上就进弹层，不占这里的高度。 */
+/* 一行到底（flex-wrap: nowrap）：标题与工具条一起让位收窄，复制按钮永远留在最右；窄屏才允许折行。 */
+.sesshead { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px 10px; margin-bottom: 6px; }
+.sesshead h2 { margin: 0; min-width: 0; }
+/* 标题太长时自己省略收窄，别把工具条和复制按钮挤到第二行（2026-12-28 实测 1280 宽下 h2 撑 433px 导致 #sessCopy 掉行）；
+   列被右侧抽屉挤窄时也是它缩（不换行），min-width 放到 48px 就够放个「会话…」。 */
+#sessTitle { flex: 0 1 auto; min-width: 48px; max-width: 22vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 第九十八批（用户点单）：轮次工具条 + 搜索框占满这一行，按钮大小不变、彼此拉开不挤成一团；
+   搜索框吃掉剩余宽度（flex:1 1 auto），所以大屏下空隙全落在输入框上，几颗按钮不会飘散。
+   「按会话号看结果」排在它后面，「会话号复制」固定最右端（margin-left:auto 在工具条隐藏时也把两颗顶到右边）。 */
+.sesshead .foldbar { flex: 1 1 auto; flex-wrap: nowrap; justify-content: space-between; margin: 0; padding-left: 0; gap: 10px; min-width: auto; }
+.sesshead .foldbar > button.mini { flex: none; }
+.sesshead .foldbar button.mini + button.mini { margin-left: 0; }
+#sResById { flex: none; white-space: nowrap; margin-left: auto; }
+#sessCopy { flex: none; white-space: nowrap; margin-left: 0; }
+/* 通道 / 模型 / 模式 三个下拉必须排在同一行（用户 2026-12-27 实报：写成可换行后每个 select 都是 width:100%，
+  被 flex-wrap 一个顶一行，三行叠起来占掉半屏）。这里不许换行：三个下拉平分剩余宽度（flex:1 1 0，基准宽度 0，
+   不再吃全局 select width:100%），按钮簇靠右固定宽度。 */
+.sessrow { flex-wrap: nowrap; gap: 6px; align-items: center; }
+.sessrow select { min-width: 0; width: auto; flex: 1 1 0; }
+/* 勾选那一排照旧允许换行（fanbox 展开时占满一行；硬写 nowrap 会把五个勾挤成竖排字）。 */
+.sessbar .checks { flex-wrap: wrap; }
 /* label 自带「上 10px 下 4px」的行距；搜索框是同一排按钮的一部分，不能让它把这一排撑成两行高。 */
-.roundsearch { display: flex; align-items: center; flex: 0 1 300px; min-width: 220px; gap: 6px;
+.roundsearch { display: flex; align-items: center; flex: 1 1 60px; min-width: 110px; gap: 6px;
   margin: 0; color: var(--fg2); font-size: 12px; }
 .roundsearch > span { flex: none; white-space: nowrap; }
-.roundsearch input[type="search"] { flex: 1 1 auto; width: 170px; min-width: 100px;
+.roundsearch input[type="search"] { flex: 1 1 auto; width: auto; min-width: 48px;
   height: 24px; min-height: 24px; padding: 2px 8px; font-size: 12px; border-color: var(--muted); }
 .roundsearch button { flex: none; min-height: 24px; padding: 2px 9px; }
 #mfSearchSt { flex: none; align-self: center; white-space: nowrap; }
 #mfSearchSt.err { color: var(--err); margin: 0; }
-@media (max-width: 900px) {
-  .roundsearch { flex-basis: 100%; }
-  .roundsearch input[type="search"] { width: auto; }
-}
+/* 中间列被右侧「文件/记忆」抽屉挤窄时（栅格 auto 列吃掉 ~360px，视口媒体查询看不出来）：
+   不换行——按钮保持原尺寸，标题（#sessTitle）和搜索框（.roundsearch input）按需缩窄/省略，
+   搜索框最低 48px，仍放不下时标题跟着缩到 48px，会话号复制始终贴最右（第九十八批返修二，用户明确不要两行）。 */
 /* 引用历史轮次：每一轮行尾一枚「引用」，选中的在提问框上方排成可移除的引用卡。 */
 /* button.mini 的通用规则带 margin-left:auto；轮次行里有两枚动作按钮，不归零会把它们顶成几段空白。 */
 .rhead button.mini { margin-left: 0; }
@@ -2580,8 +2635,10 @@ button:focus-visible, .btnlink:focus-visible, .nav:focus-visible, .tab:focus-vis
 /* 会话行精简后只剩一行标题，条与条之间看不出界线（用户实报「会话之间也要有样式，像工作区一样分明」）：
    每条会话画成一张独立的小卡——四边描边、圆角、条间留间距，与上面的工作区卡同一套观感；
    选中的那条强调色描边 + 左侧粗条，悬停只亮描边。 */
-#sessTree.lean .srow { border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 6px;
+#sessTree.lean .srow { display: flex; align-items: center; gap: 6px;
+  border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 6px;
   padding: 7px 10px; margin: 0 0 6px 16px; background: var(--card); text-align: left; }
+#sessTree.lean .srow .t { flex: 1 1 auto; min-width: 0; }
 #sessTree.lean .srow:last-child { margin-bottom: 2px; }
 #sessTree.lean .srow:hover { border-color: var(--acc); background: var(--card2); }
 #sessTree.lean .srow.sel { border-color: var(--acc); border-left-width: 3px; background: var(--sel); font-weight: 600; }
@@ -2594,6 +2651,13 @@ button:focus-visible, .btnlink:focus-visible, .nav:focus-visible, .tab:focus-vis
 #sessTree.lean .wsg .wact::before { content: attr(data-ic); font-size: 13px; }
 #sessTree.lean .wsg .wact[data-newws] { color: var(--acc); }
 #sessTree.lean .wsg .wact:hover { border-color: var(--acc); color: var(--acc); background: var(--hover); }
+/* 会话行尾 ⋯（第九十八批）：导出/改名/删除/立即重读收进点开才显示的菜单；图标样式跟工作区那三枚小图标同一套 */
+#sessTree.lean .srow .srowmore { flex: none; width: 24px; height: 24px; padding: 0; margin: 0; font-size: 0; line-height: 22px;
+  text-align: center; border-color: var(--line); background: var(--card); color: var(--fg2); user-select: none; }
+#sessTree.lean .srow .srowmore::before { content: attr(data-ic); font-size: 15px; }
+#sessTree.lean .srow .srowmore:hover, #sessTree.lean .srow .srowmore:focus-visible { border-color: var(--acc); color: var(--acc); background: var(--hover); }
+#sessMenu .muted { padding: 2px 10px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+#sessMenu .navpopitem[disabled] { opacity: .45; cursor: not-allowed; }
 
 /* ---------- Agent 列表「关联模型」弹层：来源按平台分组，每组一列可勾的模型 ---------- */
 .ambar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 8px; }
@@ -2627,3 +2691,62 @@ button:focus-visible, .btnlink:focus-visible, .nav:focus-visible, .tab:focus-vis
 .fsn > .expbtn { width: 18px; }
 .fsn > .expbtn + .fsmore { margin-left: -3px; }
 .fsn .vcsbtn.fsmore { width: 18px; }
+
+/* ==================== 搜索历史下拉（Ctrl+F／全局搜索共用，挂在 body 上固定定位） ==================== */
+.ah-hist {
+  position: fixed; z-index: 99999; background: var(--bg2, #fff); color: var(--fg, #222);
+  border: 1px solid var(--line, #ccc); border-radius: 6px;
+  box-shadow: 0 6px 22px rgba(0,0,0,.22); max-height: 320px; overflow: auto;
+  padding: 3px; font-size: 12px; box-sizing: border-box;
+}
+.ah-hist[hidden] { display: none; }
+.ah-hist-h {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 2px 6px 3px; color: var(--muted, #888); font-size: 11px;
+}
+.ah-hist-clr {
+  background: none; border: none; color: var(--acc, #2a6df4); cursor: pointer;
+  font-size: 11px; padding: 0 2px; box-shadow: none;
+}
+.ah-hist-it {
+  padding: 4px 6px; border-radius: 4px; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ah-hist-it:hover, .ah-hist-it.cur { background: var(--sel, #dbe8ff); }
+
+/* ==================== 工具箱 HTTP 自测：调用记录（最近 50 次） ==================== */
+.tlhttp-hist { max-height: 190px; overflow: auto; border: 1px solid var(--line, #ddd); border-radius: 6px; padding: 2px; }
+.tlhttp-hist:empty { display: none; }
+.tlhttp-it {
+  display: flex; align-items: center; gap: 6px; padding: 3px 5px; border-radius: 4px;
+  cursor: pointer; font-size: 12px; line-height: 1.4;
+}
+.tlhttp-it:hover { background: var(--sel, #eef4ff); }
+.tlhttp-m { flex: none; font-weight: 600; font-size: 11px; min-width: 44px; color: var(--acc, #2a6df4); }
+.tlhttp-u { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+.tlhttp-s { flex: none; white-space: nowrap; }
+.tlhttp-t { flex: none; white-space: nowrap; font-size: 10.5px; color: var(--muted, #888); }
+.tlhttp-it button { flex: none; padding: 0 5px; min-height: 0; height: 20px; line-height: 18px; font-size: 11px; }
+
+/* HTTP 调用记录：命名后的记录（永久保留、排最前） */
+.tlhttp-it.named { background: color-mix(in srgb, var(--acc, #2a6df4) 7%, transparent); }
+.tlhttp-nm {
+  flex: 0 1 auto; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--acc, #2a6df4); font-weight: 600; font-size: 11.5px; padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--acc, #2a6df4) 45%, transparent); border-radius: 4px;
+}
+
+/* 工具箱里默认折叠的维护卡（数据源维护 / Redis 连接维护）：整行、点标题展开 */
+.box.tlfold > summary.tlfold-sum {
+  display: flex; align-items: baseline; gap: 10px; cursor: pointer; list-style: none; user-select: none;
+  padding: 0; margin: 0;
+}
+.box.tlfold > summary.tlfold-sum::-webkit-details-marker { display: none; }
+.box.tlfold > summary.tlfold-sum::before {
+  content: "▸"; color: var(--muted, #888); font-size: 12px; flex: none;
+}
+.box.tlfold[open] > summary.tlfold-sum::before { content: "▾"; }
+.box.tlfold > summary.tlfold-sum h2 { display: inline; margin: 0; }
+.box.tlfold > summary.tlfold-sum .tlfold-tip { margin-left: auto; flex: none; font-weight: 400; }
+.box.tlfold[open] > summary.tlfold-sum .tlfold-tip { visibility: hidden; }
+.box.tlfold[open] > summary.tlfold-sum { margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line, #ddd); }

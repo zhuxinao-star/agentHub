@@ -64,6 +64,10 @@ public final class SessionService {
 
     public SessionService(Config cfg, Db db) { this.cfg = cfg; this.db = db; }
 
+    /** 会话上的「方案 → 实现」偏好（第九十七批）；没装配＝所有会话都当没勾方案。 */
+    private volatile ChainPrefs chainPrefs;
+    public void setChainPrefs(ChainPrefs p) { this.chainPrefs = p; }
+
     /** 双向依赖由 Beans 装配后回填（构造期成环会起不来）。 */
     public void setTaskService(TaskService t) { this.tasks = t; }
 
@@ -356,7 +360,7 @@ public final class SessionService {
             Task t = tasks.createAndStart(new TaskService.NewTask(req.prompt(), req.agent(), req.workdir(),
                 req.budgetZero(), req.fanout(), req.fanoutAgents(), req.allowWrite(), req.model(),
                 s.id(), context, req.chain(), req.reviewer(), req.injectBrief(), req.attachments(),
-                req.skills(), req.mode()));
+                req.skills(), req.mode(), req.planner(), req.plannerModel()));
             log.info("下发即会话 {}（目录={}）← 指令 {} 字符，上下文 {} 字符 → 任务 {}", s.id(),
                 s.workspacePath().isEmpty() ? "(不绑定目录)" : s.workspacePath(),
                 req.prompt().length(), context.length(), t.id);
@@ -466,11 +470,14 @@ public final class SessionService {
         // 带图也一样按这条问题自己的 attachments 走：会话顶栏没有「图」这一档，上一轮贴过不代表这一轮还贴。
         // 通道／模型是唯一的例外（第五十六批①）：那一条明写了「只影响这一次」，所以下面喂的是
         // agent/model 这两个局部变量，而 s.agentId() / s.model() 不参与改写，也不写回库里。
+        ChainPrefs.Plan plan = chainPrefs == null ? ChainPrefs.Plan.OFF : chainPrefs.get(sessionId);
         Task t;
         try {
             t = tasks.createAndStart(new TaskService.NewTask(prompt, agent, workdir,
                 s.budgetZero(), s.fanout(), s.fanoutAgents(), s.allowWrite(), model, sessionId, context,
-                s.chain(), s.reviewAgent(), null, images, List.of(), mode));
+                s.chain(), s.reviewAgent(), null, images, List.of(), mode,
+                plan.plan() ? (plan.planner() == null ? cfg.chainPlanner : plan.planner()) : null,
+                plan.plan() ? plan.plannerModel() : null));
         } catch (RuntimeException e) {
             try {
                 db.deleteMessage(userMsg);

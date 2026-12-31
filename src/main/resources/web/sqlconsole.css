@@ -432,6 +432,11 @@
 /* 说明行只在真有进度／错误原话时出现；空着不占一行（第 82 轮） */
 #v-sqlconsole .sq-ob-host .cs-browse-note { font-size: 11px; margin-top: 2px; min-height: 0; }
 .sq-modal .cs-browse-note:empty { display: none; }
+/* 「包内子程序」命中行右侧的 属主.包名：限宽并让位给过程名——以前它没限宽，把过程名挤成只剩一个字 */
+#v-sqlconsole .cs-pkg-hit-src {
+  flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted); font-size: 10.5px;
+}
 #v-sqlconsole .sq-ob-host .cs-brow-mems { margin-left: 16px; }
 #v-sqlconsole .sq-ob-host .cs-brow-more { padding-left: 16px; }
 #v-sqlconsole .sq-ob-host .cs-browse-note { font-size: 11px; margin-top: 4px; }
@@ -458,11 +463,75 @@
 #v-sqlconsole .sq-sheets-row > button { flex: none; }
 #v-sqlconsole .sq-editor-wrap {
   flex: 1 1 auto; min-height: 150px; padding: 8px 10px 4px; position: relative; overflow: hidden;
+  display: flex; flex-direction: column;
 }
+#v-sqlconsole .sq-editor-row { flex: 1 1 auto; min-height: 0; display: flex; gap: 6px; }
+#v-sqlconsole .sq-editor-host { flex: 1 1 auto; min-width: 0; height: 100%; min-height: 0; }
 #v-sqlconsole .sq-editor-wrap #csSql {
   width: 100%; height: 100%; min-height: 0; margin: 0; resize: none; box-sizing: border-box;
 }
 #v-sqlconsole .sq-editor-wrap .CodeMirror { height: 100%; box-sizing: border-box; }
+/* 包体／包头源码左侧的过程大纲（从当前语句框扫 PROCEDURE/FUNCTION，点一行定位到定义处） */
+#v-sqlconsole .cs-outline {
+  flex: none; width: 230px; min-width: 110px; max-width: 55%; overflow: auto;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--bg2);
+  padding: 3px; font-size: 11px; box-sizing: border-box;
+}
+#v-sqlconsole .cs-outline[hidden] { display: none; }
+/* 大纲与代码区之间的左右拖动手柄：红框处要能左右拉动调宽 */
+#v-sqlconsole .cs-outline-split {
+  flex: none; width: 7px; margin: 0 -2px; cursor: col-resize; touch-action: none; position: relative;
+}
+#v-sqlconsole .cs-outline-split::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: var(--line);
+}
+#v-sqlconsole .cs-outline-split:hover::after, #v-sqlconsole .cs-outline-split.drag::after {
+  left: 2px; width: 3px; background: var(--acc);
+}
+#v-sqlconsole .cs-outline[hidden] + .cs-outline-split { display: none; }
+#v-sqlconsole .cs-outline-h {
+  display: flex; align-items: center; gap: 4px; padding: 3px 5px; font-weight: 600;
+  font-size: 11.5px; color: var(--fg2); border-bottom: 1px solid var(--line); margin-bottom: 2px;
+}
+#v-sqlconsole .cs-outline-h .cs-outline-cnt { margin-left: auto; color: var(--muted); font-weight: 400; }
+#v-sqlconsole .cs-outline-it {
+  display: flex; align-items: center; gap: 4px; padding: 2px 4px; border-radius: 4px;
+  cursor: pointer; min-height: 20px; line-height: 1.35;
+}
+#v-sqlconsole .cs-outline-it:hover { background: var(--hover); }
+#v-sqlconsole .cs-outline-it.cur { background: var(--sel); }
+/* 过程名要能看全：字号小一点，长名字自动折行（不再用省略号截断） */
+#v-sqlconsole .cs-outline-it { align-items: flex-start; }
+#v-sqlconsole .cs-outline-it .sq-badge { font-size: 10px; padding: 0 4px; flex: none; margin-top: 1px; }
+#v-sqlconsole .cs-outline-nm {
+  flex: 1 1 auto; min-width: 0; white-space: normal; word-break: break-all;
+  font-size: 10.5px; line-height: 1.3;
+}
+#v-sqlconsole .cs-outline-line { flex: none; color: var(--muted); font-size: 10px; margin-top: 1px; }
+/* 大纲行后面的执行／调试小按钮：紧跟在行号后面 */
+#v-sqlconsole .cs-outline-acts { flex: none; display: flex; gap: 2px; margin-left: 2px; }
+#v-sqlconsole .cs-outline-acts button {
+  padding: 0 3px; min-height: 0; height: 17px; line-height: 15px; font-size: 10px; border-radius: 4px;
+}
+/* 点中的那一条要一眼看出来：底色压深 + 左侧一道强调条 */
+#v-sqlconsole .cs-outline-it.cur {
+  background: color-mix(in srgb, var(--acc) 30%, var(--bg2));
+  box-shadow: inset 3px 0 0 var(--acc);
+  font-weight: 600;
+}
+
+/* 对象树单击节点：被点的一行底色压深；上层节点（类别／属主／包）铺一层浅一档的底，
+   让人一眼看出「点了哪一行、它在哪个平台／包下面」。追加在文件末尾以压过前面的 --sel 规则。 */
+.sq-modal .cs-brow-cat.sel, .sq-modal .cs-brow-own.sel, .sq-modal .cs-brow-it.sel,
+.sq-modal .cs-brow-sub.sel {
+  background: color-mix(in srgb, var(--acc) 32%, var(--bg2));
+  box-shadow: inset 3px 0 0 var(--acc);
+  font-weight: 600;
+}
+.sq-modal .cs-brow-cat.sel-path, .sq-modal .cs-brow-own.sel-path, .sq-modal .cs-brow-it.sel-path {
+  background: color-mix(in srgb, var(--acc) 17%, var(--bg2));
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--acc) 70%, transparent);
+}
 /* ---------- 语句框里的查找与替换（第 88 轮）：Ctrl+F／Ctrl+H 唤出，浮在编辑框右上 ---------- */
 #v-sqlconsole .cs-findbar {
   position: absolute; top: 14px; right: 20px; z-index: 30;

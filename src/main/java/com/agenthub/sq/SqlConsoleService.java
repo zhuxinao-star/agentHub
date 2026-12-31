@@ -542,8 +542,12 @@ public class SqlConsoleService {
     }
     /** 环境行上的库类型：db_type 优先，空着按 JDBC 串认 */
     public static String dbTypeOf(Map<String, Object> env) {
+        String url = env.get("db_url") == null ? null : String.valueOf(env.get("db_url"));
+        // TDSQL-PG（jdbc:tdsql-pg:）是 PostgreSQL 系协议：按 URL 强制认成 opengauss 适配器，
+        // 老数据源里若误选成 tidb（MySQL 协议）也不至于一路连错——URL 前缀是确定的，优先于旧库类型
+        if (url != null && url.toLowerCase(Locale.ROOT).startsWith("jdbc:tdsql")) return "opengauss";
         String t = env.get("db_type") == null ? null : String.valueOf(env.get("db_type"));
-        return t == null || t.isBlank() ? detectType((String) env.get("db_url")) : t;
+        return t == null || t.isBlank() ? detectType(url) : t;
     }
     // ---------------------------------------------------------------- ⑤ 对象名清单（第 65 轮：⑥ 台写语句时的表名提示）
     /**

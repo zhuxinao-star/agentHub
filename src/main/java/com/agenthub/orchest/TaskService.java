@@ -102,7 +102,7 @@ public final class TaskService {
         this.worktrees = new com.agenthub.artifact.Worktrees(cfg);
         this.slots = new Semaphore(cfg.maxRunning);
         adapters.put(Kind.OPENAI_COMPAT, new GatewayAdapter(cfg, secrets));
-        adapters.put(Kind.CLI_HEADLESS, new CliHeadlessAdapter());
+        adapters.put(Kind.CLI_HEADLESS, new CliHeadlessAdapter(cfg));
         adapters.put(Kind.ACP, new AcpAdapter(cfg, db));
         writerAdapter = new GatewayWriterAdapter(cfg, secrets);
         agentAdapter = new GatewayAgentAdapter(cfg, secrets, hub);
@@ -152,15 +152,41 @@ public final class TaskService {
                           List<String> skills,
                           /** ACP 会话模式点名（第七十九批，deveco 的 build/plan/goal）：null/空＝通道默认。
                            *  只有自报 configOptions[id=mode] 的 ACP 通道认它，其余通道带着会在下发处明说被忽略。 */
-                          String mode) {
+                          String mode,
+                          /** 方案段（第九十七批）：null＝不出方案直接做；给了＝先由这一家（{@code 出方案}）只读出实施方案，
+                           *  实施方案连同原指令再交给执行者落地。可与 {@code chain} 叠加成「方案 → 实现 → 审查」三段。 */
+                          String planner,
+                          /** 方案段点名的模型（第九十七批）：null/空＝方案段用那家通道自己的默认模型。
+                           *  与 {@code model}（开发段/实现段的模型）分开，两家可以是不同通道、不同模型。 */
+                          String plannerModel) {
 
-        /** 老调用点（还没接技能点名的）：skills 一律空表，与第六十二批行为完全一致。 */
+        /** 还没接「方案段模型」的老调用点：plannerModel 空，方案段用通道默认。 */
+        public NewTask(String prompt, String agent, String workdir, boolean budgetZero,
+                       boolean fanout, List<String> fanoutAgents, boolean allowWrite,
+                       String model, String sessionId, String context, boolean chain,
+                       String reviewer, Boolean injectBrief, List<AgentAdapter.Image> attachments,
+                       List<String> skills, String mode, String planner) {
+            this(prompt, agent, workdir, budgetZero, fanout, fanoutAgents, allowWrite, model,
+                sessionId, context, chain, reviewer, injectBrief, attachments, skills, mode, planner, null);
+        }
+
+        /** 老调用点（还没接方案段的）：planner 一律空，行为完全一致。 */
+        public NewTask(String prompt, String agent, String workdir, boolean budgetZero,
+                       boolean fanout, List<String> fanoutAgents, boolean allowWrite,
+                       String model, String sessionId, String context, boolean chain,
+                       String reviewer, Boolean injectBrief, List<AgentAdapter.Image> attachments,
+                       List<String> skills, String mode) {
+            this(prompt, agent, workdir, budgetZero, fanout, fanoutAgents, allowWrite, model,
+                sessionId, context, chain, reviewer, injectBrief, attachments, skills, mode, null, null);
+        }
+
+        /** 更老的调用点（还没接技能点名的）：skills 一律空表。 */
         public NewTask(String prompt, String agent, String workdir, boolean budgetZero,
                        boolean fanout, List<String> fanoutAgents, boolean allowWrite,
                        String model, String sessionId, String context, boolean chain,
                        String reviewer, Boolean injectBrief, List<AgentAdapter.Image> attachments) {
             this(prompt, agent, workdir, budgetZero, fanout, fanoutAgents, allowWrite, model,
-                sessionId, context, chain, reviewer, injectBrief, attachments, List.of(), null);
+                sessionId, context, chain, reviewer, injectBrief, attachments, List.of(), null, null, null);
         }
     }
 
@@ -221,56 +247,93 @@ public final class TaskService {
             parent.sessionId, effective.length(), brief.state(), brief.injectedChars(), gm.state(), gm.injected(),
             sk.state(), sk.count(), sk.injected(), pinned.state(), pinned.count(), pinned.injected(), imgs.size());
 
-        if (req.chain()) {
+        // 串联的两种形状（第九十七批加了前一种）：
+        //   方案 → 实现（可再接审查）：擅长出方案的那家先只读写实施方案，方案连同原指令交给执行者落地；
+        //   开发 → 审查（原来的 W3）：执行者先做，再由审查者只读复核。
+        boolean planFirst = blankToNull(req.planner()) != null;
+        if (req.chain() || planFirst) {
             if (req.fanout()) {
-                throw new IllegalArgumentException("串联（开发→审查）与赛马不能同时勾：赛马是同一条指令多家并跑对比，"
-                    + "串联是一家做完再由第二段复核。要么取消赛马只留一家进串联，要么这次先不串联。");
+                throw new IllegalArgumentException("串联（方案→实现 / 开发→审查）与赛马不能同时勾：赛马是同一条指令多家并跑对比，"
+                    + "串联是一家做完再交给下一段。要么取消赛马只留一家进串联，要么这次先不串联。");
             }
             String devAgent = req.agent() == null ? router.route(null, prompt, budgetZero).agentId() : req.agent();
             AgentProfile dp = cfg.agents.get(devAgent);
             if (dp == null || !dp.enabled()) {
-                throw new IllegalStateException("串联的开发段那家在注册表里不存在或已停用：" + devAgent
+                throw new IllegalStateException("串联的实现段那家在注册表里不存在或已停用：" + devAgent
                     + "（整条链重发时按上一轮那家点名，换成别家或把它启用后再试）");
             }
             // 点名走的是这条分支，不经过 Router.route——闸门必须在这里当场判一次，
-            // 否则勾了 budget-zero 仍能借串联起付费通道（审查段那边由 reviewerFor→route 已经过闸门，只有开发段漏了）。
+            // 否则勾了 budget-zero 仍能借串联起付费通道（审查段那边由 reviewerFor→route 已经过闸门，只有实现段漏了）。
             String devGate = Router.freeGateBlock(budgetZero, dp);
             if (devGate != null) {
-                throw new IllegalStateException("串联的开发段" + devAgent + "用不了：" + devGate
+                throw new IllegalStateException("串联的实现段" + devAgent + "用不了：" + devGate
                     + "（整条链都不能用付费通道；取消 budget-zero 或换一家免费的）");
             }
-            String[] rv = reviewerFor(req.reviewer(), devAgent, prompt, budgetZero);
+            String plannerAgent = null;
+            // 方案段点名的模型（第九十七批）：单独一路，缺省＝方案段那家通道自己的默认，绝不沿用开发段的模型名
+            String plannerModel = planFirst ? blankToNull(req.plannerModel()) : null;
+            if (planFirst) {
+                // 方案段点名「auto」或空＝让平台路由现选一家；否则必须是注册表里启用着的那家
+                plannerAgent = req.planner().trim();
+                if (plannerAgent.isEmpty() || "auto".equalsIgnoreCase(plannerAgent)) {
+                    // auto：先按能力评估里设计分最高的启用家选（不与实现段撞同一家），没评估再让路由现选
+                    plannerAgent = autoPlanner(devAgent, budgetZero);
+                    if (plannerAgent == null) plannerAgent = router.route(null, prompt, budgetZero).agentId();
+                }
+                AgentProfile pp = cfg.agents.get(plannerAgent);
+                if (pp == null || !pp.enabled()) {
+                    throw new IllegalStateException("方案段那家在注册表里不存在或已停用：" + plannerAgent
+                        + "（换成别家或把它启用后再试）");
+                }
+                String pGate = Router.freeGateBlock(budgetZero, pp);
+                if (pGate != null) {
+                    throw new IllegalStateException("方案段" + plannerAgent + "用不了：" + pGate
+                        + "（整条链都不能用付费通道；取消 budget-zero 或换一家免费的）");
+                }
+            }
+            String[] rv = req.chain() ? reviewerFor(req.reviewer(), devAgent, prompt, budgetZero) : new String[]{null, null};
             String reviewer = rv[0];
-            // 串联带图＝两段都要拿到同一批图（开发段看图做事，审查段拿同一张图复核它做得对不对）。
-            // 任何一段那家吃不下图就在落库前拒：起了一半才发现审查段没图，等于用户收到一份没人对过图的产出。
+            // 带图＝每一段都要拿到同一批图（做事的看图做事，后面几段拿同一张图对着看）。
+            // 任何一段那家吃不下图就在落库前拒：起了一半才发现某段没图，等于用户收到一份没人对着图看过的产出。
             if (!imgs.isEmpty()) {
-                for (String[] seg : List.of(new String[]{"开发段", devAgent}, new String[]{"审查段", reviewer})) {
-                    String gate = imageGate(cfg, seg[1], parent.model, imgs);
+                List<String[]> segs = new ArrayList<>();
+                if (planFirst) segs.add(new String[]{"方案段", plannerAgent, plannerModel});
+                segs.add(new String[]{planFirst ? "实现段" : "开发段", devAgent, parent.model});
+                if (req.chain()) segs.add(new String[]{"审查段", reviewer, parent.model});
+                for (String[] seg : segs) {
+                    String gate = imageGate(cfg, seg[1], seg[2], imgs);
                     if (gate != null) {
                         throw new IllegalArgumentException("带图的串联发不出去：" + seg[0] + "那家 " + seg[1]
                             + " " + gate);
                     }
                 }
             }
-            parent.agentId = "orchestrator:chain";
+            parent.agentId = chainParentId(planFirst, req.chain());
             db.insertTask(parent);
-            // 图存进父任务的运行档案：两段各自从这里回读（startStage 走 loadAttachments(parent.id)），
-            // 整条链的「这次发了什么图」也只有一份记录，不会两段各念一遍数字对不上。
+            // 图存进父任务的运行档案：各段各自从这里回读（startStage 走 loadAttachments(parent.id)），
+            // 整条链的「这次发了什么图」也只有一份记录，不会几段各念一遍数字对不上。
             noteAttachments(parent.id, imgs);
             noteBrief(parent.id, brief, pbEnabled);
             noteGlobal(parent.id, gm);
             noteSkills(parent.id, sk);
             notePinnedSkills(parent.id, pinned);
-            // 审查段那家一旦定下来就写进父任务：开发段跑完是在另一个线程里接手的，
+            // 审查段那家一旦定下来就写进父任务：实现段跑完是在另一个线程里接手的，
             // 不写就只能重新按配置解析一次，界面上说的那家和真正跑的那家可能对不上。
-            db.setTaskReviewAgent(parent.id, reviewer);
+            if (req.chain()) db.setTaskReviewAgent(parent.id, reviewer);
             setStatus(parent.id, TaskState.routed, null, null);
-            db.appendEvent(parent.id, "chain", "两段串联开工：开发段=" + devAgent + " → 审查段=" + reviewer
-                + "（审查段固定只读，只出问题清单，不再改文件）",
-                omString(Map.of("dev", devAgent, "reviewer", reviewer, "fallback", rv[1] == null ? "" : rv[1])));
+            Map<String, Object> head = new LinkedHashMap<>();
+            head.put("dev", devAgent); head.put("planner", plannerAgent == null ? "" : plannerAgent);
+            head.put("plannerModel", plannerModel == null ? "" : plannerModel);
+            head.put("reviewer", reviewer == null ? "" : reviewer); head.put("fallback", rv[1] == null ? "" : rv[1]);
+            db.appendEvent(parent.id, "chain", chainOpenText(planFirst, req.chain(), plannerAgent, devAgent, reviewer),
+                omString(head));
             if (rv[1] != null) db.appendEvent(parent.id, "chain", "审查段换人说明：" + rv[1], null);
-            log.info("[{}] 串联开工 开发={} 审查={} 退回={}", parent.id, devAgent, reviewer, rv[1]);
-            startStage(parent, "dev", devAgent, effective, allowWrite);
+            log.info("[{}] 串联开工 方案={}({}) 实现={}({}) 审查={} 退回={}", parent.id, plannerAgent,
+                plannerModel == null ? "通道默认" : plannerModel, devAgent,
+                parent.model == null ? "通道默认" : parent.model, reviewer, rv[1]);
+            // 方案段只读：只出方案，不动文件；模型用 plannerModel（缺省＝那家通道自己的默认，不沿用开发段的 model）
+            if (planFirst) startStage(parent, "plan", plannerAgent, PLAN_HEAD + effective, false, plannerModel);
+            else startStage(parent, "dev", devAgent, effective, allowWrite, parent.model);
             return parent;
         }
 
@@ -460,15 +523,16 @@ public final class TaskService {
     }
 
     // ---- 串联（W3）：开发段 → 审查段，只做这两段，不做通用 DAG ----
-    /** 段行 id 固定为 父id-dev / 父id-review：重跑复用同一行，时间线才接得上。 */
-    private Task startStage(Task parent, String stage, String agentId, String context, boolean allowWrite) {
+    /** 段行 id 固定为 父id-dev / 父id-review：重跑复用同一行，时间线才接得上。
+     *  {@code model} 是这一段点名的模型（null＝那一段所用通道自己的默认）：方案段与实现/开发段可以不是同一个模型。 */
+    private Task startStage(Task parent, String stage, String agentId, String context, boolean allowWrite, String model) {
         String id = parent.id + "-" + stage;
         Task c = db.getTask(id);
         if (c == null) {
             c = new Task();
             c.id = id; c.parentId = parent.id; c.sessionId = parent.sessionId; c.stage = stage;
             c.prompt = parent.prompt; c.workdir = parent.workdir; c.budgetZero = parent.budgetZero;
-            c.allowWrite = allowWrite; c.agentId = agentId; c.model = parent.model; c.mode = parent.mode;
+            c.allowWrite = allowWrite; c.agentId = agentId; c.model = blankToNull(model); c.mode = parent.mode;
             c.injectBrief = parent.injectBrief;
             c.skills = parent.skills;   // 分段也带着点名技能：时间线/重跑都按同一份硬要求
             c.createdAt = System.currentTimeMillis();
@@ -540,63 +604,177 @@ public final class TaskService {
     }
 
     /**
-     * 串联推进：开发段成功→起审查段；任一段没成→就地收尾并说明「只重跑这一段」的路。
-     * 挂在每个任务结束的收尾处，和赛马汇总同一位置，靠 stage 字段区分，互不干扰。
+     * 串联推进，靠 stage 字段区分，三种形状各走各的：
+     *   方案 → 实现：方案段成功→拿方案起实现段（实现段才允许改文件）；
+     *   实现/开发段成功：这条链带审查（plan-review / chain）→起审查段；不带（plan）→收尾；
+     *   任一段没成→就地收尾并说明「只重跑这一段」的路。
+     * 挂在每个任务结束的收尾处，和赛马汇总同一位置。
      */
     private void maybeContinueChain(String childId) {
         Task c = db.getTask(childId);
         if (c == null || c.stage == null || c.parentId == null) return;
         Task parent = db.getTask(c.parentId);
-        if (parent == null || !parent.agentId.equals("orchestrator:chain")) return;
-        if ("dev".equals(c.stage)) {
+        if (!isChainParent(parent)) return;
+        boolean planKind = parent.agentId.startsWith("orchestrator:plan");
+        boolean withReview = !CHAIN_PLAN.equals(parent.agentId);
+        if (planKind && "plan".equals(c.stage)) {
             if (c.state == TaskState.succeeded) {
-                // 审查段那家在开工时就定下并写进父任务了，这里照它起，不能各自再解析一遍
-                String[] rv = reviewerFor(parent.reviewAgent, c.agentId, parent.prompt, parent.budgetZero);
-                Task r = startStage(parent, "review", rv[0], reviewBrief(parent.prompt, c), false);
-                db.appendEvent(parent.id, "chain", "开发段已完成（" + c.agentId + "），审查段已起：" + r.agentId
-                    + "（只读复核，不再改文件；结论会写进本任务结果）",
-                    omString(Map.of("reviewer", r.agentId, "fallback", rv[1] == null ? "" : rv[1])));
-                if (rv[1] != null) db.appendEvent(parent.id, "chain", "审查段换人说明：" + rv[1], null);
-                log.info("[{}] 串联推进 开发段→审查段 {}", parent.id, r.agentId);
+                Task d = startStage(parent, "dev", chainDevAgent(parent), implementBrief(parent.prompt, c), parent.allowWrite, parent.model);
+                db.appendEvent(parent.id, "chain", "方案段已完成（" + c.agentId + "），实现段已起：" + d.agentId
+                    + "（拿到的是方案 + 原始指令；改文件从这一段开始）",
+                    omString(Map.of("dev", d.agentId, "planner", c.agentId)));
+                log.info("[{}] 串联推进 方案段→实现段 {}", parent.id, d.agentId);
             } else {
-                finishChain(parent, c, null);
+                finishChain(parent);
             }
             return;
         }
-        finishChain(parent, db.getTask(parent.id + "-dev"), c);
+        if ("dev".equals(c.stage)) {
+            if (c.state == TaskState.succeeded && withReview) {
+                // 审查段那家在开工时就定下并写进父任务了，这里照它起，不能各自再解析一遍
+                String[] rv = reviewerFor(parent.reviewAgent, c.agentId, parent.prompt, parent.budgetZero);
+                Task r = startStage(parent, "review", rv[0], reviewBrief(parent.prompt, c), false, parent.model);
+                db.appendEvent(parent.id, "chain", devLabel(planKind) + "已完成（" + c.agentId + "），审查段已起：" + r.agentId
+                    + "（只读复核，不再改文件；结论会写进本任务结果）",
+                    omString(Map.of("reviewer", r.agentId, "fallback", rv[1] == null ? "" : rv[1])));
+                if (rv[1] != null) db.appendEvent(parent.id, "chain", "审查段换人说明：" + rv[1], null);
+                log.info("[{}] 串联推进 {}→审查段 {}", parent.id, devLabel(planKind), r.agentId);
+            } else {
+                finishChain(parent);
+            }
+            return;
+        }
+        finishChain(parent);
     }
 
-    /** 两段并成父任务的最终结果：审查结论必须落在界面上，不是只在日志里。 */
-    private void finishChain(Task parent, Task dev, Task review) {
-        if (dev == null) return;
+    // ---- 串联的形状与段名（只有这一处口径） ----
+    static final String CHAIN = "orchestrator:chain";
+    /** 方案 → 实现（不带审查）。 */
+    static final String CHAIN_PLAN = "orchestrator:plan";
+    /** 方案 → 实现 → 审查。 */
+    static final String CHAIN_PLAN_REVIEW = "orchestrator:plan-review";
+    static String chainParentId(boolean planFirst, boolean withReview) {
+        if (planFirst) return withReview ? CHAIN_PLAN_REVIEW : CHAIN_PLAN;
+        return CHAIN;
+    }
+    static boolean isChainParent(Task t) {
+        return t != null && t.agentId != null && (t.agentId.equals(CHAIN)
+            || t.agentId.equals(CHAIN_PLAN) || t.agentId.equals(CHAIN_PLAN_REVIEW));
+    }
+    /** 带方案段的链里做事的那一段叫「实现段」，原来的两段链仍叫「开发段」。 */
+    private static String devLabel(boolean planKind) { return planKind ? "实现段" : "开发段"; }
+    private static String stageLabel(Task parent, String stage) {
+        if ("plan".equals(stage)) return "方案段";
+        if ("review".equals(stage)) return "审查段";
+        return parent != null && parent.agentId != null && parent.agentId.startsWith("orchestrator:plan") ? "实现段" : "开发段";
+    }
+    /** 方案段 auto：能力评估里设计分最高、启用着、过得了零预算闸门、又不是实现段那家的；都没有返回 null。 */
+    private String autoPlanner(String devAgent, boolean budgetZero) {
+        java.util.List<String> cands = new java.util.ArrayList<>();
+        for (AgentProfile p : cfg.agents.values()) {
+            if (!p.enabled() || p.id().equals(devAgent) || !cfg.agentCaps.has(p.id())) continue;
+            if (Router.freeGateBlock(budgetZero, p) != null) continue;
+            cands.add(p.id());
+        }
+        return cfg.agentCaps.bestPlanner(cands);
+    }
+
+    private static String chainOpenText(boolean planFirst, boolean withReview, String planner, String dev, String reviewer) {
+        if (planFirst) return withReview
+            ? "三段串联开工：方案段=" + planner + " → 实现段=" + dev + " → 审查段=" + reviewer
+                + "（方案段与审查段固定只读；改文件只在实现段）"
+            : "两段串联开工：方案段=" + planner + " → 实现段=" + dev + "（方案段固定只读，只出方案；改文件只在实现段）";
+        return "两段串联开工：开发段=" + dev + " → 审查段=" + reviewer + "（审查段固定只读，只出问题清单，不再改文件）";
+    }
+    /** 开工时记在父任务第一条 chain 事件里的执行者：实现段是在另一个线程里接着起的，只能从留痕里读回来。 */
+    private String chainDevAgent(Task parent) {
+        for (var e : db.eventsAfter(parent.id, 0, 50)) {
+            if (!"chain".equals(e.type()) || e.data() == null) continue;
+            try {
+                String dev = om.readTree(e.data()).path("dev").asText("");
+                if (!dev.isEmpty()) return dev;
+            } catch (Exception ignore) { }
+        }
+        // 留痕读不到（极老的任务）：退回用审查者那家——总得有一家来做
+        return parent.reviewAgent == null ? "gateway" : parent.reviewAgent;
+    }
+
+    /** 方案段的开场白：只读、只出方案，写给「拿不到思考过程、只拿得到这份文字」的执行者看。 */
+    private static final String PLAN_HEAD = """
+        【方案段】你这一段只出方案，不改任何文件（工作目录对你只读）。先读懂下面的需求与现有代码，再用中文输出一份可以直接交给执行者落地的实施方案：
+        1) 目标与范围：做什么、明确不做什么
+        2) 现状：涉及的模块 / 类 / 表 / 接口各是干什么的（能定位就写 文件:行）
+        3) 改动清单：逐项写清改哪里、怎么改、是新增 / 修改 / 删除
+        4) 实施顺序与前后依赖
+        5) 风险与兼容：对现有功能、数据、配置的影响
+        6) 需要用户拍板的问题（没有就写「无」）
+
+        执行者拿不到你的思考过程，只拿得到这份文字——写成不看过程也能照着做的样子。
+        不要在这一段动手实现，不要输出大段完整代码；把「怎么改」说清楚即可。
+
+        """;
+
+    /** 喂给实现段的简报：原指令 + 方案（按预算截断并写明截了多少）。 */
+    private String implementBrief(String prompt, Task plan) {
+        return "【实现段】出方案的那一位（" + plan.agentId + "）已经给出了下面的实施方案。你是执行者：按方案落地，不要另起一套方案。\n"
+            + "方案里有含糊、与代码现状对不上、或需要用户拍板的地方：在结果里单列「与方案的出入」，说明你实际怎么做的、为什么。\n"
+            + "方案段只读没有改文件，改文件从你这一段开始。\n\n"
+            + "【原始指令】\n" + prompt + "\n\n"
+            + "【实施方案】（出自 " + plan.agentId + "，状态 " + plan.state + "）\n"
+            + cap(plan.result, cfg.chainPlanChars, "方案");
+    }
+
+    /** 各段并成父任务的最终结果：方案、审查结论都要落在界面上，不是只在日志里。 */
+    private void finishChain(Task parent) {
+        boolean planKind = parent.agentId.startsWith("orchestrator:plan");
+        boolean withReview = !CHAIN_PLAN.equals(parent.agentId);
+        Task plan = planKind ? db.getTask(parent.id + "-plan") : null;
+        Task dev = db.getTask(parent.id + "-dev");
+        Task review = withReview ? db.getTask(parent.id + "-review") : null;
+        if (dev == null && plan == null) return;
         boolean cancelledParent = parent.state == TaskState.cancelled;
-        Task last = review != null ? review : dev;
-        TaskState st;
+        boolean anyCancelled = cancelledParent
+            || (plan != null && plan.state == TaskState.cancelled)
+            || (dev != null && dev.state == TaskState.cancelled)
+            || (review != null && review.state == TaskState.cancelled);
+        boolean allOk = (plan == null || plan.state == TaskState.succeeded)
+            && dev != null && dev.state == TaskState.succeeded
+            && (review == null || review.state == TaskState.succeeded);
+        TaskState st = anyCancelled ? TaskState.cancelled : allOk ? TaskState.succeeded : TaskState.failed;
         String error = null;
-        if (cancelledParent || last.state == TaskState.cancelled) st = TaskState.cancelled;
-        else if (dev.state == TaskState.succeeded && (review == null || review.state == TaskState.succeeded)) {
-            st = TaskState.succeeded;
-        } else st = TaskState.failed;
         if (st == TaskState.failed) {
-            error = review == null
-                ? "开发段没有成功（分类 " + dev.errorKind + "），审查段没有起来。只重跑开发段即可，整条链没报废。"
-                : "审查段没有成功（分类 " + review.errorKind + "）。开发段的产出与 patch 都还在——只重跑审查段即可，不必整链重来。";
+            if (plan != null && plan.state != TaskState.succeeded) {
+                error = "方案段没有成功（分类 " + plan.errorKind + "），实现段没有起来。只重跑方案段即可，整条链没报废。";
+            } else if (dev == null || dev.state != TaskState.succeeded) {
+                error = devLabel(planKind) + "没有成功（分类 " + (dev == null ? "未启动" : dev.errorKind) + "），"
+                    + (withReview ? "审查段没有起来。只重跑" + devLabel(planKind) + "即可，整条链没报废。" : "整条链没跑完。只重跑这一段即可。");
+            } else {
+                error = "审查段没有成功（分类 " + review.errorKind + "）。前面的产出与 patch 都还在——只重跑审查段即可，不必整链重来。";
+            }
         } else if (st == TaskState.cancelled) {
-            error = "串联已取消（" + (review == null ? "开发段" : "审查段") + "被取消）。已跑完的段与产出都保留。";
+            String where = plan != null && plan.state == TaskState.cancelled ? "方案段"
+                : dev != null && dev.state == TaskState.cancelled ? devLabel(planKind) : "审查段";
+            error = "串联已取消（" + where + "被取消）。已跑完的段与产出都保留。";
         }
 
         StringBuilder sb = new StringBuilder();
-        sb.append("## 开发段 · ").append(dev.agentId).append("（").append(dev.state).append("）\n\n")
-          .append(dev.result == null ? "（无产出）" : dev.result).append("\n\n");
-        if (dev.patchFile != null) {
-            sb.append("交付物 patch：").append(dev.patchFile)
-              .append("（在开发段子任务详情页可「一键采纳」落回你的目录）\n\n");
+        if (plan != null) {
+            sb.append("## 方案段 · ").append(plan.agentId).append("（").append(plan.state).append("）\n\n")
+              .append(plan.result == null ? "（无方案）" : plan.result).append("\n\n");
+        }
+        if (dev != null) {
+            sb.append("## ").append(devLabel(planKind)).append(" · ").append(dev.agentId).append("（").append(dev.state).append("）\n\n")
+              .append(dev.result == null ? "（无产出）" : dev.result).append("\n\n");
+            if (dev.patchFile != null) {
+                sb.append("交付物 patch：").append(dev.patchFile)
+                  .append("（在这一段的子任务详情页可「一键采纳」落回你的目录）\n\n");
+            }
         }
         if (review != null) {
             sb.append("## 审查段 · ").append(review.agentId).append("（").append(review.state).append("）\n\n")
               .append(review.result == null ? "（无结论）" : review.result);
-        } else if (st != TaskState.succeeded) {
-            sb.append("## 审查段\n\n（未起来：开发段没成功就不会进入审查。修好开发段后单独重跑那一段，链会自动接着走审查。）");
+        } else if (withReview && st != TaskState.succeeded) {
+            sb.append("## 审查段\n\n（未起来：前面的段没成功就不会进入审查。修好那一段后单独重跑，链会自动接着走审查。）");
         }
         double pc = 0; long pi = 0, po = 0;
         List<Task> stages = db.children(parent.id);
@@ -608,37 +786,43 @@ public final class TaskService {
         if (st == TaskState.succeeded) db.clearTaskError(parent.id);
         // 结论同时作为一条 result 事件进时间线：界面主区展示的是事件流，只写 result 字段等于把结论藏进库里
         db.appendEvent(parent.id, "result", sb.toString(), omString(Map.of(
-            "dev", dev.state.name(), "review", review == null ? "not_started" : review.state.name())));
-        db.appendEvent(parent.id, "chain", "串联收尾：" + dev.agentId + " 开发段=" + dev.state
+            "dev", dev == null ? "not_started" : dev.state.name(),
+            "review", review == null ? "not_started" : review.state.name())));
+        db.appendEvent(parent.id, "chain", "串联收尾：" + (plan == null ? "" : plan.agentId + " 方案段=" + plan.state + "，")
+            + (dev == null ? devLabel(planKind) + "=未启动" : dev.agentId + " " + devLabel(planKind) + "=" + dev.state)
             + (review == null ? "" : "，" + review.agentId + " 审查段=" + review.state) + " → 父任务 " + st,
             omString(Map.of("state", st.name())));
         try {
+            Task last = review != null ? review : dev != null ? dev : plan;
             upsertParentMetric(parent, stages, st.name(),
-                st == TaskState.failed ? (last.errorKind == null ? "agent_failed" : last.errorKind)
+                st == TaskState.failed ? (last == null || last.errorKind == null ? "agent_failed" : last.errorKind)
                     : (st == TaskState.cancelled ? "cancelled" : null),
                 System.currentTimeMillis() - parent.createdAt);
         } catch (Exception e) { log.warn("[{}] 串联父任务指标写入失败: {}", parent.id, e.toString()); }
-        log.info("[{}] 串联结束 开发={} 审查={} 父={}", parent.id, dev.state,
-            review == null ? "-" : review.state, st);
+        log.info("[{}] 串联结束 父={} 方案={} {}={} 审查={}", parent.id, st, plan == null ? "-" : plan.state,
+            devLabel(planKind), dev == null ? "-" : dev.state, review == null ? "-" : review.state);
     }
 
-    /** 某一段单独重跑：清掉这一段的本轮产出，另一段与整条时间线原样保留。 */
+    /** 某一段单独重跑：清掉这一段的本轮产出，别的段与整条时间线原样保留。 */
     public Task retryStage(String taskId) {
         Task old = db.getTask(taskId);
         if (old == null || old.stage == null || old.parentId == null) {
-            throw new IllegalArgumentException("只有「开发→审查」串联的分段任务能单独重跑");
+            throw new IllegalArgumentException("只有串联（方案→实现 / 开发→审查）的分段任务能单独重跑");
         }
         Task parent = db.getTask(old.parentId);
-        if (parent == null || !parent.agentId.equals("orchestrator:chain")) {
-            throw new IllegalStateException("这条任务不是串联分段（父任务不是 orchestrator:chain）");
+        if (!isChainParent(parent)) {
+            throw new IllegalStateException("这条任务不是串联分段（父任务不是编排任务）");
         }
         if (!old.state.terminal()) throw new IllegalStateException("这一段还在执行中，先取消再重跑");
+        boolean planKind = parent.agentId.startsWith("orchestrator:plan");
+        String label = stageLabel(parent, old.stage);
         db.appendEvent(old.id, "retry", "这一段单独重跑（段行原地复用：上一轮的事件与运行档案都保留，"
             + "本轮会覆盖这一段的产出/用量计数）",
             omString(Map.of("stage", old.stage, "agentId", old.agentId,
                 "skills", parent.skills == null ? List.of() : parent.skills)));
-        db.appendEvent(parent.id, "chain", (old.stage.equals("dev") ? "开发段" : "审查段") + "单独重跑："
-            + old.agentId + "（另一段的结果不动）", null);
+        String sideNote = "plan".equals(old.stage)
+            ? "（方案变了，实现段会按新方案重跑一遍；审查段也跟着重评）" : "（另一段的结果不动）";
+        db.appendEvent(parent.id, "chain", label + "单独重跑：" + old.agentId + sideNote, null);
         // 整条链此前可能已按「取消/失败」收过口；重跑是用户的明确动作，父任务必须回到执行中，
         // 否则 finishChain 会一直沿用上一轮的终态，把跑成功的那轮也标成旧的取消/失败。
         if (parent.state.terminal()) {
@@ -648,14 +832,21 @@ public final class TaskService {
             setStatus(parent.id, TaskState.running, null, null);
         }
         Task dev = db.getTask(parent.id + "-dev");
-        if (old.stage.equals("dev")) {
-            // 开发段重跑必须把项目说明再算一遍：首轮带了、重跑不带，等于同一条指令两次喂给模型的东西不一样
-            return startStage(parent, "dev", old.agentId,
-                pinnedBlockFor(parent) + briefForRerun(parent, parent.prompt), old.allowWrite);
+        if ("plan".equals(old.stage)) {
+            // 重跑方案段：之后实现段会由 maybeContinueChain 自动重起（startStage 对已有的段行走 resetStageRun）
+            return startStage(parent, "plan", old.agentId,
+                pinnedBlockFor(parent) + PLAN_HEAD + briefForRerun(parent, parent.prompt), false, old.model);
         }
-        // 重跑审查段：用当前开发段的结果重新组简报，评的是最新那份产出而不是历史快照
+        if (old.stage.equals("dev")) {
+            // 做事的那一段重跑必须把项目说明再算一遍：首轮带了、重跑不带，等于同一条指令两次喂给模型的东西不一样
+            Task plan = planKind ? db.getTask(parent.id + "-plan") : null;
+            return startStage(parent, "dev", old.agentId,
+                pinnedBlockFor(parent) + (plan == null ? briefForRerun(parent, parent.prompt) : implementBrief(parent.prompt, plan)),
+                old.allowWrite, old.model);
+        }
+        // 重跑审查段：用当前实现/开发段的结果重新组简报，评的是最新那份产出而不是历史快照
         return startStage(parent, "review", old.agentId,
-            pinnedBlockFor(parent) + reviewBrief(parent.prompt, dev), false);
+            pinnedBlockFor(parent) + reviewBrief(parent.prompt, dev), false, old.model);
     }
 
     /**
@@ -701,18 +892,20 @@ public final class TaskService {
             return retryStage(old.id);
         }
         if (old.parentId != null) throw new IllegalStateException("子任务不能单独重试，请重试赛马父任务");
-        if (old.agentId.equals("orchestrator:chain")) {
-            // 整条链重发：两段各自按上一轮实际用到的那家，才算"同指令同 Agent 再跑一遍"
+        if (isChainParent(old)) {
+            // 整条链重发：各段各自按上一轮实际用到的那家，才算"同指令同 Agent 再跑一遍"
+            Task prevPlan = old.agentId.startsWith("orchestrator:plan") ? db.getTask(old.id + "-plan") : null;
             Task prevDev = db.getTask(old.id + "-dev");
-            Task prevReview = db.getTask(old.id + "-review");
-            // 没点名换通道＝沿用上一轮开发段那家；点了"由平台路由"（空串）＝让 createAndStart 现场选一家
+            Task prevReview = CHAIN_PLAN.equals(old.agentId) ? null : db.getTask(old.id + "-review");
+            // 没点名换通道＝沿用上一轮实现/开发段那家；点了"由平台路由"（空串）＝让 createAndStart 现场选一家
             String dev = pickAgent == null ? (prevDev == null ? null : prevDev.agentId) : agent;
-            // 上一轮的图带回来：串联两段各自都靠父档案那一份（startStage 里回读），重发同样要两段都有图。
+            // 上一轮的图带回来：各段各自都靠父档案那一份（startStage 里回读），重发同样要每段都有图。
             AttachRead chainCarry = attachmentsForRetry(old);
             Task chain = createAndStart(new NewTask(old.prompt, dev, old.workdir, old.budgetZero,
-                false, null, old.allowWrite, model, null, null, true,
-                prevReview == null ? null : prevReview.agentId, old.injectBrief, chainCarry.images(), old.skills,
-                old.mode));
+                false, null, old.allowWrite, model, null, null, prevReview != null || CHAIN.equals(old.agentId),
+                prevReview == null ? (CHAIN.equals(old.agentId) ? old.reviewAgent : null) : prevReview.agentId,
+                old.injectBrief, chainCarry.images(), old.skills, old.mode,
+                prevPlan == null ? null : prevPlan.agentId, prevPlan == null ? null : prevPlan.model));
             if (chainCarry.shortfall() != null) {
                 db.appendEvent(chain.id, "attachments", "图没能全带过来：" + chainCarry.shortfall()
                     + "。这一轮实发 " + chainCarry.images().size() + " 张，跟上一轮不是同一道题了——"

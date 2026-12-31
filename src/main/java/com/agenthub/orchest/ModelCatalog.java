@@ -346,7 +346,7 @@ public final class ModelCatalog {
             if (old != null) {
                 promoted.add(id);
                 head.add(new Model(old.id(), old.label() + tag, old.costTier(),
-                    old.note() + "　【关联】" + (platform ? "Agent 列表里手动关联，置顶显示。" : "Agent 列表里手动关联；下发时按 modelArgs 原样传给这个 CLI。"),
+                    old.note() + "　【关联】" + (platform ? "Agent 列表里手动关联，置顶显示。" : "Agent 列表里手动关联；下发时注入端点环境变量并按名字请求切模型。"),
                     old.usable(), old.price(), old.group()));
             } else if (platform) {
                 head.add(new Model(id, b.model() + " · " + pname + "（平台上已没有它）", "paid",
@@ -354,8 +354,8 @@ public final class ModelCatalog {
                     false, "", b.provider()));
             } else {
                 head.add(new Model(id, b.model() + tag, p.costTier(),
-                    "Agent 列表里手动关联自「" + pname + "」；下发时按 modelArgs 原样传给这个 CLI——它自己得认得这个名字"
-                        + "（CLI 已指向本机网关，或在那家 CLI 里配过同名模型），平台不替它校验。", true));
+                    "Agent 列表里手动关联自「" + pname + "」；下发时平台把它的端点/密钥注入子进程环境变量"
+                        + "（OPENAI_* 与 ANTHROPIC_* 双族），并按名字请求切模型——认环境变量或自报名单里有它的通道直接可用。", true));
             }
         }
         List<Model> out = new ArrayList<>(head);

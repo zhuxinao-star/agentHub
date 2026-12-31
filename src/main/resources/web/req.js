@@ -234,6 +234,8 @@
         <div class="rm">${esc(base(r.workspace))} · 来源 ${esc(r.source || '未登记')} · 创建 ${esc(when(r.createdAt))}${r.confirmedAt ? ' · 确认 ' + esc(when(r.confirmedAt)) : ''}</div>
       </div>
       <div class="rqha">
+        <button class="ghost mini" id="rqExpMd" title="把这条需求的调研结果导出成 Markdown 文件：需求原话、落地卡全部章节、待确认问题（含客户答复）、运行记录；失败没出卡的也能导">导出 MD</button>
+        <button class="ghost mini" id="rqExpHtml" title="同导出 MD，但是一份带样式的 HTML，浏览器直接打开就能看、发给别人也方便">导出 HTML</button>
         ${r.sessionId ? `<button class="ghost mini" id="rqOpenSess" title="打开这条需求专用的只读会话，看它查了哪些文件、怎么得出的结论">打开会话</button>` : ''}
         <button class="${r.card ? 'ghost' : 'primary'}" id="rqGround" ${busy ? 'disabled' : ''}>
           ${busy ? '调研/查证中…' : (r.card ? '重新调研' : '发起调研（只读）')}</button>
@@ -292,6 +294,9 @@
     // 无卡片那一屏也要能发起调研 / 打开会话（上一发失败时最常用）。
     const g0 = host.querySelector('#rqGround'); if (g0) g0.onclick = openGround;
     const os0 = host.querySelector('#rqOpenSess'); if (os0) os0.onclick = () => gotoSession(cur.sessionId);
+    // 导出（有卡没卡都给：失败那次同样值得带出去）——浏览器直接下载，不走 JSON
+    const exMd = host.querySelector('#rqExpMd'); if (exMd) exMd.onclick = () => { location.href = hubUrl('/api/req/' + encodeURIComponent(cur.id) + '/export?fmt=md'); };
+    const exHt = host.querySelector('#rqExpHtml'); if (exHt) exHt.onclick = () => { location.href = hubUrl('/api/req/' + encodeURIComponent(cur.id) + '/export?fmt=html'); };
     const rt = host.querySelector('#rqRetry'); if (rt) rt.onclick = openGround;
     const rp = host.querySelector('#rqReparse'); if (rp) rp.onclick = async () => {
       rp.disabled = true; rp.textContent = '解析中…';

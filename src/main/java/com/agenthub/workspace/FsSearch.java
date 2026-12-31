@@ -185,6 +185,17 @@ public final class FsSearch {
         long t0 = System.nanoTime();
         if (q == null || q.trim().isEmpty()) { out.put("error", "关键字不能为空"); return out; }
         String query = q.trim();
+        // 同一条搜索（同工作区／同关键字／同模式与排除）在 45 秒内直接回上一份：
+        // 反复点搜索、切回来看、两处搜索框搜同一个词都不用把整棵树再读一遍
+        String cacheKey = rawPath + "\u0001" + query + "\u0001" + mode + "\u0001" + exclude + "\u0001"
+            + include + "\u0001" + scope + "\u0001" + (fencedDirs == null ? "" : fencedDirs.toString());
+        SearchCached sc = SEARCH_CACHE.get(cacheKey);
+        if (sc != null && System.currentTimeMillis() - sc.at() < SEARCH_TTL_MS) {
+            Map<String, Object> copy = new LinkedHashMap<>(sc.body());
+            copy.put("cached", true);
+            copy.put("ms", 0L);
+            return copy;
+        }
         String m = mode == null || mode.isBlank() ? "both" : mode.trim().toLowerCase(Locale.ROOT);
         if (!m.equals("name") && !m.equals("text") && !m.equals("both")) {
             out.put("error", "mode 只认 name / text / both，收到的是 " + mode); return out;
@@ -353,6 +364,11 @@ public final class FsSearch {
         out.put("ms", ms);
         out.put("complete", complete);
         out.put("notes", notes);
+        if (SEARCH_CACHE.size() >= SEARCH_CACHE_MAX) {
+            SEARCH_CACHE.entrySet().stream().min(Comparator.comparingLong(e -> e.getValue().at()))
+                .ifPresent(e -> SEARCH_CACHE.remove(e.getKey()));
+        }
+        SEARCH_CACHE.put(cacheKey, new SearchCached(out, System.currentTimeMillis()));
         return out;
     }
 
@@ -374,16 +390,40 @@ public final class FsSearch {
         }
         if (rd.why() == Read.CLASS_TEXT) classText.incrementAndGet();
         String text = rd.entry().text;
-        if (!glob.matches(rd.entry().lower())) return List.of();
+        String lower = rd.entry().lower();
+        if (!glob.matches(lower)) return List.of();
         List<Map<String, Object>> lines = new ArrayList<>();
-        String[] arr = text.split("\r?\n", -1);
-        for (int i = 0; i < arr.length && lines.size() < MAX_LINES_PER_HIT; i++) {
-            if (!glob.matches(arr[i].toLowerCase(Locale.ROOT))) continue;
-            String s = arr[i].trim();
-            Map<String, Object> lm = new LinkedHashMap<>();
-            lm.put("no", i + 1);
-            lm.put("text", s.length() > MAX_LINE_CHARS ? s.substring(0, MAX_LINE_CHARS) + "…" : s);
-            lines.add(lm);
+        // 以前是 text.split("\r?\n") 后再逐行 toLowerCase：一万多个文件＝给每一行都新建一份小写串，
+        // 大工程里光这块分配和 GC 就吃掉几秒。现在整份小写副本已经算过（lower），逐行只在原区间里 indexOf，
+        // 命中那几行才截子串——结果口径（行号、去首尾空白、截 200 字）与原来一致。
+        if (lower.length() != text.length()) {
+            String[] arr = text.split("\r?\n", -1);
+            for (int i = 0; i < arr.length && lines.size() < MAX_LINES_PER_HIT; i++) {
+                if (!glob.matches(arr[i].toLowerCase(Locale.ROOT))) continue;
+                String s = arr[i].trim();
+                Map<String, Object> lm = new LinkedHashMap<>();
+                lm.put("no", i + 1);
+                lm.put("text", s.length() > MAX_LINE_CHARS ? s.substring(0, MAX_LINE_CHARS) + "…" : s);
+                lines.add(lm);
+            }
+            return lines;
+        }
+        int len = text.length(), start = 0, lineNo = 0;
+        while (start <= len && lines.size() < MAX_LINES_PER_HIT) {
+            int nl = text.indexOf('\n', start);
+            int end = nl < 0 ? len : nl;
+            int lend = end;
+            if (lend > start && text.charAt(lend - 1) == '\r') lend--;
+            lineNo++;
+            if (lend > start && glob.matchesRange(lower, start, lend)) {
+                String s = text.substring(start, lend).trim();
+                Map<String, Object> lm = new LinkedHashMap<>();
+                lm.put("no", lineNo);
+                lm.put("text", s.length() > MAX_LINE_CHARS ? s.substring(0, MAX_LINE_CHARS) + "…" : s);
+                lines.add(lm);
+            }
+            if (nl < 0) break;
+            start = nl + 1;
         }
         return lines;
     }
@@ -416,6 +456,20 @@ public final class FsSearch {
                 from = idx + part.length();
             }
             return true;
+        }
+        /** 只在这个区间里匹配（逐行扫描正文用：不切行、不建小写副本，直接在大串上按范围 indexOf）。 */
+        boolean matchesRange(String lower, int from, int to) {
+            if (!starred) {
+                int idx = lower.indexOf(raw, from);
+                return idx >= 0 && idx + raw.length() <= to;
+            }
+            int at = from;
+            for (String part : parts) {
+                int idx = lower.indexOf(part, at);
+                if (idx < 0 || idx + part.length() > to) return false;
+                at = idx + part.length();
+            }
+            return at <= to;
         }
     }
 
@@ -475,9 +529,19 @@ public final class FsSearch {
      *  所以这里放宽到 30 秒，只是兜住「别的工具在后台改了目录」这种情况。 */
     public static final long WALK_TTL_MS = 30_000L;
     private static final int WALK_CACHE_MAX = 6;
-    /** 正文缓存按字符算的上限（一个字符两字节，16M ≈ 32 MB；原来 32M 连同小写副本最多占 128MB 堆），超了按最久没用的丢。 */
-    private static final long TEXT_CACHE_MAX_CHARS = 16L << 20;
+    /**
+     * 正文缓存按字符算的上限：以前 16M 字符只够装半个大工程（实测 cms-zhaoshang 共 1.1 万个文件约 52M 字符），
+     * 每换一个关键字都要把整棵树重读、重转小写一遍——「全局搜索要好几秒」的根因就在这次次作废上。
+     * 实测这个工程 1.1 万个文件解码后约 1 亿字符（ASCII 用紧凑串 1 字节/字符）：额度放到 170M 字符才装得下，
+     * 连同小写副本约占 200MB 堆；装得下之后换关键字只扫内存，不再把整棵树重读重转小写。
+     */
+    private static final long TEXT_CACHE_MAX_CHARS = 170L << 20;
     private static final int TEXT_CACHE_MAX_FILES = 20_000;
+    /** 搜索结果短期缓存：同一条查询 45 秒内不再重扫整棵树；有文件写入/保存时一起作废。 */
+    private static final long SEARCH_TTL_MS = 45_000L;
+    private static final int SEARCH_CACHE_MAX = 16;
+    private record SearchCached(Map<String, Object> body, long at) {}
+    private static final Map<String, SearchCached> SEARCH_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
 
     private record WalkCached(Walked w, long at) {}
 
@@ -525,6 +589,7 @@ public final class FsSearch {
     /** 让搜索、找定义与统计的缓存一起作废（保存/另存之后调用）：下一屏重新按磁盘上的正文算。 */
     public static void invalidateCaches() {
         WALK_CACHE.clear();
+        SEARCH_CACHE.clear();
         synchronized (TEXT_CACHE) { TEXT_CACHE.clear(); textCacheChars = 0; }
         LENS_CACHE.clear();
     }
@@ -544,6 +609,7 @@ public final class FsSearch {
      */
     public static void invalidateFile(Path f, boolean listingChanged) {
         if (f == null) return;
+        SEARCH_CACHE.clear();
         String flat = flatKey(f.toAbsolutePath().normalize().toString());
         synchronized (TEXT_CACHE) {
             // 同一个文件可能留过几条（大小/时间不同的历史键）：按路径段全摘，别只摘最新那条

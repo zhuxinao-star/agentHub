@@ -125,6 +125,13 @@ public class Beans {
         return s;
     }
 
+    /** 会话上的「方案 → 实现」偏好：自己的小表，走短事务通道（第九十七批）；控制器改、会话下发读，同一个对象。 */
+    @Bean com.agenthub.orchest.ChainPrefs chainPrefs(com.agenthub.sq.SqJdbc jdbc, SessionService s) throws Exception {
+        com.agenthub.orchest.ChainPrefs prefs = new com.agenthub.orchest.ChainPrefs(jdbc);
+        s.setChainPrefs(prefs);
+        return prefs;
+    }
+
     // ---------------------------------------------------------------- 需求台（独立菜单，表名 req_*）
 
     /**

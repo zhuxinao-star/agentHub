@@ -116,6 +116,26 @@ public final class GatewayChat {
         return new Selection(new Target(p.baseUrl(), key, p.defaultModel(), p.name()), bare);
     }
 
+    /**
+     * 严格解析「名字@平台」→ 目标端点；解析不了返回 null（绝不回退到别家）。
+     * 给 CLI/ACP 通道的关联模型注入用：那些通道点名失败要给出明确原因，
+     * select() 的「没命中就按通道绑定原样发」回退在这里是错的——注入错了端点比不注入更难查。
+     */
+    public Target resolveStrict(String model) {
+        String m = model == null ? "" : model.strip();
+        int at = m.lastIndexOf('@');
+        if (at <= 0) return null;
+        String bare = m.substring(0, at).strip();
+        String pid = m.substring(at + 1).strip();
+        if (bare.isEmpty() || !pid.matches("[a-z0-9][a-z0-9-]*")) return null;
+        if ("default".equals(pid)) return legacyTarget();
+        var p = cfg.providers.get(pid);
+        if (p == null || !p.enabled()) return null;
+        String key = p.resolvedKey(secrets);
+        TaskArchive.registerSecret(key, Secrets.mask(key));
+        return new Target(p.baseUrl(), key, p.defaultModel(), p.name());
+    }
+
     /** 一轮网关对话最多发几次（同一份请求体）。3 次实测能把 ~4% 的单次随机 400 消化掉，再多就是白等。 */
     static final int HTTP_ATTEMPTS = 3;
 

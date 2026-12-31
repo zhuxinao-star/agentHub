@@ -244,6 +244,21 @@
               </div>
               <div class="hint" id="chainWho"
                 title="恒显：这一条不勾也不会消失——它说的是「不点名时审查段用哪家」。配置改完要重启服务才生效。"></div>
+              <!-- 方案 → 实现（第九十七批）：只影响这一次下发；说明全在悬停里 -->
+              <label class="chk"><input type="checkbox" id="plan"
+                title="先出方案、再照方案实现：第一家<b>只读</b>读需求与现有代码写出可执行方案（目标、涉及文件、步骤、风险、验收），平台自动再起一条任务把方案交给第二家去实现。适合「一家会想、一家会做」。与「多 Agent 赛马对比」互斥；与「开发完自动审查」同勾＝方案 → 开发 → 审查三段。">先出方案再实现（方案 → 实现）</label>
+              <div class="fanbox" id="planBox" hidden>
+                <div class="hint">方案段固定<b>只读</b>，不动你的文件；实现仍由开发段按「允许改文件」那一档执行。
+                  方案全文（最多 <b id="planChars">—</b> 字符）原样交给开发段，截了多少写在简报里。各家的「设计方案」评分在 <a class="tlink" href="#/agents">Agents</a> 页点开能看到。</div>
+                <label for="planPlanner">方案段交给（点名只影响这一次）</label>
+                <div class="row">
+                  <select id="planPlanner"
+                    title="下拉按「设计方案」评分从高到低排。选「自动」＝下发时由平台挑设计分最高、启用着、且不与实现段同一家；点名的那家不存在或已停用时下发会被拒并说明原因。"></select>
+                  <select id="planModel"
+                    title="方案段点名的模型：留「通道默认」＝用方案段那家自己的默认模型；名单按上面选的方案段通道读。实现段用哪个模型请看工作台顶上的「模型」下拉。"></select>
+                </div>
+                <div class="hint">实现段用工作台顶上的「执行通道」与「模型」；这里只点名方案段的通道与模型（两段各自点名的模型互不相干）。</div>
+              </div>
             </div>
             <button id="submit" class="primary wide"
               title="下发＝在你选的工作区里开一条新会话，并把这条指令作为它的第一轮立刻入队执行（并发上限见 config/agenthub.yaml 的 concurrency.max-running）。点下发后界面会直接落进这条新会话：上面看对话历史、下面看这一轮的执行过程与改动，跑完还能接着追问，不用自己去找会话号。">开新会话并下发</button>
@@ -291,12 +306,34 @@
             <div class="hint small" id="sessHiddenHint">读取中…</div>
             <div id="sessHiddenList"></div>
           </div>
+          <!-- 第九十八批：导出/改名/删除会话/立即重读四颗收进会话行尾的 ⋯ 菜单；
+               「立即重读」仍由 setModelHint 按当前模型状态动态塞进这里，菜单按需取用。 -->
+          <div data-mdbtn="sModelHint" hidden></div>
         </aside>
 
         <div class="card scolly">
+          <!-- 第九十七批：轮次工具条（全部展开/折叠、弹屏看全貌、搜指令）并进「会话」标题那一行，
+               不再独占一行；轮次不足两条时整条照旧藏起（app.js 14301 一带）。 -->
+          <div class="sesshead">
           <h2 id="sessTitle" title="这一行悬停看这条会话的档案：属于哪个目录、多少条对话、摘要水位、执行方式、建于与最近。">会话</h2>
+          <div class="foldbar" id="msgFoldBar" hidden>
+            <button id="mfAllOpen" class="ghost mini" title="把这条会话里每一轮的完整问答都展开看（轮次多时会话很长，所以默认只展开最新一轮）">全部展开</button>
+            <button id="mfAllClose" class="ghost mini" title="把每一轮都收起来，只看每轮的开头一句和状态">全部折叠</button>
+            <button id="mfFull" class="ghost mini" title="这一整条会话的问答摊进弹层看（按 Markdown 渲染，可拽大、可复制源码）。下面每轮那一行上的「弹屏」是只看单独一轮，并带上那一轮的任务档案">弹屏看全貌</button>
+            <label class="roundsearch" title="只搜索你输入的指令（不搜 Agent 回答）；多个关键字用空格分开，要全部命中；忽略英文大小写，匹配完整内容，包括后面的行">
+              <span>搜我的指令</span>
+              <input id="mfSearch" type="search" autocomplete="off" placeholder="关键字，空格分隔多个" aria-label="搜索我输入的指令，多个关键字用空格分隔，需全部命中">
+              <button id="mfSearchClear" class="ghost mini" type="button" title="清空关键字，恢复最近轮次列表" hidden>清空</button>
+            </label>
+            <span class="muted small" id="mfSearchSt" role="status" aria-live="polite"></span>
+          </div>
+          <!-- 第九十八批：「按会话号看结果」挪到轮次工具条后面；会话号复制固定在最右端 -->
+          <button id="sResById" class="ghost mini" title="弹一扇可拖可拽的小窗，按会话号/任务号看每一轮的结论（就是编辑页「带代码发任务」左下角那扇窗，这里已经填好当前这条会话号）。不改动任何东西，只读库">按会话号看结果</button>
+          <button id="sessCopy" class="ghost mini sidbtn" type="button" hidden
+            title="这条会话的号（s-xxxxxxxx）。点一下复制，报问题时直接贴这个号">会话号</button>
+          </div>
           <div class="sessbar" id="sessBar" hidden>
-            <div class="row">
+            <div class="row sessrow">
               <select id="sAgent" title="这条会话用哪家通道执行；改了就对后续提问生效（会话本身记住它，下次打开不用再选）"></select>
               <!-- 恒显的停用标记：会话绑的那家被停用后，这里当场说清楚「发出去会失败、去哪儿启用」，
                    不靠下拉里那行灰字（浏览器不一定把置灰那行的文字显示成选中态的样子）。 -->
@@ -308,14 +345,8 @@
             </div>
             <!-- 这条说明不再摆在屏上（这一块要一眼看全，不留滚动条）：整段文字挂到上面「模型」下拉的悬停里，
                  状态本身仍恒显——下拉自己的字就写着「正在读…／该通道不能换模型／名单没读到」。
-                 data-prose=hover 见 app.js 的 modelHintWrite；按钮不挂在这里，挂到下面那排（data-mdbtn 认领）。 -->
+                 data-prose=hover 见 app.js 的 modelHintWrite；按钮不挂在这里，挂到上面那排（data-mdbtn 认领）。 -->
             <div class="hint" id="sModelHint" data-prose="hover" data-prose-on="#sModel" hidden></div>
-            <div class="row sessbtns" data-mdbtn="sModelHint">
-              <button id="sExport" class="ghost mini" title="把这条会话（全部轮次的问答 + 会话摘要等工作记忆）导成一份 Markdown，由浏览器下载到你选的位置；平台不落盘、不写进工程目录。发给别人前看一眼：里面带着你的指令原文和路径">导出</button>
-              <button id="sRen" class="ghost mini" title="改这条会话的显示名字">改名</button>
-              <button id="sDel" class="ghost mini" title="删除这条会话和它的全部对话记录。点开后会先预演：它跑出来的任务有几条、磁盘档案占多大，你再决定只删记录，还是连同磁盘上的文件一起删（默认只删记录）。你工作区里的工程目录任何时候都不会被动到">删除会话</button>
-              <button id="sResById" class="ghost mini" title="弹一扇可拖可拽的小窗，按会话号/任务号看每一轮的结论（就是编辑页「带代码发任务」左下角那扇窗，这里已经填好当前这条会话号）。不改动任何东西，只读库">按会话号看结果</button>
-            </div>
             <div class="checks">
               <label class="chk"><input type="checkbox" id="sBudget"
                 title="只用免费通道（同工作台的开关，作用在整条会话上）">只用免费通道</label>
@@ -351,21 +382,28 @@
               <!-- 这一栏不往屏上印字（这一块要一眼看全）：长说明挂到上面「开发完自动审查」那一整条的悬停里，
                    屏上只留在非说不可的那几条（审查段跟开发段是同一家、与赛马互斥、写权限口径）。见 app.js 的 proseSplit。 -->
               <div class="hint" id="sChainWho" data-prose="hover" data-prose-on="#sChainLbl"></div>
+              <!-- 方案 → 实现（第九十七批）：与赛马互斥，与上面「开发完自动审查」可同勾（三段）。说明全在悬停里。 -->
+              <label class="chk" id="sPlanLbl" title="把这条会话的执行方式改成「先出方案、再照方案实现」：每一问先由一家 Agent <b>只读</b>读需求与现有代码，写出可执行的方案（目标、涉及文件、步骤、风险、验收）；平台再自动起第二条任务，把这份方案连同原问题交给另一家去实现。适合「一家会想、一家会做」的组合。方案段交给谁记在这条会话上，后续每一问都用它；留「自动」＝按 Agents 页的能力评估挑设计分最高、且不与开发段同一家的。与「多 Agent 赛马对比」互斥。"><input type="checkbox" id="sPlan">先出方案再实现（方案 → 实现）</label>
+              <div class="fanbox" id="sPlanBox" hidden>
+                <div class="hint">方案段固定<b>只读</b>：它只出方案，不动你的文件；实现仍由开发段按「允许改文件」那一档执行。
+                  方案全文（最多 <b id="sPlanChars">—</b> 字符）会原样交给开发段，截了多少写在简报里。两段各自点名的模型互不相干（留「通道默认」＝用那家通道自己的默认模型）。各家的「设计方案」评分在 <a class="tlink" href="#/agents">Agents</a> 页点开能看到。</div>
+                <label for="sPlanPlanner">方案段交给（记在这条会话上，后续每一问都用这家）</label>
+                <div class="row">
+                  <select id="sPlanPlanner"
+                    title="下拉按「设计方案」评分从高到低排（分数来自能力评估）。选「自动」＝每次下发时由平台挑设计分最高、启用着、且不与开发段同一家；点名的那家已停用时下发会被拒并说明原因。"></select>
+                  <select id="sPlanModel"
+                    title="方案段点名的模型：留「通道默认」＝用方案段那家自己的默认模型；名单按上面选的方案段通道读。与实现段的模型互不相干。"></select>
+                </div>
+                <label for="sPlanDev">实现段交给（这条会话的执行 Agent 与模型；和顶栏的「通道 / 模型」下拉是同一份设置）</label>
+                <div class="row">
+                  <select id="sPlanDev" title="实现段（开发段）用哪家执行：与顶栏「通道」下拉是同一个设置"></select>
+                  <select id="sPlanDevModel" title="实现段点名的模型：与顶栏「模型」下拉是同一个设置；留「通道默认」＝用实现段那家自己的默认模型"></select>
+                </div>
+              </div>
             </div>
             <!-- 同上：这条会话的档案（属于哪个目录、多少条对话、摘要水位、执行方式、建于/最近）收进上面「会话 · 标题」那一行的悬停；
                  只有「输入框这句与文件树落点不是一个目录」那条 ⚠ 留在屏上——它说的是此刻会发生什么，不能藏。 -->
             <div class="hint" id="sessMeta" data-prose="hover" data-prose-on="#sessTitle"></div>
-          </div>
-          <div class="foldbar" id="msgFoldBar" hidden>
-            <button id="mfAllOpen" class="ghost mini" title="把这条会话里每一轮的完整问答都展开看（轮次多时会话很长，所以默认只展开最新一轮）">全部展开</button>
-            <button id="mfAllClose" class="ghost mini" title="把每一轮都收起来，只看每轮的开头一句和状态">全部折叠</button>
-            <button id="mfFull" class="ghost mini" title="这一整条会话的问答摊进弹层看（按 Markdown 渲染，可拽大、可复制源码）。下面每轮那一行上的「弹屏」是只看单独一轮，并带上那一轮的任务档案">弹屏看全貌</button>
-            <label class="roundsearch" title="只搜索你输入的指令（不搜 Agent 回答）；多个关键字用空格分开，要全部命中；忽略英文大小写，匹配完整内容，包括后面的行">
-              <span>搜我的指令</span>
-              <input id="mfSearch" type="search" autocomplete="off" placeholder="关键字，空格分隔多个" aria-label="搜索我输入的指令，多个关键字用空格分隔，需全部命中">
-              <button id="mfSearchClear" class="ghost mini" type="button" title="清空关键字，恢复最近轮次列表" hidden>清空</button>
-            </label>
-            <span class="muted small" id="mfSearchSt" role="status" aria-live="polite"></span>
           </div>
           <div id="sessMsgs" class="msgs"><div class="muted">还没有选中的会话。左边点一条，或点「+ 新会话」开一条。</div></div>
           <!-- 指令模板 chips（第六十五批补④）：与工作台共用同一份模板，「＋存」收这条输入框的内容，
@@ -677,17 +715,6 @@
     <!-- ---------------- 工具箱 ---------------- -->
     <section class="view" id="v-tools" hidden>
       <div class="toolsgrid">
-        <!-- SQL 台的数据源维护（第六批迁移）：登记在工具箱里，SQL 台页面只负责选用；
-             增删改、连接体检、DDL 提交开关都在这张卡上，保存进平台自己的 SQLite -->
-        <div class="box tlcard" id="sqDsCard">
-          <h2>数据源维护 <span class="muted small">（SQL 台连的库）</span></h2>
-          <div id="sqDsBox"></div>
-        </div>
-        <!-- Redis 操作台的连接登记（同样整行）：连接体检、增删改都在这里，保存进平台自己的 SQLite -->
-        <div class="box tlcard" id="rdConnCard">
-          <h2>Redis 连接维护 <span class="muted small">（Redis 操作台连的实例）</span></h2>
-          <div id="rdConnBox"></div>
-        </div>
         <div class="box tlcard">
           <h2>JSON 格式化 / 校验</h2>
           <textarea id="tlJsonIn" rows="7" spellcheck="false"
@@ -736,6 +763,11 @@
             <span class="muted small" id="tlHttpMsg"></span>
           </div>
           <pre id="tlHttpOut" class="muted small" style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
+          <div class="hgrp" style="margin:8px 0 2px;align-items:center">
+            <span class="muted small">调用记录（未命名保留最近 50 次；命名后永久保留并排在最前。点一条把方法/URL/请求头/请求体填回上面）</span>
+            <button id="tlHttpHistClear" class="ghost mini" title="清空未命名的调用记录（已命名的记录会保留；单条记录可用行内的 × 删除）">清空未命名</button>
+          </div>
+          <div id="tlHttpHist" class="tlhttp-hist"></div>
         </div>
         <div class="box tlcard">
           <h2>命令与服务 <span class="muted small" id="tlSvcWs"></span></h2>
@@ -835,6 +867,20 @@
             快速隧道的地址随重启会变，变了以这条卡里显示的最新地址为准；地址里的令牌仍然是闸门。</div>
           <div id="tlLanBody" class="muted small" style="margin-top:6px">读取中…</div>
         </div>
+        <!-- SQL 台的数据源维护（第六批迁移）：登记在工具箱里，SQL 台页面只负责选用；
+             增删改、连接体检、DDL 提交开关都在这张卡上，保存进平台自己的 SQLite。
+             默认折叠并放工具箱最底下（用户点单）：平时不占屏，点标题再展开 -->
+        <details class="box tlcard tlfold" id="sqDsCard">
+          <summary class="tlfold-sum"><h2>数据源维护 <span class="muted small">（SQL 台连的库）</span></h2>
+            <span class="muted small tlfold-tip">默认折叠 · 点击展开</span></summary>
+          <div id="sqDsBox"></div>
+        </details>
+        <!-- Redis 操作台的连接登记（同样整行）：连接体检、增删改都在这里，保存进平台自己的 SQLite；默认折叠放最底下 -->
+        <details class="box tlcard tlfold" id="rdConnCard">
+          <summary class="tlfold-sum"><h2>Redis 连接维护 <span class="muted small">（Redis 操作台连的实例）</span></h2>
+            <span class="muted small tlfold-tip">默认折叠 · 点击展开</span></summary>
+          <div id="rdConnBox"></div>
+        </details>
       </div>
     </section>
     <!-- ---------------- SQL 台（独立页面：内容由 sqlconsole.js 在进入时渲染，index 里只留空壳） ---------------- -->

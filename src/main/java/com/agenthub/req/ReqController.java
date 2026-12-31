@@ -85,6 +85,18 @@ public class ReqController {
         return service.confirm(id, accept);
     }
 
+    /** 导出调研结果（原话+落地卡+待确认+运行记录）：fmt=md|html，浏览器直接下载。 */
+    @GetMapping("/api/req/{id}/export")
+    public org.springframework.http.ResponseEntity<byte[]> export(@PathVariable String id,
+                                                                  @RequestParam(defaultValue = "md") String fmt) {
+        try { return service.export(id, fmt); }
+        catch (Exception e) {
+            byte[] msg = ("导出失败：" + ReqService.rootMsg(e)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return org.springframework.http.ResponseEntity.status(500)
+                .header("Content-Type", "text/plain; charset=utf-8").body(msg);
+        }
+    }
+
     private Map<String, Object> wrap(java.util.concurrent.Callable<Map<String, Object>> c) {
         try { return c.call(); } catch (Exception e) { return fail(ReqService.rootMsg(e)); }
     }

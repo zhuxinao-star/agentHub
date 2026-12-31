@@ -105,7 +105,8 @@ public class DbExecutorService {
         if (u.startsWith("jdbc:dm")) return "dm";
         if (u.startsWith("jdbc:oracle")) return "oracle";
         if (u.startsWith("jdbc:sqlserver")) return "sqlserver";
-        if (u.startsWith("jdbc:opengauss") || u.startsWith("jdbc:postgresql")) return "opengauss";
+        if (u.startsWith("jdbc:opengauss") || u.startsWith("jdbc:postgresql")
+                || u.startsWith("jdbc:tdsql-pg") || u.startsWith("jdbc:tdsqlpg")) return "opengauss";
         if (u.startsWith("jdbc:mysql")) return "mysql";
         return null;
     }

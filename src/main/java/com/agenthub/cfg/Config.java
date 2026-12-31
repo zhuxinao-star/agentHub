@@ -49,6 +49,8 @@ public final class Config {
     public volatile String defaultProviderId = "default";
     /** Agent ← 模型平台 的手动关联登记表（config/agent-models.yaml）：Agent 列表「关联模型」写的就是这一份。 */
     public final AgentModels agentModels;
+    /** Agent 能力评估（第九十七批）：五维评分与结论，没评过的 of() 返回 null。 */
+    public final AgentCaps agentCaps;
     public final List<RouteRule> rules = new ArrayList<>();
     public List<String> fanoutDefaults = List.of();
 
@@ -112,6 +114,10 @@ public final class Config {
     public String chainReviewer = "gateway";
     /** chain.review-chars：审查段的简报里最多带多少字符的开发段产出/ diff，超了截断并在简报里写明截了多少。 */
     public int chainReviewChars = 6000;
+    /** chain.planner（第九十七批）：「方案 → 实现」串联里方案段默认用哪家；auto＝每次由平台路由现选。 */
+    public String chainPlanner = "auto";
+    /** chain.plan-chars：实现段拿到的方案最多多少字符，超了截断并在简报里写明截了多少（方案通常比 diff 长）。 */
+    public int chainPlanChars = 12000;
     /**
      * decompile.engine（第五十七批）：.class 在编辑器里点开时的反编译引擎档。
      * auto（默认）＝找得到 Fernflower 系 jar 就源码级，否则 javap 字节码档；fernflower/javap＝钉死一档。
@@ -329,6 +335,8 @@ public final class Config {
         this.archiveDir = dataDir.resolve("tasks");
         // Agent ← 模型平台 的关联登记表（配置在 config/ 下，改前备份落数据目录 agent-models/）
         this.agentModels = new AgentModels(root.resolve("config/agent-models.yaml"), dataDir.resolve("agent-models"));
+        // 能力评估（第九十七批）：jar 内 catalog/agent-capabilities.yaml，config/ 同名文件可覆盖；读不了按空表走
+        this.agentCaps = new AgentCaps(root.resolve("config").toFile());
         // 子进程要落临时回执的地方（通知通道的 stdout/stderr）。以前用 File.createTempFile
         // → 落在 %TEMP%（C 盘），跟「所有东西都在运行目录」这条要求相反，而且删不掉时就在 C 盘攒垃圾。
         this.tmpDir = dataDir.resolve("tmp");
@@ -406,6 +414,10 @@ public final class Config {
         if (chainReviewChars < 500) {
             throw new IllegalStateException("config/agenthub.yaml 的 chain.review-chars 至少 500（再小就只剩截断标记了），当前是：" + chainReviewChars);
         }
+        chainPlanner = str(main, "chain.planner", "auto").trim();
+        if (chainPlanner.isEmpty()) chainPlanner = "auto";
+        chainPlanChars = Integer.parseInt(str(main, "chain.plan-chars", "12000"));
+        if (chainPlanChars < chainReviewChars) chainPlanChars = chainReviewChars;   // 方案不该比 diff 带得更少
 
         acpHandshakeTimeoutSec = Integer.parseInt(str(main, "acp.handshake-timeout-seconds", "60"));
         acpIdleTimeoutSec = Integer.parseInt(str(main, "acp.idle-timeout-seconds", "900"));

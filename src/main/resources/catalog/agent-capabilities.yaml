@@ -1,0 +1,187 @@
+# Agent 能力评估（第九十七批，2026-12-27）
+#
+# 每家 Agent 在五个维度上的 0~5 分。这不是厂商宣传语，而是「在这台机器上、用这些模型、按这个平台的用法」
+# 得出的判断，依据写在每家的 evidence 里：前半是库里的真实运行数据（截至评估日），
+# 后半是模型特点与使用观察。要改评分：复制本文件到 config/agent-capabilities.yaml，同 id 整条覆盖。
+#
+# 维度：
+#   design  设计方案   —— 读需求与现有代码后给出可执行方案（拆解、定位、边界、风险）
+#   coding  编码实现   —— 真动手改代码：多文件协同、一次改对、少留尾巴
+#   review  审查评审   —— 只读复核别人的产出，问题定位准、不空泛
+#   docs    文档处理   —— 读长文档、写结构化文档/规则清单/接口说明
+#   debug   排查定位   —— 从报错或现象追到根因
+# 字段：
+#   best      最适合的角色：方案 / 实现 / 审查 / 文档（界面据此给「方案→实现」推荐）
+#   summary   一句话结论
+#   caveats   用之前要知道的限制
+#   evidence  评分依据
+#   scored    false＝没跑过几条，分数只是按模型特点的预判
+
+agents:
+  qoder-cli:
+    design: 3.5
+    coding: 4
+    review: 3.5
+    docs: 3.5
+    debug: 3.5
+    best: 实现
+    summary: 跑得最多的主力，改代码稳、速度中等；方案与审查够用但不突出。
+    caveats: 走 Qoder 云端，账号没有对应模型额度时直接 403（2026-12-22 起 DeepSeek-Flash 就是这么失败的）；换它名单里有额度的模型即可。
+    evidence: 库里 235 轮，成功率 90%，中位 307 秒；主要跑 DeepSeek-Flash / Qwen4-Max / GLM-5.3-Flash。失败多为额度与登录，不是能力问题。
+    scored: true
+
+  codebuddy:
+    design: 4
+    coding: 4.5
+    review: 4
+    docs: 4
+    debug: 4
+    best: 实现
+    summary: 综合最均衡的一家：改代码最稳、长需求理解好、写文档清楚，速度也快。
+    caveats: 偶发启动卡死（握手超时 60 秒）与超时，重试一般能过；有余额类额度限制。
+    evidence: 库里 183 轮，成功率 93%（主力里最高），中位 190 秒；跑 glm-5.3-flash 与 deepseek-v4.1-flash。
+    scored: true
+
+  opencode:
+    design: 3.5
+    coding: 4
+    review: 3.5
+    docs: 3.5
+    debug: 3.5
+    best: 实现
+    summary: 免费模型里的稳妥选择，编码可靠；复杂方案的深度一般。
+    caveats: 依赖本机网关与免费模型名额；有 8 次原因不明的失败。
+    evidence: 库里 139 轮，成功率 92%，中位 189 秒；跑 opencode 的 deepseek-v4.1-flash / glm-5.3-flash 免费档。
+    scored: true
+
+  deveco-code:
+    design: 3.5
+    coding: 3.5
+    review: 3
+    docs: 3.5
+    debug: 3
+    best: 实现
+    summary: 能干活，但失败率在常用家里最高、也偏慢；没有特别突出的维度。
+    caveats: HarmonyOS 场景之外没有优势；偶尔找不到命令、被审批拒掉。
+    evidence: 库里 113 轮，成功率 81%，中位 291 秒；跑 deveco 的 GLM-5.3 与 DeepSeek-V4.1-Flash。
+    scored: true
+
+  codex-gateway:
+    design: 4
+    coding: 4
+    review: 3.5
+    docs: 3.5
+    debug: 3.5
+    best: 方案
+    summary: 回得快、方案条理清楚；写文件受限，更适合出方案和问答。
+    caveats: 只问答不改文件；样本少，一半被手动取消。
+    evidence: 库里 15 轮，成功 8、取消 6，中位仅 63 秒；走本机 8317 网关的免费模型。
+    scored: false
+
+  minimax-code:
+    design: 3.5
+    coding: 4
+    review: 3
+    docs: 3.5
+    debug: 3
+    best: 实现
+    summary: 改代码质量不错，但明显偏慢；样本还少。
+    caveats: 账户要有余额（余额不足时发得出去、模型不回话）；中位耗时 545 秒。
+    evidence: 库里 14 轮，成功 13；全部跑 MiniMax-M3.1-Flash。
+    scored: false
+
+  claude-code:
+    design: 5
+    coding: 5
+    review: 4.5
+    docs: 4.5
+    debug: 4.5
+    best: 方案
+    summary: 能力上限最高：复杂方案的拆解、多文件改造、长文档都最强。
+    caveats: 付费且很慢（中位 755 秒）；本机只跑过 4 轮，分数主要按模型特点给。
+    evidence: 库里 4 轮成功 3；跑 Opus。
+    scored: false
+
+  cursor:
+    design: 4.5
+    coding: 4.5
+    review: 4
+    docs: 4
+    debug: 4
+    best: 实现
+    summary: 底层是 GPT-5.6，编码与方案都强、回得快。
+    caveats: 必须登录 Cursor 账号；本机只跑过 2 轮。
+    evidence: 库里 2 轮全成功，中位 41 秒。
+    scored: false
+
+  codex-cli:
+    design: 4
+    coding: 4.5
+    review: 4
+    docs: 4
+    debug: 4
+    best: 实现
+    summary: OpenAI 官方 CLI，编码严谨；需要 ChatGPT 额度并先登录。
+    caveats: 本机未跑过；未登录时用不了。
+    evidence: 按模型特点预判，没有本机数据。
+    scored: false
+
+  codex-openai:
+    design: 4
+    coding: 4.5
+    review: 4
+    docs: 4
+    debug: 4
+    best: 实现
+    summary: 同 codex-cli 的官方名单通道。
+    caveats: 吃 ChatGPT 计划额度；本机未跑过。
+    evidence: 按模型特点预判，没有本机数据。
+    scored: false
+
+  qwen-code:
+    design: 3.5
+    coding: 4
+    review: 3.5
+    docs: 3.5
+    debug: 3.5
+    best: 实现
+    summary: 千问系 CLI，能力应与 opencode 的免费档相当。
+    caveats: 本机只跑过 1 轮且失败，没有可用数据。
+    evidence: 按模型特点预判。
+    scored: false
+
+  gateway-agent:
+    design: 3.5
+    coding: 3.5
+    review: 3.5
+    docs: 3.5
+    debug: 3
+    best: 文档
+    summary: 平台自研执行器，能力取决于背后点名的模型；工具循环比各家 CLI 简单。
+    caveats: 强依赖所配模型；复杂多步改造不如成熟 CLI。
+    evidence: 库里 7 轮成功 5；模型不固定（DeepSeek / GLM 都跑过）。
+    scored: false
+
+  gateway:
+    design: 3.5
+    coding: 2
+    review: 3
+    docs: 4
+    debug: 2.5
+    best: 文档
+    summary: 纯问答通道（本机模型网关），写文档、解释、出思路很合适，不写文件。
+    caveats: 对话档，不能改代码。
+    evidence: 库里 4 轮；定位就是问答。
+    scored: false
+
+  gateway-writer:
+    design: 3.5
+    coding: 3
+    review: 3
+    docs: 4
+    debug: 2.5
+    best: 文档
+    summary: 问答通道的写文件版，已停用。
+    caveats: 已停用；库里 2 轮都失败。
+    evidence: 库里 2 轮全失败。
+    scored: false

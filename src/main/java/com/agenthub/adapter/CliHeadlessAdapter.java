@@ -36,6 +36,10 @@ public final class CliHeadlessAdapter implements AgentAdapter {
         "QODER_AGENT_SDK_ENTRYPOINT", "QODER_AGENT_SDK_VERSION", "QODER_SDK_AUTH_PAYLOAD_FILE");
 
     private final ObjectMapper om = new ObjectMapper();
+    /** 平台配置（第九十批）：关联模型注入要查登记表与平台注册表。 */
+    private final com.agenthub.cfg.Config cfg;
+
+    public CliHeadlessAdapter(com.agenthub.cfg.Config cfg) { this.cfg = cfg; }
 
     /**
      * spawn 一家 CLI 的非交互模式并收完整轮输出。四件事决定了这套写法，谁都不许绕过：
@@ -70,7 +74,19 @@ public final class CliHeadlessAdapter implements AgentAdapter {
         List<String> args = new ArrayList<>();
         for (String a : ctx.profile().args()) args.add(AgentAdapter.againstHubRoot(a, cwd, ctx.hubRoot()));
         boolean viaStdin = ctx.profile().promptViaStdin();
-        cmd.addAll(splice(args, ctx.prompt(), extraArgs(ctx), viaStdin));
+        // 关联模型注入（第九十批）：点名带 @平台 后缀、或按名字命中 Agent 关联登记表 → 端点/key/model
+        // 注入子进程环境；有 modelArgs 的通道再把裸模型名按模板拼进 argv，没有的靠环境变量做默认模型。
+        AgentAdapter.ModelInject inject = cfg == null ? null
+            : AgentAdapter.resolveInjected(cfg, ctx, new GatewayChat(cfg, new com.agenthub.authz.Secrets()));
+        // 配置挂载先于拼 argv：qoder 这家点名的模型 id 必须带 providerKey 前缀（裸名匹配不到
+        // 自定义条目会回落官方 remoteChat，403 pricingUrl 实测），挂载器返回的 altId 就是下发的名字。
+        String modelArgValue = null;
+        if (inject != null && inject.present()) {
+            CliModelConfig.Result mr = CliModelConfig.merge(ctx.profile().id(), ctx.profile().command(), inject.target(), inject.bare());
+            if (mr != null) ctx.sink().emit("status", mr.note(), null);
+            if (mr != null && mr.altId() != null) modelArgValue = mr.altId();
+        }
+        cmd.addAll(splice(args, ctx.prompt(), extraArgs(ctx, inject != null && inject.present(), modelArgValue), viaStdin));
         // 位置参数模式 + cmd.exe 包装 + 多行提示词＝cmd 从第一个换行处把命令行截断，
         // 后半截（往往正是【新的问题】）根本到不了 CLI。这一档不许静默发生。
         if (!viaStdin && ctx.profile().viaCmdShim() && ctx.prompt() != null && ctx.prompt().indexOf('\n') >= 0) {
@@ -89,6 +105,7 @@ public final class CliHeadlessAdapter implements AgentAdapter {
         Map<String, String> envNotes = new LinkedHashMap<>();
         for (String k : SDK_ENV) if (env.remove(k) != null) envNotes.put(k, "已剥离（避免子进程进入 Agent-SDK 模式）");
         envNotes.put("PATH", env.get("PATH") == null ? "(未设置)" : "透传（" + env.get("PATH").length() + " 字符，不打印明细）");
+        envNotes.putAll(AgentAdapter.injectModelEnv(inject, pb));
 
         String argvLine = String.join(" ", cmd);
         String transport = viaStdin
@@ -107,7 +124,10 @@ public final class CliHeadlessAdapter implements AgentAdapter {
 
         ctx.sink().emit("run_started", null, om.createObjectNode()
             .put("cmd", argvLine).put("cwd", cwd.getAbsolutePath())
-            .put("allowWrite", ctx.allowWrite()).put("via", "CLI_HEADLESS").toString());
+            .put("allowWrite", ctx.allowWrite()).put("via", "CLI_HEADLESS")
+            .put("modelInject", inject == null || !inject.present() ? ""
+                : inject.bare() + "@" + inject.providerId() + "（端点已注入子进程环境，端点=" + inject.target().baseUrl() + "）")
+            .toString());
 
         Process p;
         try {
@@ -531,9 +551,20 @@ public final class CliHeadlessAdapter implements AgentAdapter {
      * 图路径取的是运行档案里已经落盘的那份（{@link AgentAdapter#attachmentFiles}）——
      * 路径不存在当场抛，绝不把一根空路径塞进命令行让 CLI 自己去报"文件不存在"。
      */
-    static List<String> extraArgs(RunContext ctx) {
+    static List<String> extraArgs(RunContext ctx, boolean modelInjected, String modelArgValue) {
         List<String> out = new ArrayList<>(ctx.profile().policyArgs(ctx.allowWrite()));
-        out.addAll(ctx.profile().modelArgsOrThrow(ctx.model()));
+        String bare = ctx.modelBare();
+        boolean hasArgs = !ctx.profile().modelArgs().isEmpty();
+        if (!bare.isBlank() && hasArgs) {
+            // 挂载器给了带前缀的点名的（qoder＝<providerKey>/<model>）用它，否则按裸名拼模板
+            out.addAll(ctx.profile().modelArgsFor(modelArgValue != null ? modelArgValue : bare));
+        } else if (!bare.isBlank() && !hasArgs && !modelInjected) {
+            // 没配 modelArgs、也没注入端点＝这条通道没法按任务点名模型，明确报错（老规矩）
+            throw new IllegalStateException("通道 " + ctx.profile().id() + " 不支持指定模型（config/agents.yaml 未配 modelArgs），"
+                + "请把模型留空用它的默认模型。");
+        }
+        // 剩下那档：没配 modelArgs 但注入了端点 —— argv 不传模型，OPENAI_MODEL/ANTHROPIC_MODEL 环境变量
+        // 会把它的默认模型切到关联模型上（认这些变量的 CLI 直接生效）。
         List<String> paths = new ArrayList<>();
         // 只有按文件路径传图那一条口（argv-file）才去档案里要路径。stdin-json 的图从内存里的 base64 进
         // 标准输入、gateway/acp-block 根本不走这个适配器：对它们调 attachmentFiles 会凭空多一道

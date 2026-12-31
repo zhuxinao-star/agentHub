@@ -950,7 +950,226 @@ public final class ReqService {
         return row;
     }
 
-    // ---------------------------------------------------------------- 文档抽取
+    // ================================================================ 导出：调研结果带出去（md / html）
+
+    /**
+     * 导出一条需求的完整调研记录：原话、落地卡全部章节、待确认问题（含答复）、运行记录。
+     * 没出卡的也能导（原话+运行记录）——失败同样值得带出去看。fmt=md | html，默认 md。
+     */
+    public org.springframework.http.ResponseEntity<byte[]> export(String id, String fmt) throws Exception {
+        Map<String, Object> row = require(id);
+        Map<String, Object> d = detail(row);
+        String md = markdown(d);
+        boolean html = "html".equalsIgnoreCase(fmt);
+        String title = s(row.get("title"));
+        String fname = ("需求-" + (title.isEmpty() ? id : title)).replaceAll("[\\\\/:*?\"<>|\\r\\n]+", "-");
+        if (fname.length() > 80) fname = fname.substring(0, 80);
+        String ct = html ? "text/html; charset=utf-8" : "text/markdown; charset=utf-8";
+        String body = html ? mdToHtml(md) : md;
+        return org.springframework.http.ResponseEntity.ok()
+            .header("Content-Type", ct)
+            .header("Content-Disposition", "attachment; filename*=UTF-8''"
+                + java.net.URLEncoder.encode(fname + (html ? ".html" : ".md"), StandardCharsets.UTF_8).replace("+", "%20"))
+            .body(body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** STATE_ZH：落地卡对账口径的中文，只在这里翻。 */
+    private static final Map<String, String> BASE_ZH = Map.of(
+        "supported", "已支持", "partial", "部分支持", "unsupported", "不支持", "conflict", "冲突");
+
+    private String markdown(Map<String, Object> d) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# 需求调研：").append(s(d.get("title")).isEmpty() ? s(d.get("id")) : s(d.get("title"))).append("\n\n");
+        sb.append("- 状态：").append(s(d.get("state"))).append('\n');
+        sb.append("- 工作区：").append(s(d.get("workspace"))).append('\n');
+        sb.append("- 创建：").append(s(d.get("createdAt"))).append("　更新：").append(s(d.get("updatedAt"))).append('\n');
+        if (!s(d.get("confirmedAt")).isEmpty()) sb.append("- 确认可实施：").append(s(d.get("confirmedAt"))).append('\n');
+        if (!s(d.get("sessionId")).isEmpty()) sb.append("- 调研会话：").append(s(d.get("sessionId"))).append('\n');
+        if (!s(d.get("lastError")).isEmpty()) sb.append("- 最近一次失败：").append(s(d.get("lastError"))).append('\n');
+        sb.append('\n').append("## 需求原话\n\n```\n").append(s(d.get("raw"))).append("\n```\n\n");
+
+        @SuppressWarnings("unchecked") Map<String, Object> card = (Map<String, Object>) d.get("card");
+        if (card == null) {
+            sb.append("## 落地卡\n\n还没有落地卡（调研没跑成或还没跑）；失败原因与运行记录在文末。\n\n");
+        } else {
+            sb.append("## 落地卡");
+            if (!s(card.get("title")).isEmpty() && !s(card.get("title")).equals(s(d.get("title"))))
+                sb.append("（").append(s(card.get("title"))).append("）");
+            sb.append("\n\n");
+            if (!s(card.get("goal")).isEmpty()) sb.append("### 业务目标\n\n").append(s(card.get("goal"))).append("\n\n");
+            List<Map<String, Object>> sc = listOfMaps(card.get("scenarios"));
+            if (!sc.isEmpty()) {
+                sb.append("### 用户场景\n\n");
+                for (Map<String, Object> x : sc) sb.append("- ").append(s(x.get("text")).isEmpty() ? s(x) : s(x.get("text"))).append('\n');
+                sb.append('\n');
+            }
+            List<Map<String, Object>> bl = listOfMaps(card.get("baseline"));
+            if (!bl.isEmpty()) {
+                sb.append("### 现状对账\n\n");
+                for (Map<String, Object> x : bl)
+                    sb.append("- **").append(BASE_ZH.getOrDefault(s(x.get("state")), s(x.get("state")))).append("** ")
+                      .append(s(x.get("item"))).append(" — ").append(s(x.get("note")))
+                      .append(evMd(x)).append('\n');
+                sb.append('\n');
+            }
+            List<Map<String, Object>> acc = listOfMaps(card.get("acceptance"));
+            if (!acc.isEmpty()) {
+                sb.append("### 验收标准\n\n");
+                for (Map<String, Object> x : acc)
+                    sb.append("- Given ").append(s(x.get("given"))).append(" / When ").append(s(x.get("when")))
+                      .append(" / Then ").append(s(x.get("then"))).append(evMd(x)).append('\n');
+                sb.append('\n');
+            }
+            @SuppressWarnings("unchecked") Map<String, Object> impact = (Map<String, Object>) card.get("impact");
+            if (impact != null) {
+                sb.append("### 影响面\n\n");
+                for (Map<String, Object> x : listOfMaps(impact.get("modules")))
+                    sb.append("- 模块 ").append(s(x.get("name"))).append(" — ").append(s(x.get("why"))).append(evMd(x)).append('\n');
+                for (Map<String, Object> x : listOfMaps(impact.get("files")))
+                    sb.append("- 文件 ").append(s(x.get("path"))).append(" — ").append(s(x.get("why"))).append(evMd(x)).append('\n');
+                for (Map<String, Object> x : listOfMaps(impact.get("apis")))
+                    sb.append("- 接口 ").append(s(x.get("name"))).append(evMd(x)).append('\n');
+                for (Map<String, Object> x : listOfMaps(impact.get("tables")))
+                    sb.append("- 表 ").append(s(x.get("name"))).append(evMd(x)).append('\n');
+                for (Map<String, Object> x : listOfMaps(impact.get("pages")))
+                    sb.append("- 页面 ").append(s(x.get("name"))).append(evMd(x)).append('\n');
+                sb.append('\n');
+            }
+            List<Map<String, Object>> gaps = listOfMaps(card.get("gaps"));
+            if (!gaps.isEmpty()) {
+                sb.append("### 差距\n\n");
+                for (Map<String, Object> x : gaps) sb.append("- ").append(s(x.get("text")).isEmpty() ? s(x) : s(x.get("text"))).append('\n');
+                sb.append('\n');
+            }
+            List<Map<String, Object>> un = listOfMaps(card.get("unknowns"));
+            if (!un.isEmpty()) {
+                sb.append("### 未知项\n\n");
+                for (Map<String, Object> x : un) {
+                    String k = s(x.get("kind"));
+                    sb.append("- （").append("inference".equals(k) ? "推断" : "unconfirmed".equals(k) ? "未核实" : "有证据")
+                      .append("）").append(s(x.get("text"))).append(evMd(x)).append('\n');
+                }
+                sb.append('\n');
+            }
+            List<Map<String, Object>> sl = listOfMaps(card.get("slices"));
+            if (!sl.isEmpty()) {
+                sb.append("### 建议分片\n\n");
+                for (Map<String, Object> x : sl)
+                    sb.append("- **").append(s(x.get("name"))).append("** — ").append(s(x.get("why")))
+                      .append(s(x.get("risk")).isEmpty() ? "" : "（风险：" + s(x.get("risk")) + "）").append('\n');
+                sb.append('\n');
+            }
+            List<Map<String, Object>> qs = listOfMaps(card.get("questions"));
+            if (!qs.isEmpty()) {
+                sb.append("## 待确认问题\n\n");
+                for (Map<String, Object> q : qs) {
+                    sb.append("### ").append("customer".equals(s(q.get("audience"))) ? "【必须问客户】" : "【系统可查】")
+                      .append(s(q.get("text"))).append("\n\n");
+                    for (Map<String, Object> o : listOfMaps(q.get("options")))
+                        sb.append("- 选项：").append(s(o.get("label")))
+                          .append(s(o.get("consequence")).isEmpty() ? "" : "（选了会怎样：" + s(o.get("consequence")) + "）").append('\n');
+                    String ans = s(q.get("answer"));
+                    if (ans.isEmpty()) sb.append("\n**🔴 待确认**（还没有答复）\n\n");
+                    else sb.append("\n**✅ 已答复").append("customer".equals(s(q.get("answeredBy"))) ? "（客户口径）" : "（平台查证）")
+                          .append(s(q.get("answeredAt")).isEmpty() ? "" : " " + s(q.get("answeredAt"))).append("：** ")
+                          .append(ans).append("\n\n");
+                }
+            }
+            List<Map<String, Object>> bad = new ArrayList<>();
+            for (Map<String, Object> c : listOfMaps(card.get("_checks")))
+                if (!Boolean.TRUE.equals(c.get("ok"))) bad.add(c);
+            if (!bad.isEmpty()) {
+                sb.append("## 证据核查（").append(bad.size()).append(" 条没有落到真实文件）\n\n");
+                for (Map<String, Object> c : bad)
+                    sb.append("- ").append(Boolean.TRUE.equals(c.get("inference")) ? "推断" : "无效证据").append("：")
+                      .append(s(c.get("ref"))).append(" — ").append(s(c.get("why"))).append('\n');
+                sb.append('\n');
+            }
+        }
+        List<Map<String, Object>> runs = listOfMaps(d.get("runs"));
+        sb.append("## 运行记录（").append(runs.size()).append(" 次）\n\n");
+        if (runs.isEmpty()) sb.append("还没有跑过。\n");
+        int n = 1;
+        for (Map<String, Object> r : runs) {
+            sb.append("- 第").append(n++).append("次 ").append(s(r.get("kind"))).append(" · ").append(s(r.get("state")))
+              .append(" · ").append(s(r.get("at")));
+            Object cost = r.get("costUsd");
+            if (cost != null && i2(cost) != 0) sb.append(" · 成本 $").append(cost);
+            Object ti = r.get("tokensIn"), to = r.get("tokensOut");
+            if (ti != null && to != null && (i2(ti) != 0 || i2(to) != 0))
+                sb.append(" · token ").append(ti).append("/").append(to);
+            if (!s(r.get("error")).isEmpty()) sb.append(" · 失败：").append(s(r.get("error")));
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** evidence 字段拼成 md 尾注；没有就空串。 */
+    private static String evMd(Map<String, Object> x) {
+        String ev = s(x.get("evidence"));
+        return ev.isEmpty() ? "" : "（证据：" + ev + "）";
+    }
+
+    private static long i2(Object o) {
+        try { return o instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(o)); }
+        catch (Exception e) { return 0; }
+    }
+
+    /** 只认导出时真正会产出的那几种 markdown 结构：标题 / 列表 / 围栏代码块 / 普通段落。 */
+    private String mdToHtml(String md) {
+        StringBuilder out = new StringBuilder();
+        out.append("""
+            <!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>需求调研导出</title><style>
+            body{font-family:"Microsoft YaHei",sans-serif;max-width:900px;margin:24px auto;padding:0 16px;line-height:1.7;color:#222}
+            h1{border-bottom:2px solid #888;padding-bottom:8px} h2{border-bottom:1px solid #ccc;margin-top:28px}
+            h3{margin-top:20px} pre{background:#f6f6f6;padding:12px;white-space:pre-wrap;word-break:break-all;border-radius:6px}
+            code{background:#f6f6f6;padding:1px 4px;border-radius:3px} li{margin:3px 0} .mut{color:#777;font-size:12px}
+            </style></head><body>
+            """);
+        boolean inUl = false, inPre = false;
+        for (String line : md.split("\n", -1)) {
+            if (line.startsWith("```")) {
+                if (inPre) { out.append("</pre>\n"); inPre = false; }
+                else { closeUl(out, inUl); inUl = false; out.append("<pre>"); inPre = true; }
+                continue;
+            }
+            if (inPre) { out.append(HtmlUtils.htmlEscape(line)).append('\n'); continue; }
+            String h = HtmlUtils.htmlEscape(line);
+            if (h.startsWith("# ")) { closeUl(out, inUl); inUl = false; out.append("<h1>").append(h.substring(2)).append("</h1>\n"); }
+            else if (h.startsWith("## ")) { closeUl(out, inUl); inUl = false; out.append("<h2>").append(h.substring(3)).append("</h2>\n"); }
+            else if (h.startsWith("### ")) { closeUl(out, inUl); inUl = false; out.append("<h3>").append(h.substring(4)).append("</h3>\n"); }
+            else if (h.startsWith("- ")) {
+                if (!inUl) { out.append("<ul>\n"); inUl = true; }
+                out.append("<li>").append(bold(h.substring(2))).append("</li>\n");
+            } else if (h.isBlank()) { closeUl(out, inUl); inUl = false; }
+            else { closeUl(out, inUl); inUl = false; out.append("<p>").append(bold(h)).append("</p>\n"); }
+        }
+        closeUl(out, inUl);
+        if (inPre) out.append("</pre>");
+        out.append("\n<p class=\"mut\">由 AgentHub 需求台导出 · ").append(java.time.LocalDateTime.now()).append("</p></body></html>");
+        return out.toString();
+    }
+
+    private static void closeUl(StringBuilder out, boolean inUl) { if (inUl) out.append("</ul>\n"); }
+
+    /** **加粗** 段落转 strong（标题与列表行里的强调口径）。 */
+    private static String bold(String h) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (true) {
+            int a = h.indexOf("**", i);
+            if (a < 0) { sb.append(h, i, h.length()); break; }
+            int b = h.indexOf("**", a + 2);
+            if (b < 0) { sb.append(h, i, h.length()); break; }
+            sb.append(h, i, a).append("<strong>").append(h, a + 2, b).append("</strong>");
+            i = b + 2;
+        }
+        return sb.toString();
+    }
+
+
 
     /** 先认文件头：扩展名和内容对不上时直接说人话，别把 POI/PDFBox 的英文异常端给用户。 */
     private static void requireMagic(byte[] b, String kind, String fn) {

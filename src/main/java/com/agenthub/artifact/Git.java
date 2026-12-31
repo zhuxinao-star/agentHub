@@ -480,9 +480,18 @@ public final class Git {
     private static List<String> freshOnes(Sweep s, java.util.function.Function<String, Path> abs,
                                           List<String> notes, Root r, Window w) {
         List<String> fresh = new ArrayList<>();
-        int cut = 0;
+        int cut = 0, bad = 0;
         for (String rel : s.rels()) {
-            if (touchedIn(w, abs.apply(rel))) fresh.add(rel); else cut++;
+            // svn status 按控制台编码输出，文件名里带控制字符/私有区字符时会被打成 '?'（Windows 非法路径字符）：
+            // 直接 Path.of 会抛 InvalidPathException 把整条已跑完的任务判成「收尾失败」，这里跳过这一条并记一句
+            Path absPath;
+            try { absPath = abs.apply(rel); }
+            catch (java.nio.file.InvalidPathException e) { bad++; continue; }
+            if (touchedIn(w, absPath)) fresh.add(rel); else cut++;
+        }
+        if (bad > 0) {
+            notes.add("仓库 " + r.display() + " 里有 " + bad + " 个未纳管文件名含 Windows 不允许的字符（如 '?'），"
+                + "没法读盘也没法进 diff，已跳过（不影响其余改动）");
         }
         if (cut > 0) {
             notes.add("仓库 " + r.display() + " 里有 " + cut + " 个没进版本管理的文件，修改时间不在本轮 "
@@ -517,8 +526,8 @@ public final class Git {
 
     /** 未跟踪（git）/未版本化（svn）的新建文件：用 git --no-index 从空文件造一份「整份都是新增」的 diff。 */
     static String newFileDiff(String repo, String rel, List<String> notes) {
-        Path p = Path.of(repo, rel);
         try {
+            Path p = Path.of(repo, rel);
             if (!Files.isRegularFile(p)) return null;
             long size = Files.size(p);
             if (UiLimits.overRead(size)) {
@@ -560,7 +569,9 @@ public final class Git {
             if (e == null || !"?".equals(e.code())) continue;
             String relArg = e.path();
             // svn 在这里给的是「相对 . 」的路径，分隔符还是反斜杠：先拼回绝对路径再算相对仓库根
-            Path p = base.resolve(relArg.replace('\\', '/')).normalize();
+            Path p;
+            try { p = base.resolve(relArg.replace('\\', '/')).normalize(); }
+            catch (java.nio.file.InvalidPathException badPath) { continue; }   // 含 '?' 等 Windows 非法字符的坏名字：跳过，别把整轮收尾炸掉
             if (!p.startsWith(base)) continue;         // svn 报的路径要在本仓库内，越界的不要
             if (pruned(p)) { pruned++; continue; }     // 顶层那个目录名也要过同一道闸，见 pruned()
             pruned += collectUnversioned(base, p, files, cap);
@@ -851,8 +862,11 @@ public final class Git {
             SvnEntry e = svnEntry(line);
             if (e == null) continue;
             // 同上：svn 给的是相对 "." 的路径（还是反斜杠），要和 svn diff 的口径一致才拼得出同一份 patch
-            String rel = base.relativize(base.resolve(e.path().replace('\\', '/')).normalize())
-                .toString().replace('\\', '/');
+            String rel;
+            try {
+                rel = base.relativize(base.resolve(e.path().replace('\\', '/')).normalize())
+                    .toString().replace('\\', '/');
+            } catch (java.nio.file.InvalidPathException badPath) { continue; }
             if (rel.isBlank() || rel.startsWith("..")) continue;
             String code = e.code().isEmpty() ? "?" : e.code();
             files.add(code + " " + rel);

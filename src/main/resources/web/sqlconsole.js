@@ -19,6 +19,106 @@ const sqApi = (u) => (SQ_BASE && typeof u === "string" && u.startsWith("/api/"))
 /* ---------- 基础 ---------- */
 const $ = (s, root) => (root || document).querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* ==================== 搜索历史（SQL 台 Ctrl+F／文件编辑页 Ctrl+F／全局搜索共用） ====================
+   每个搜索框记最近 15 条，存在 localStorage（按 key 分开）；光标点进/聚焦输入框时在它下面列出最近记录，
+   点一条直接填进去并触发搜索；Esc 或点别处收起。挂 body 固定定位，避免被弹层/浮条的 overflow 裁掉。 */
+window.AHHist = (() => {
+  const PREFIX = "agenthub.hist.";
+  const MAX = 15;
+  const load = key => {
+    try {
+      const a = JSON.parse(localStorage.getItem(PREFIX + key) || "[]");
+      return Array.isArray(a) ? a.filter(x => typeof x === "string" && x.trim()).slice(0, MAX) : [];
+    } catch (e) { return []; }
+  };
+  const save = (key, arr) => { try { localStorage.setItem(PREFIX + key, JSON.stringify(arr.slice(0, MAX))); } catch (e) { /* 隐私模式写不进：只是不留历史 */ } };
+  const add = (key, val) => {
+    const v = String(val == null ? "" : val).trim();
+    if (!v) return;
+    const a = load(key).filter(x => x !== v);
+    a.unshift(v);
+    save(key, a);
+  };
+  const clear = key => { try { localStorage.removeItem(PREFIX + key); } catch (e) { /* 忽略 */ } };
+  function attach(input, key, opts) {
+    if (!input) return;
+    opts = opts || {};
+    const maxShow = opts.max || MAX;
+    let box = null, items = [], active = -1;
+    const ensure = () => {
+      if (box) return box;
+      box = document.createElement("div");
+      box.className = "ah-hist";
+      box.hidden = true;
+      document.body.appendChild(box);
+      box.addEventListener("mousedown", e => {
+        e.preventDefault();   // 不让输入框失焦，避免 blur 先把列表收掉
+        const row = e.target.closest("[data-hi]");
+        if (row) pick(Number(row.dataset.hi));
+      });
+      return box;
+    };
+    const place = () => {
+      const r = input.getBoundingClientRect();
+      const w = Math.max(r.width, 240);
+      const left = Math.max(6, Math.min(r.left, innerWidth - w - 8));
+      box.style.left = Math.round(left) + "px";
+      box.style.top = Math.round(r.bottom + 2) + "px";
+      box.style.width = Math.round(w) + "px";
+    };
+    const hide = () => { if (box) box.hidden = true; active = -1; };
+    const escHtml = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const paint = (allShown) => {
+      const typedRaw = (input.value || "").trim();
+      if (opts.onlyEmpty && typedRaw) { hide(); return; }
+      const all = load(key);
+      if (!all.length) { hide(); return; }
+      const typed = allShown ? "" : typedRaw;   // 聚焦/点击时列最近 15 条；打字时按当前词过滤
+      items = (typed ? all.filter(x => x.toLowerCase().includes(typed.toLowerCase())) : all).slice(0, maxShow);
+      if (!items.length) { hide(); return; }
+      ensure();
+      box.innerHTML = `<div class="ah-hist-h"><span>最近搜索（${items.length}）</span><button type="button" class="ah-hist-clr">清空</button></div>`
+        + items.map((x, i) => `<div class="ah-hist-it${i === active ? " cur" : ""}" data-hi="${i}" title="${escHtml(x)}">${escHtml(x.length > 90 ? x.slice(0, 90) + "…" : x)}</div>`).join("");
+      box.hidden = false;
+      place();
+      const clr = box.querySelector(".ah-hist-clr");
+      if (clr) clr.onmousedown = e => { e.preventDefault(); e.stopPropagation(); clear(key); hide(); };
+    };
+    const markActive = () => {
+      if (!box || box.hidden) return;
+      box.querySelectorAll(".ah-hist-it").forEach((el, i) => el.classList.toggle("cur", i === active));
+    };
+    const pick = i => {
+      const v = items[i];
+      if (v == null) return;
+      input.value = v;
+      hide();
+      try { input.focus(); input.setSelectionRange(v.length, v.length); } catch (e) { /* 忽略 */ }
+      if (typeof opts.onPick === "function") opts.onPick(v);
+      else input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const show = () => { active = -1; paint(true); };
+    input.addEventListener("focus", show);
+    input.addEventListener("click", show);
+    input.addEventListener("input", () => {
+      active = -1;
+      if (opts.onlyEmpty) { if ((input.value || "").trim()) hide(); else paint(true); }
+      else paint(false);
+    });
+    input.addEventListener("keydown", e => {
+      if (!box || box.hidden) return;
+      if (e.key === "ArrowDown") { e.preventDefault(); active = Math.min(items.length - 1, active + 1); markActive(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); active = Math.max(0, active - 1); markActive(); }
+      else if (e.key === "Enter" && active >= 0) { e.preventDefault(); e.stopImmediatePropagation(); pick(active); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); hide(); }
+    }, true);
+    input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) hide(); }, 120));
+    addEventListener("resize", () => { if (box && !box.hidden) place(); });
+    input.__ahHist = { add: v => add(key, v), hide, show };
+  }
+  return { load, add, clear, attach, MAX };
+})();
 const PAD = n => String(n).padStart(2, "0");
 /* AgentHub 本机平台没有「只读账号」这一档：保留这个变量，迁来的四处只读判断原样留着，
    本平台永远不是 viewer（不删人的门，只是这一档永远为假）。 */
@@ -979,9 +1079,15 @@ function csRender() {
           <button class="ghost small" id="csFindAll" title="把这一份语句里的匹配全部替换（只改编辑框，按 ▶ 才会执行）">全部替换</button>
           <button class="ghost small cs-fb-close" id="csFindClose" title="关闭（Esc）">×</button>
         </div>
-        <textarea id="csSql" class="code" placeholder="SELECT * FROM 表名 WHERE id = ?" oninput="csUserEdited()"
-          onkeydown="if(event.shiftKey&&event.ctrlKey&&(event.key==='F'||event.key==='f')){event.preventDefault();csFormatSql();}"
-          ondblclick="csShapeGrabWord()" onclick="if(event.detail===3)csShapeTripleFire()"></textarea>
+        <div class="sq-editor-row">
+          <div class="cs-outline" id="csOutline" hidden title="这个包体／包头里的过程与函数（从当前语句框的源码扫出来）：点一行直接定位到那个过程的定义处"></div>
+          <div class="cs-outline-split" id="csOutlineSplit" title="拖动调过程大纲的宽度（双击恢复默认）"></div>
+          <div class="sq-editor-host" id="csEditorHost">
+            <textarea id="csSql" class="code" placeholder="SELECT * FROM 表名 WHERE id = ?" oninput="csUserEdited()"
+              onkeydown="if(event.shiftKey&&event.ctrlKey&&(event.key==='F'||event.key==='f')){event.preventDefault();csFormatSql();}"
+              ondblclick="csShapeGrabWord()" onclick="if(event.detail===3)csShapeTripleFire()"></textarea>
+          </div>
+        </div>
       </div>
       <div id="csSqlHint" class="sq-sqlhint" style="font-size:12px"></div>
       <div class="sq-binds">
@@ -1070,6 +1176,26 @@ function csFillEnvSelect() {
 
 function csDsSideEl() { return document.getElementById("csDsSide"); }
 
+/** 记下对象树里各滚动格子的滚动位置（外层滚动容器＋每个类别自己的小窗 .cs-brow-body）：
+    树重画 innerHTML、或停靠块被搬到新宿主时，这些 scrollTop 都会被归零——用户双击打开一项就跳回最上面。 */
+function sqScrollSave(root) {
+  if (!root) return null;
+  const mem = { root: root.scrollTop || 0, bodies: {} };
+  root.querySelectorAll(".cs-brow-body").forEach(b => {
+    const k = b.dataset.bBody;
+    if (k != null) mem.bodies[k] = b.scrollTop || 0;
+  });
+  return mem;
+}
+function sqScrollRestore(root, mem) {
+  if (!root || !mem) return;
+  root.scrollTop = mem.root || 0;
+  root.querySelectorAll(".cs-brow-body").forEach(b => {
+    const v = b.dataset.bBody != null ? mem.bodies[b.dataset.bBody] : undefined;
+    if (v != null) b.scrollTop = v;
+  });
+}
+
 /** 关掉停靠的对象浏览（root 自己挂了 remove 的空实现，这里必须按父节点摘，不能调 root.remove）。 */
 function sqObDockClose() {
   const D = window.__sqDock;
@@ -1105,6 +1231,9 @@ function csPaintDsSide() {
       : `<div class="empty">没有可执行的数据源：先到「工具箱 → 数据源维护」新建一条并填好数据库 URL。</div>`;
     return;
   }
+  // 打开一个对象源码＝新开一页＝csSheetApply 会走到这里重画侧栏：先把左侧滚动位置与树里各小窗的
+  // 滚动位置记下，停靠块搬回新宿主后再放回去（否则整棵对象树跳回最上面，用户找不到刚才点的哪一行）。
+  const scMem = sqScrollSave(box);
   box.innerHTML = list.map(e => {
     const on = String(e.id) === String(cur);
     const open = String(e.id) === openEnv;
@@ -1119,10 +1248,11 @@ function csPaintDsSide() {
     </div>`;
   }).join("");
   if (openEnv) sqObDockMount(box.querySelector('[data-ob="host"]'));
+  sqScrollRestore(box, scMem);
 }
 
 /** 新开一页装对象源码：形态一律 query（这是源码文本，别去问参数签名），文件来处记成 object。 */
-function sqOpenObjTab(text, label, envId) {
+function sqOpenObjTab(text, label, envId, jumpProc) {
   csSheetCommit();
   const list = csSheets();
   const sh = csSheetFresh();
@@ -1134,7 +1264,12 @@ function sqOpenObjTab(text, label, envId) {
   list.push(sh);
   csSheetApply(list.length - 1);
   const cm = window.__csCm;
-  if (cm) setTimeout(() => { try { cm.focus(); } catch (e) {} }, 30);
+  if (cm) setTimeout(() => {
+    try {
+      if (jumpProc) csJumpProcName(jumpProc);   // 从「包内子程序」命中行打开：直接定位到那个过程
+      cm.focus();
+    } catch (e) { /* 定位/聚焦失败不算坏 */ }
+  }, 30);
   toast(`已新开第 ${list.length} 页「${label}」：源码已灌进这一页，改完点【▶】编译回去`);
 }
 
@@ -1259,6 +1394,7 @@ function csUserEdited() {
   if (window.__csFile) window.__csFile.dirty = true;
   csSheetKeepText();
   csSqlEdited();
+  csOutlineSoon();                                // 源码改了：过程大纲跟着刷新（防抖）
   csFilePaintState();
 }
 
@@ -1275,9 +1411,9 @@ function csSqlGet() {
 function csSqlSet(v) {
   const s = v == null ? "" : String(v);
   const cm = window.__csCm;
-  if (cm) { cm.setValue(s); cm.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 0 }); return; }
+  if (cm) { cm.setValue(s); cm.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 0 }); csOutlineRefresh(); return; }
   const ta = $("#csSql");
-  if (ta) { ta.value = s; ta.setSelectionRange(0, 0); csSqlEdited(); }
+  if (ta) { ta.value = s; ta.setSelectionRange(0, 0); csSqlEdited(); csOutlineRefresh(); }
 }
 /** 执行范围的唯一口径（六十一轮）：框里有选中只跑选中，没选中跑整框——CM 与回落 textarea 两条路同一判据。 */
 function csExecText() {
@@ -1394,8 +1530,9 @@ function csFitEditor() {
   const cm = window.__csCm;
   if (!wrap || !cm || !cm.getWrapperElement) return;
   const el = cm.getWrapperElement();
-  if (!el || el.parentElement !== wrap) return;
-  const h = Math.max(120, wrap.clientHeight - 2);
+  if (!el || !wrap.contains(el)) return;
+  const row = wrap.querySelector(".sq-editor-row");
+  const h = Math.max(120, (row ? row.clientHeight : wrap.clientHeight - 2));
   try { cm.setSize("100%", h + "px"); cm.refresh(); } catch (e) {}
 }
 /** 整页高度按 .main 的实际可用高度量一次（第 87 轮）：窗口多大就吃到多高，底下不再留一截空白；
@@ -1456,8 +1593,11 @@ async function csCmInit() {
     });
     // 选区一变，执行范围就变了：? 的位数跟着变才重排绑定表（位数没变就不动 DOM，免得敲一个字丢一次焦点）
     cm.on("cursorActivity", () => {
+      if (!csSheetMute && window.__csCm) csSheetCursorSave(csSheetCur());
+      csOutlineCursor();
       if (bindSites(csExecText()).length !== window.__csBindCount) csSyncBinds();
     });
+    cm.on("scroll", () => { if (!csSheetMute && window.__csCm) csSheetCursorSave(csSheetCur()); });
     // 第 69 轮（用户原话「现在是双击看属性，改成三击吧」）：双击只记下鼠标底下那段名字，三击才开表结构弹屏。
     // CM 原生三击会把选区扩成整行、光标落在行尾，所以名字取在双击那一刻而不是三击时的光标；那个整行选区不动它（选中整行是既有编辑手势）
     // 实测（probe_click3）：CM5 不把 DOM 的 click 转发给 cm.on("click")（只转发 mousedown/dblclick），
@@ -1476,6 +1616,7 @@ async function csCmInit() {
     }
     csFitEditor();
     csSqlEdited();
+    csOutlineRefresh();
   } finally {
     window.__csCmPending = false;
     csPaintObjState();   // 挂上了那句「回落框，没有提示」要作废；真挂不上就把为什么一起写上——两种结局都得当场重画
@@ -1485,16 +1626,43 @@ async function csCmInit() {
    用随包的 searchcursor 插件（不进 DOM 对话框，自己画这一条浮条）：能数总数、上一处/下一处、
    替换当前、全部替换、区分大小写。只改编辑框，不碰库；替换完要按 ▶ 才执行。 */
 let csFindTimer = 0;
+let csFindInputTimer = 0;
+/* 查找起点（用户口径）：打开查找时定位在哪一行，就从那儿开始找；输入查找字时自动跳到从起点起的
+   第一处。与其配套的是「上次自动定位出来的选区」——用户手动点了别处时选区不再等于它，
+   起点就跟着跟到新光标上。 */
+let csFindAnchor = null;
+let csFindLastSel = null;
 function csFindBarEl() { return $("#csFindBar"); }
 function csFindCaseOn() { const c = $("#csFindCase"); return !!(c && c.checked); }
 function csFindOptions() { return { caseFold: !csFindCaseOn() }; }
 function csFindQuery() { return (($("#csFindQ") || {}).value || ""); }
 function csFindRepText() { return (($("#csFindR") || {}).value || ""); }
+function csFindPosEq(a, b) { return !!a && !!b && a.line === b.line && a.ch === b.ch; }
 function csFindClose(refocus) {
   const bar = csFindBarEl();
   if (!bar || bar.hidden) return;
+  const qv = ($("#csFindQ") || {}).value || "";
+  if (qv.trim() && window.AHHist) window.AHHist.add("sql.find", qv);
   bar.hidden = true;
+  csFindAnchor = null;
+  csFindLastSel = null;
   if (refocus !== false && window.__csCm) window.__csCm.focus();
+}
+/** 换页时查找条保持打开、查找字保留（用户要求）；只把起点与「上次自动选区」作废，
+    并按这一页的语句重新数一遍处数。 */
+function csFindOnSheetSwitch() {
+  csFindAnchor = null;
+  csFindLastSel = null;
+  const bar = csFindBarEl();
+  if (bar && !bar.hidden) csFindCount();
+}
+/** 当前选区若是上次自动定位出来的就保留原起点；否则说明用户点了别处，起点跟到当前光标。 */
+function csFindSyncAnchor(cm) {
+  const s = cm.listSelections ? cm.listSelections()[0] : null;
+  const from = s ? s.from() : cm.getCursor("from"), to = s ? s.to() : cm.getCursor("to");
+  const auto = !!(csFindLastSel && csFindPosEq(from, csFindLastSel.from) && csFindPosEq(to, csFindLastSel.to));
+  if (!auto || !csFindAnchor) csFindAnchor = cm.getCursor();
+  return csFindAnchor;
 }
 /** 打开这一条；focus＝"find"（Ctrl+F，默认）或 "replace"（Ctrl+H，光标落在替换框）。
     有选中文字就带进查找框；编辑器没挂上（textarea 回落）就照实说，不装作有。 */
@@ -1510,6 +1678,7 @@ function csFindOpen(focus) {
   const q = $("#csFindQ"), r = $("#csFindR");
   const sel = cm.somethingSelected() ? cm.getSelection() : "";
   if (sel && sel.length <= 200 && !/[\r\n]/.test(sel) && !q.value.trim()) q.value = sel;
+  csFindSyncAnchor(cm);        // 这次打开时的光标位置＝查找起点（上次自动选区仍在的话沿用原起点）
   csFindCount();
   if (focus === "replace") { r.focus(); r.select(); }
   else { q.focus(); q.select(); }
@@ -1534,6 +1703,31 @@ function csFindCountSoon() {
   clearTimeout(csFindTimer);
   csFindTimer = setTimeout(csFindCount, 160);
 }
+/** 查找框输入了内容（防抖）：重新计数并自动从查找起点定位到第一处（用户要求不用按 Enter）。 */
+function csFindInputSoon() {
+  clearTimeout(csFindInputTimer);
+  csFindInputTimer = setTimeout(() => { csFindCount(); csFindAutoHop(); }, 140);
+}
+function csFindAutoHop() {
+  const cm = window.__csCm;
+  const q = csFindQuery();
+  if (!cm || !cm.getSearchCursor || !q) return;
+  const start = csFindSyncAnchor(cm);
+  const opts = csFindOptions();
+  let hit = null;
+  try {
+    const c = cm.getSearchCursor(q, start, opts);
+    if (c.findNext()) hit = { from: c.from(), to: c.to() };
+    if (!hit) {   // 起点后面没有就从第一行绕回来接着找
+      const c2 = cm.getSearchCursor(q, CodeMirror.Pos(cm.firstLine(), 0), opts);
+      if (c2.findNext()) hit = { from: c2.from(), to: c2.to() };
+    }
+  } catch (e) { hit = null; }
+  if (!hit) { csFindLastSel = null; return; }
+  cm.setSelection(hit.from, hit.to);
+  cm.scrollIntoView({ from: hit.from, to: hit.to }, 80);
+  csFindLastSel = { from: hit.from, to: hit.to };
+}
 /** 找上一处／下一处：从光标出发，到头再从另一头接上（不会因为一次点空就说「没找到」）。 */
 function csFindMove(dir) {
   const cm = window.__csCm;
@@ -1545,15 +1739,21 @@ function csFindMove(dir) {
     const c = cm.getSearchCursor(q, start, opts);
     return dir > 0 ? (c.findNext() ? c : null) : (c.findPrevious() ? c : null);
   };
+  csFindSyncAnchor(cm);
   let hit = seek(dir > 0 ? cm.getCursor("to") : cm.getCursor("from"));
   if (!hit) {
     const last = cm.lastLine();
     hit = seek(dir > 0 ? CodeMirror.Pos(cm.firstLine(), 0) : CodeMirror.Pos(last, cm.getLine(last).length));
   }
   if (!hit) { toast("没找到「" + q + "」" + (csFindCaseOn() ? "（区分大小写已开）" : ""), true); return false; }
-  cm.setSelection(hit.from(), hit.to());
-  cm.scrollIntoView({ from: hit.from(), to: hit.to() }, 80);
-  cm.focus();
+  const hf = hit.from(), ht = hit.to();
+  cm.setSelection(hf, ht);
+  cm.scrollIntoView({ from: hf, to: ht }, 80);
+  csFindLastSel = { from: hf, to: ht };
+  csFindAnchor = hf;   // 手动跳到某一处后再改查找字：以这一处为新起点
+  if (window.AHHist) window.AHHist.add("sql.find", q);   // 真正搜过（回车/上一处下一处）才进历史，打字中途不记
+  // 不再把焦点抢回编辑框：抢走后查找框按 Enter 会落成在 SQL 里换行（用户下一步查找又得点回来）。
+  // 焦点留在查找框，Enter 可以一直往下跳，每一下都从当前选区/光标位置接着找。
   return true;
 }
 /** 当前选中的这段是不是正好就是这次要找的（按大小写口径）。 */
@@ -1579,6 +1779,7 @@ function csFindReplaceAll() {
   if (!cm || !q) return;
   const n = csFindCount();
   if (!n) return toast("编辑框里没有「" + q + "」可替换", true);
+  if (window.AHHist) window.AHHist.add("sql.find", q);
   const rep = csFindRepText();
   cm.operation(() => {
     const cur = cm.getSearchCursor(q, CodeMirror.Pos(cm.firstLine(), 0), csFindOptions());
@@ -1595,7 +1796,8 @@ function csInitFindBar() {
   bar.__wired = true;
   const q = $("#csFindQ"), r = $("#csFindR");
   if (q) {
-    q.addEventListener("input", csFindCountSoon);
+    if (window.AHHist) window.AHHist.attach(q, "sql.find");
+    q.addEventListener("input", csFindInputSoon);
     q.addEventListener("keydown", e => {
       if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); csFindMove(e.shiftKey ? -1 : 1); }
     });
@@ -2967,7 +3169,7 @@ let csSheetMute = 0;      // 换页灌入语句时压一次：程序化 setValue
 
 function csSheetFresh() {
   // 新开的一页继承眼前这一页的数据源与形态（第 69 轮）：这两格现在是按页的，不继承就等于新页一上来是空的
-  return { id: ++csSheetSeq, text: "", binds: [], sig: null,
+  return { id: ++csSheetSeq, text: "", binds: [], sig: null, cur: null,
     env: ($("#csEnv") || {}).value || "", mode: ($("#csMode") || {}).value || "query",
     envLost: "", resEnv: "",
     file: { origin: null, name: "", dirty: false }, last: null, multi: null };
@@ -3010,10 +3212,52 @@ function csSheetTip(sh, i) {
     + `｜数据源：${sh.envLost ? csEnvLabel(sh.envLost) : csEnvLabel(sh.env)}｜形态：${mode}`;
 }
 
+/** 把这一页的光标位置与滚动位置记回页里：切走再切回来还停在上次那一行（以前每次切页都回第一行）。 */
+function csSheetCursorSave(sh) {
+  if (!sh) return;
+  const cm = window.__csCm;
+  if (cm && cm.getWrapperElement && cm.getWrapperElement().isConnected) {
+    const si = cm.getScrollInfo ? cm.getScrollInfo() : { left: 0, top: 0 };
+    sh.cur = { from: cm.getCursor("from"), to: cm.getCursor("to"), left: si.left || 0, top: si.top || 0 };
+    return;
+  }
+  const ta = $("#csSql");
+  if (ta) {
+    sh.cur = { textarea: true, selStart: ta.selectionStart || 0, selEnd: ta.selectionEnd || 0,
+      top: ta.scrollTop || 0, left: ta.scrollLeft || 0 };
+  }
+}
+/** 把页里记住的光标／滚动位置摆回眼前这个框（越界的位置夹回文档内，不抛错）。 */
+function csSheetCursorRestore(sh) {
+  const c = sh && sh.cur; if (!c) return false;
+  const cm = window.__csCm;
+  if (cm && cm.getWrapperElement && cm.getWrapperElement().isConnected && !c.textarea) {
+    const last = cm.lastLine();
+    const clip = p => {
+      const line = Math.max(0, Math.min(last, (p && p.line) || 0));
+      const ch = Math.max(0, Math.min(cm.getLine(line).length, (p && p.ch) || 0));
+      return { line, ch };
+    };
+    const from = clip(c.from || { line: 0, ch: 0 });
+    const to = clip(c.to || from);
+    cm.operation(() => { cm.setSelection(from, to); cm.scrollTo(c.left || 0, c.top || 0); });
+    return true;
+  }
+  const ta = $("#csSql");
+  if (ta && c.textarea) {
+    ta.setSelectionRange(c.selStart || 0, c.selEnd || 0);
+    ta.scrollTop = c.top || 0;
+    ta.scrollLeft = c.left || 0;
+    return true;
+  }
+  return false;
+}
+
 /** 把界面此刻的语句、绑定表与「数据源／形态」那两格收回当前页（在页里就顺手做，不必等切页）。 */
 function csSheetCommit() {
   const sh = csSheetCur(); if (!sh) return;
   if (!csSheetMute) sh.text = csSqlGet();
+  csSheetCursorSave(sh);
   const sel = $("#csEnv");
   sh.env = sel ? (sel.value || "") : (sh.env || "");
   if (sh.env) sh.envLost = "";
@@ -3045,6 +3289,219 @@ function csSheetEnvApply(sh) {
   if (md) { md.value = sh.mode || "query"; sh.mode = md.value || "query"; }
 }
 
+/* ==================== 包体／包头源码左侧的过程大纲 ====================
+   像常用的数据库工具那样：打开一份包体（或包头）源码，左边把里面的 PROCEDURE／FUNCTION 列出来，
+   点一行直接定位到那个过程的定义处。纯前端从当前语句框的源码里扫（只认行首 PROCEDURE／FUNCTION，
+   跳过注释里的行）；不是包体、没扫到过程就整块收起来不占宽度。 */
+let csOutlineTimer = 0;
+let csOutlineItems = [];
+function csOutlineParse(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const out = [];
+  const isBody = /\bPACKAGE\s+BODY\b/i.test(String(text || ""));
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    let ln = lines[i];
+    if (inBlock) {
+      const end = ln.indexOf("*/");
+      if (end < 0) continue;
+      ln = ln.slice(end + 2);
+      inBlock = false;
+    }
+    for (;;) {
+      const st = ln.indexOf("/*");
+      if (st < 0) break;
+      const en = ln.indexOf("*/", st + 2);
+      if (en < 0) { ln = ln.slice(0, st); inBlock = true; break; }
+      ln = ln.slice(0, st) + " " + ln.slice(en + 2);
+    }
+    const dash = ln.indexOf("--");
+    if (dash >= 0) ln = ln.slice(0, dash);
+    const m = /^\s*(PROCEDURE|FUNCTION)\s+([A-Za-z0-9_$#"]+)/i.exec(ln);
+    if (!m) continue;
+    const raw = m[2];
+    const col = lines[i].indexOf(raw);
+    // 包体里可能先有一行前置声明（以 ; 结束、没有 IS/AS），后面才是真正的实现；
+    // 包头（非 PACKAGE BODY）整份都是声明，照列不筛。
+    if (isBody) {
+      const tail = lines.slice(i, i + 12).join(" ");
+      const semi = tail.indexOf(";", m.index + m[0].length);
+      const impl = /\b(IS|AS)\b/i.exec(tail.slice(m.index + m[0].length, semi >= 0 ? semi : undefined));
+      if (semi >= 0 && !impl) continue;
+    }
+    out.push({ kind: m[1].toUpperCase(), name: raw.replace(/"/g, ""), line: i + 1, col: col < 0 ? 0 : col });
+  }
+  return out;
+}
+function csOutlineRefresh() {
+  const box = document.getElementById("csOutline");
+  if (!box) return;
+  const items = csOutlineParse(csSqlGet());
+  const key = items.map(x => x.line + ":" + x.kind + ":" + x.name).join("|");
+  if (key === box.__key) { csOutlineCursor(); return; }
+  box.__key = key;
+  csOutlineItems = items;
+  if (!items.length) { box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  box.innerHTML = `<div class="cs-outline-h"><span>过程／函数</span><span class="cs-outline-cnt">${items.length}</span></div>`
+    + items.map((x, i) => `<div class="cs-outline-it" data-ol="${i}" title="${esc((x.kind === "FUNCTION" ? "函数" : "过程") + " " + x.name + "（第 " + x.line + " 行）：点这一行定位到定义处；▶＝执行；🐞＝调试")}">`
+      + `<span class="sq-badge ${x.kind === "FUNCTION" ? "sq-b-amber" : "sq-b-gray"}">${x.kind === "FUNCTION" ? "函数" : "过程"}</span>`
+      + `<span class="cs-outline-nm">${esc(x.name)}</span><span class="cs-outline-line">${x.line}</span>`
+      + `<span class="cs-outline-acts">`
+      + `<button class="ghost small" data-ol-act="run" title="执行「${esc(x.name)}」…（自动拼空参数，可先看最终语句再执行）">▶</button>`
+      + `<button class="ghost small" data-ol-act="dbg" title="调试「${esc(x.name)}」…（进入调试面板可单步／断点）">🐞</button>`
+      + `</span></div>`).join("");
+  csOutlineCursor();
+}
+function csOutlineJump(i) {
+  const it = csOutlineItems[i];
+  if (!it) return;
+  const cm = window.__csCm;
+  if (cm) {
+    const pos = { line: it.line - 1, ch: it.col || 0 };
+    cm.setCursor(pos);
+    cm.scrollIntoView(pos, 120);
+    cm.focus();
+  } else {
+    const ta = document.getElementById("csSql");
+    if (!ta) return;
+    const lines = String(ta.value || "").split(/\r?\n/);
+    let off = 0;
+    for (let k = 0; k < it.line - 1 && k < lines.length; k++) off += lines[k].length + 1;
+    off += it.col || 0;
+    ta.focus();
+    ta.setSelectionRange(off, off);
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+    ta.scrollTop = Math.max(0, (it.line - 1) * lh - ta.clientHeight / 3);
+  }
+  csOutlineCursor();
+}
+function csOutlineCursor() {
+  const box = document.getElementById("csOutline");
+  if (!box || box.hidden || !csOutlineItems.length) return;
+  const cm = window.__csCm;
+  if (!cm) return;
+  const line = cm.getCursor().line + 1;
+  let cur = 0;
+  for (let i = 0; i < csOutlineItems.length; i++) if (csOutlineItems[i].line <= line) cur = i;
+  box.querySelectorAll(".cs-outline-it").forEach(el => el.classList.toggle("cur", Number(el.dataset.ol) === cur));
+}
+function csOutlineSoon() {
+  clearTimeout(csOutlineTimer);
+  csOutlineTimer = setTimeout(csOutlineRefresh, 350);
+}
+/** 从当前这个页签的源码／标题认出「这个过程属于哪个属主、哪个包、叫什么」：给大纲行上的 ▶／🐞 拼调用名用。 */
+function csOutlineMeta(it) {
+  const text = csSqlGet();
+  const sh = (typeof csSheetCur === "function") ? csSheetCur() : null;
+  const label = (sh && sh.file && sh.file.name) || "";
+  let owner = "", pkg = "";
+  // 对象浏览开出来的页签标题形如「包体 KDBASE.P_KDBASE」「存储过程 KDBASE.GET_VALUE」
+  const lm = /^\s*(包体|包头|包|存储过程|函数|过程)\s+(?:"?([A-Za-z0-9_$#]+)"?\s*\.\s*)?"?([A-Za-z0-9_$#]+)"?/.exec(label);
+  if (lm && /包/.test(lm[1])) { owner = lm[2] || ""; pkg = lm[3] || ""; }
+  else if (lm) { owner = lm[2] || ""; }
+  if (!pkg) {
+    const pm = /\bPACKAGE\s+(?:BODY\s+)?(?:"?([A-Za-z0-9_$#]+)"?\s*\.\s*)?"?([A-Za-z0-9_$#]+)"?/i.exec(text);
+    if (pm) { if (!owner && pm[1]) owner = pm[1]; pkg = pm[2] || ""; }
+  }
+  if (!pkg && !owner) {
+    const sm = /\b(?:PROCEDURE|FUNCTION)\s+(?:"?([A-Za-z0-9_$#]+)"?\s*\.\s*)?"?([A-Za-z0-9_$#]+)"?/i.exec(text);
+    if (sm && sm[1]) owner = sm[1];
+  }
+  if (!owner) {
+    try {
+      const envId = String((sh && sh.env) || "");
+      const e = csEnvs().find(x => String(x.id) === envId);
+      if (e && e.db_user) owner = String(e.db_user).toUpperCase();
+    } catch (err) { /* 认不出属主时留空，csOutlineRun 会提示 */ }
+  }
+  return { owner, pkg, name: it.name, kind: it.kind };
+}
+/** 大纲行后面的 ▶／🐞：用对象浏览那边的执行／调试弹层（execOne）跑这个过程。 */
+function csOutlineRun(i, debug) {
+  const it = csOutlineItems[i];
+  if (!it) return;
+  const fn = window.__sqExecOne;
+  if (typeof fn !== "function") {
+    toast("执行／调试入口还没挂上：先把左侧数据源卡片上的对象浏览展开一次再用", true);
+    return;
+  }
+  const meta = csOutlineMeta(it);
+  if (!meta.owner) {
+    toast("没认出这个过程属于哪个属主（页签标题和源码里都没带 属主.名字）：从左侧对象树打开这一份，或在源码里补上 CREATE … 属主.名字", true);
+    return;
+  }
+  try { fn(meta, debug ? { debug: true } : undefined); }
+  catch (e) { toast("打开执行／调试面板失败：" + ((e && e.message) || e), true); }
+}
+/** 按名字定位到过程定义行（「包内子程序」双击命中／打开包体后跳转共用）。 */
+function csJumpProcName(name) {
+  csOutlineRefresh();
+  const want = String(name || "").toUpperCase();
+  if (!want) return false;
+  const idx = csOutlineItems.findIndex(x => String(x.name || "").toUpperCase() === want);
+  if (idx < 0) return false;
+  csOutlineJump(idx);
+  return true;
+}
+function csBindOutline() {
+  const box = document.getElementById("csOutline");
+  if (!box || box.__olBound) return;
+  box.__olBound = true;
+  box.addEventListener("click", e => {
+    const act = e.target.closest("[data-ol-act]");
+    if (act) {
+      e.stopPropagation();
+      const row = act.closest("[data-ol]");
+      if (row) csOutlineRun(Number(row.dataset.ol), act.dataset.olAct === "dbg");
+      return;
+    }
+    const row = e.target.closest("[data-ol]");
+    if (row) csOutlineJump(Number(row.dataset.ol));
+  });
+}
+let csOutlineW = 0;
+try { csOutlineW = Number(localStorage.getItem("agenthub.csOutlineW")) || 0; } catch (e) { csOutlineW = 0; }
+/** 过程大纲与代码区之间的左右拖动手柄：拖动调宽度、双击恢复默认；宽度记在 localStorage。 */
+function csInitOutlineSplit() {
+  const sp = document.getElementById("csOutlineSplit");
+  const box = document.getElementById("csOutline");
+  if (!sp || !box) return;
+  if (csOutlineW > 0) box.style.width = Math.round(csOutlineW) + "px";
+  sp.addEventListener("pointerdown", e => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    const st = { x: e.clientX, w: box.getBoundingClientRect().width };
+    sp.classList.add("drag");
+    const mv = ev => {
+      const row = box.parentElement;
+      const max = row ? Math.max(160, Math.min(640, row.clientWidth * 0.55)) : 420;
+      const w = Math.max(110, Math.min(max, st.w + (ev.clientX - st.x)));
+      box.style.width = Math.round(w) + "px";
+      const cm = window.__csCm;
+      if (cm && cm.refresh) { try { cm.refresh(); } catch (err) { /* 刷新失败不算坏 */ } }
+    };
+    const fin = () => {
+      sp.classList.remove("drag");
+      window.removeEventListener("pointermove", mv);
+      window.removeEventListener("pointerup", fin);
+      window.removeEventListener("pointercancel", fin);
+      try { localStorage.setItem("agenthub.csOutlineW", String(Math.round(box.getBoundingClientRect().width))); } catch (err) { /* 存不了就每次默认宽 */ }
+      const cm = window.__csCm;
+      if (cm && cm.refresh) { try { cm.refresh(); } catch (err) { /* 同上 */ } }
+    };
+    window.addEventListener("pointermove", mv);
+    window.addEventListener("pointerup", fin);
+    window.addEventListener("pointercancel", fin);
+  });
+  sp.addEventListener("dblclick", () => {
+    box.style.width = "230px";
+    try { localStorage.removeItem("agenthub.csOutlineW"); } catch (e) { /* 忽略 */ }
+    const cm = window.__csCm;
+    if (cm && cm.refresh) { try { cm.refresh(); } catch (e) { /* 忽略 */ } }
+  });
+}
+
 function csSheetApply(idx) {
   const list = csSheets(), sh = list[idx]; if (!sh) return;
   window.__csSheet = idx;
@@ -3053,9 +3510,12 @@ function csSheetApply(idx) {
   window.__csMulti = sh.multi || null;
   window.__csLast = sh.last || null;
   csSheetEnvApply(sh);       // 先搬这两格：下面 csCmModeSync／csPaintCap／csAutoSig／csObjectsLoad 读的都是「这一页的那个库」
+  csFindOnSheetSwitch();     // 查找条保留（用户要求），只作废起点/上次选区并按这一页重新计数
   csSheetMute++;
-  try { csSqlSet(sh.text || ""); } finally { csSheetMute--; }
+  try { csSqlSet(sh.text || ""); csSheetCursorRestore(sh); } finally { csSheetMute--; }
   csSyncBinds(sh.binds || []);
+  csBindOutline();
+  csOutlineRefresh();        // 包体／包头源码：左边列出里面的过程，点击定位（换页也跟着换这一页的大纲）
   csCmModeSync();            // 高亮方言跟着这一页的库型染（切页不发请求，只 setOption）
   csFilePaintState(); csPaintSig(); csPaintCap(); csPaintState();
   csSheetSyncSel();
@@ -4395,7 +4855,32 @@ function csBrowseOpen(opts) {
     kinds: [], data: {}, openCat: new Set(), openOwn: new Set(), limit: {}, filter: "",
     fManual: new Set(),  // 过滤中自己收起的类别：命中也不自动摊开，直到过滤词变了／被清空
     sel: "",      // 单击只选中：这里记「选中的是哪一行」（cat:类别 / own:类别|属主 / it:类别|属主|名字），供重绘后照旧高亮
-    members: {}, openPkg: new Set() };
+    members: {}, openPkg: new Set(),
+    pkgHits: { q: "", loading: false, list: [], error: "", note: "", truncated: false } };   // 过滤时补搜「包体／包头里的过程名」
+  /** 选中键解析：单击某一行时把「这一行 + 上层节点（类别／属主／包）」都标深色，让人一眼看出点在哪。 */
+  const selInfo = () => {
+    const m = /^(cat|own|it|sub|hit):(.*)$/.exec(String(S.sel || ""));
+    if (!m) return null;
+    const p = m[2].split("|");
+    return { type: m[1], parts: p, kind: m[1] === "hit" ? "__PKGHITS__" : (p[0] || "") };
+  };
+  const isCatSel = k => { const t = selInfo(); return !!(t && t.type === "cat" && t.kind === k.key); };
+  const isCatPath = k => { const t = selInfo(); return !!(t && t.type !== "cat" && t.kind === k.key); };
+  const isOwnSel = (k, o) => { const t = selInfo(); return !!(t && t.type === "own" && t.kind === k.key && t.parts[1] === o); };
+  const isOwnPath = (k, o) => {
+    const t = selInfo();
+    if (!t || t.kind !== k.key) return false;
+    return (t.type === "own" || t.type === "it" || t.type === "sub") && t.parts[1] === o;
+  };
+  const itSelCls = (k, it) => {
+    const t = selInfo();
+    if (!t) return "";
+    const o = it.owner || "";
+    if (t.type === "it" && t.kind === k.key && t.parts[1] === o && t.parts[2] === it.name) return " sel";
+    // 点包里的子程序时，外层的包这一行也算「上层节点」跟着变深
+    if (t.type === "sub" && t.kind === k.key && t.parts[1] === o && t.parts[2] === it.name) return " sel-path";
+    return "";
+  };
 
   const setState = html => { const el = q("state"); if (el) el.innerHTML = html; };
   const say = (msg, err) => setState(msg ? `<span class="${err ? "sq-err" : "muted"}">${esc(msg)}</span>` : "");
@@ -4419,16 +4904,20 @@ function csBrowseOpen(opts) {
     else if (st.error) inner = `<div class="cs-brow-err">${esc(st.error)}</div>`;
     else if (!(st.list || []).length) inner = `<div class="cs-brow-loading">${esc(st.sourceLabel || "包声明里没扫到 PROCEDURE／FUNCTION 声明")}</div>`;
     else {
-      inner = st.list.map(x => `<div class="cs-brow-sub" data-m-owner="${esc(it.owner || "")}" data-m-pkg="${esc(it.name)}"
+      inner = st.list.map(x => {
+        const subKey = "sub:" + k.key + "|" + (it.owner || "") + "|" + it.name + "|" + x.name;
+        return `<div class="cs-brow-sub${S.sel === subKey ? " sel" : ""}" data-m-cat="${esc(k.key)}" data-m-owner="${esc(it.owner || "")}" data-m-pkg="${esc(it.name)}"
           data-m-name="${esc(x.name)}" data-m-kind="${esc(x.kind || "")}"
-          title="${esc(`${x.name}（${x.kind === "FUNCTION" ? "函数" : "过程"}）：单击选中；双击＝执行（自动拼空参数）；右键＝菜单${x.overloads > 1 ? "；同名重载 " + x.overloads + " 份" : ""}`)}">
+          title="${esc(`${x.name}（${x.kind === "FUNCTION" ? "函数" : "过程"}）：单击选中；双击＝执行（自动拼空参数）；▶＝执行；🐞＝调试；右键＝菜单${x.overloads > 1 ? "；同名重载 " + x.overloads + " 份" : ""}`)}">
           <span class="sq-badge ${x.kind === "FUNCTION" ? "sq-b-amber" : "sq-b-gray"}">${x.kind === "FUNCTION" ? "函数" : "过程"}</span>
           <span class="cs-nm">${esc(x.name)}</span>
           ${x.overloads > 1 ? `<span class="sq-badge sq-b-gray" title="包声明里同名声明了 ${x.overloads} 份；执行时按参数签名读回来的那一份为准">重载 ${x.overloads}</span>` : ""}
           <span class="cs-acts">
             <button class="ghost small" data-b-act="exec" title="执行…（自动拼空参数，填完后可预览最终语句再执行）">▶</button>
+            <button class="ghost small" data-b-act="dbg" title="调试…（进入调试面板可单步／断点；自动拼空参数）">🐞</button>
             <button class="ghost small" data-b-act="ins" title="只把限定名（属主.包名.子程序）插到光标处">↩</button>
-          </span></div>`).join("");
+          </span></div>`;
+      }).join("");
       if (st.sourceLabel) inner += `<div class="cs-mem-note">${esc(st.sourceLabel)}</div>`;
       if (st.note) inner += `<div class="cs-mem-note sq-err">${esc(st.note)}</div>`;
     }
@@ -4456,7 +4945,8 @@ function csBrowseOpen(opts) {
       : k.source ? `双击名字＝${openWord}（只读数据字典，不重跑过程）；👁＝先预览`
       : k.shape ? "双击名字＝读这张表的结构；右键＝菜单"
       : "双击名字＝把限定名插到光标处；右键＝菜单";
-    return `<div class="cs-brow-it${S.sel === selKey ? " sel" : ""}" data-b-kind="${k.key}" data-b-owner="${esc(it.owner || "")}" data-b-name="${esc(it.name)}" title="${esc(invalid ? tip + (tip ? "；" : "") + "库里这一份标 INVALID：编译没通过（名字红底；点 ⟳ 让库里重新编译，通过后这一行自动刷新、底色恢复；对象树缓存 10 分钟，也可以点【⟳ 重取这一份】或重新双击类别再看）" : tip)}">
+    const rowSel = selKey === S.sel ? " sel" : itSelCls(k, it);
+    return `<div class="cs-brow-it${rowSel}" data-b-kind="${k.key}" data-b-owner="${esc(it.owner || "")}" data-b-name="${esc(it.name)}" title="${esc(invalid ? tip + (tip ? "；" : "") + "库里这一份标 INVALID：编译没通过（名字红底；点 ⟳ 让库里重新编译，通过后这一行自动刷新、底色恢复；对象树缓存 10 分钟，也可以点【⟳ 重取这一份】或重新双击类别再看）" : tip)}">
       ${isPkg ? `<span class="cs-pkg-caret" data-b-pkg-toggle="1">${open ? "▾" : "▸"}</span>` : ""}
       <span class="cs-nm"><span class="cs-nm-t${invalid ? " bad" : ""}">${esc(it.name)}</span></span>
       ${canCompile ? `<button class="ghost small" data-b-act="recompile" title="重新编译「${esc(qualify(it))}」：向库里发 ALTER ${esc(k.key === "PACKAGE_BODY" ? "PACKAGE" : k.key)} … COMPILE${k.key === "PACKAGE_BODY" ? " BODY" : ""}，再按 ALL_OBJECTS.STATUS 看结果——编译通过这一行立即刷新、名字底色恢复；没通过仍是红底">⟳</button>` : ""}
@@ -4464,6 +4954,7 @@ function csBrowseOpen(opts) {
       <span class="cs-acts">
         <button class="ghost small" data-b-act="ins" title="只把限定名插到光标处（不取源码）">↩</button>
         ${execCapable ? `<button class="ghost small" data-b-act="exec" title="执行…（自动拼空参数，填完后可预览最终语句再执行）">▶</button>` : ""}
+        ${execCapable ? `<button class="ghost small" data-b-act="dbg" title="调试…（进入调试面板可单步／断点；自动拼空参数）">🐞</button>` : ""}
         ${canPrev ? `<button class="ghost small" data-b-act="preview" title="预览源码（只读，不灌进语句框；关掉回到这棵树）">👁</button>` : ""}
         ${k.shape ? `<button class="ghost small" data-b-act="shape" title="看结构">🪜</button>` : ""}
       </span></div>${open ? memberRows(k, it) : ""}`;
@@ -4493,7 +4984,7 @@ function csBrowseOpen(opts) {
       const shown = matched.slice(0, lim);
       const more = matched.length > shown.length
         ? `<div class="cs-brow-more" data-b-kind="${k.key}" data-b-owner="${esc(o)}">还有 ${matched.length - shown.length} 个没摆出来（点这里再显示 ${Math.min(200, matched.length - shown.length)} 个）</div>` : "";
-      return `<div class="cs-brow-own${S.sel === "own:" + ok ? " sel" : ""}" data-b-kind="${k.key}" data-b-owner="${esc(o)}"
+      return `<div class="cs-brow-own${isOwnSel(k, o) ? " sel" : (isOwnPath(k, o) ? " sel-path" : "")}" data-b-kind="${k.key}" data-b-owner="${esc(o)}"
           title="双击${open ? "收起" : "展开"}这一组（单击只选中，不加载）">
           <span class="cs-caret">${open ? "▾" : "▸"}</span><span>${esc(o || "（无属主）")}</span>
           <span class="cs-cnt">${f ? matched.length + " 条匹配" : all.length}</span>${own ? `<span class="sq-badge sq-b-green">本账号</span>` : ""}</div>
@@ -4505,6 +4996,43 @@ function csBrowseOpen(opts) {
     const tree = q("tree");
     if (!S.kinds.length) { tree.innerHTML = `<div class="empty">后端没回类别清单</div>`; return; }
     const f = S.filter.trim().toLowerCase();
+    const sm = sqScrollSave(tree);   // 重画 innerHTML 会把每个类别小窗的 scrollTop 归零：先存后放
+    // 包内子程序命中（过滤时补搜「包体／包头里的过程名」）：排在各类别之后，独立一档
+    const ph = S.pkgHits || {};
+    const wantF = S.filter.trim();
+    let pkgHtml = "";
+    if (f && ph.q === wantF) {
+      let inner;
+      if (ph.loading) inner = `<div class="cs-brow-loading">正在包里找名字含「${esc(wantF)}」的过程／函数…</div>`;
+      else if (ph.error) inner = `<div class="cs-brow-err">${esc(ph.error)}</div>`;
+      else if (!(ph.list || []).length) inner = `<div class="cs-brow-loading">${esc(ph.note || "包里没有名字含这个词的过程／函数")}</div>`;
+      else {
+        inner = ph.list.map(x => {
+          const hKey = "hit:" + (x.owner || "") + "|" + (x.pkg || "") + "|" + (x.name || "");
+          return `<div class="cs-brow-sub${S.sel === hKey ? " sel" : ""}" data-hit-pkg="1" data-m-owner="${esc(x.owner || "")}" data-m-pkg="${esc(x.pkg || "")}"
+            data-m-name="${esc(x.name || "")}" data-m-kind="SUB"
+            title="${esc(`${x.name}（包 ${x.owner || ""}.${x.pkg || ""} 里的子程序）：双击＝在新页打开这个包的包体并定位到它；单击只选中`)}">
+            <span class="sq-badge sq-b-gray">子程序</span>
+            <span class="cs-nm">${esc(x.name || "")}</span>
+            <span class="cs-pkg-hit-src" title="${esc((x.owner ? x.owner + "." : "") + (x.pkg || ""))}">${esc((x.owner ? x.owner + "." : "") + (x.pkg || ""))}</span>
+          </div>`;
+        }).join("");
+        if (ph.truncated) inner += `<div class="cs-mem-note">命中的包内子程序太多，只列了前 ${(ph.list || []).length} 条：再加几个字收窄</div>`;
+        if (ph.sourceLabel) inner += `<div class="cs-mem-note">${esc(ph.sourceLabel)}</div>`;
+        if (ph.note) inner += `<div class="cs-mem-note">${esc(ph.note)}</div>`;
+      }
+      const phSel = (() => {
+        const t = selInfo();
+        if (!t) return "";
+        if (t.type === "cat" && t.kind === "__PKGHITS__") return " sel";
+        if (t.type === "hit") return " sel-path";
+        return "";
+      })();
+      pkgHtml = `<div class="cs-brow-cat open${phSel}" data-b-cat="__PKGHITS__" title="包体／包头里的过程与函数：按名字在所有包里搜出来的（只读数据字典）">
+          <span class="cs-caret">▾</span><span><b>包内子程序</b></span>
+          <span class="cs-cnt">${ph.loading ? "正在搜…" : ((ph.list || []).length ? `${(ph.list || []).length} 条匹配` : "0 条")}</span></div>`
+        + `<div class="cs-brow-body" data-b-body="__PKGHITS__">${inner}</div>`;
+    }
     tree.innerHTML = S.kinds.map(k => {
       const d = S.data[k.key];
       const items = (d && !d.loading && !d.error && !d.na) ? (d.items || []) : null;
@@ -4536,11 +5064,12 @@ function csBrowseOpen(opts) {
         else if (d.error) body = `<div class="cs-brow-err">${esc(d.error)}</div>`;
         else if (d.na) body = `<div class="cs-brow-loading">${esc(d.na)}</div>`;
         // 这一档的名字在自己的小窗里滚：展开「表」不会把下面「过程／函数／包体」挤出眼前
-        else body = `<div class="cs-brow-body">${ownerRows(k, d.items || [])}</div>`;
+        else body = `<div class="cs-brow-body" data-b-body="${esc(k.key)}">${ownerRows(k, d.items || [])}</div>`;
       }
-      return `<div class="cs-brow-cat ${open ? "open" : ""}${S.sel === "cat:" + k.key ? " sel" : ""}" data-b-cat="${k.key}"
+      return `<div class="cs-brow-cat ${open ? "open" : ""}${isCatSel(k) ? " sel" : (isCatPath(k) ? " sel-path" : "")}" data-b-cat="${k.key}"
         title="双击${open ? "收起" : "展开并加载"}「${esc(k.label)}」（单击只选中，不向库里问）${headTips.length ? "；" + esc(headTips.join("；")) : ""}">${head}</div>${body}`;
-    }).join("");
+    }).join("") + pkgHtml;
+    sqScrollRestore(tree, sm);
   };
 
   const loadKind = async (key, force, quiet) => {
@@ -4653,6 +5182,18 @@ function csBrowseOpen(opts) {
     if (dock) { sqOpenObjTab(g.text, k.label + " " + qualify(it), S.envId); if (!g.note) say(""); return; }
     const ok = await csPullSourceIntoEditor(g.text, k.label + " " + qualify(it));
     if (ok) m.remove();
+  };
+
+  /** 双击「包内子程序」命中行：取这个包的包体源码，在新页打开并直接定位到那个过程所在行。 */
+  const openPkgHit = async meta => {
+    const k = { key: "PACKAGE_BODY", label: "包体", source: true };
+    const it = { owner: meta.owner || "", name: meta.pkg || "" };
+    const g = await loadSourceText(k, it, say);
+    if (!g.ok) return say(g.error, true);
+    if (g.note) say(g.note, true);
+    if (dock) { sqOpenObjTab(g.text, "包体 " + qualify(it), S.envId, meta.name); if (!g.note) say(""); return; }
+    const ok = await csPullSourceIntoEditor(g.text, "包体 " + qualify(it));
+    if (ok) { m.remove(); setTimeout(() => csJumpProcName(meta.name), 60); }
   };
 
   /** 预览：另起一层弹屏只读看原文；关掉它，下面这棵对象树原样还在（不重取、不换环境）。 */
@@ -5741,12 +6282,28 @@ function csBrowseOpen(opts) {
     return (k && it) ? { k, it } : null;
   };
 
-  /** 单击只选中：清掉别的行的高亮，把这一行标上；S.sel 记着，重绘后照旧亮着。 */
+  /** 单击只选中：清掉别的行的高亮，把这一行以及它的上层节点（类别／属主／包）都标上；
+      S.sel 记着，重绘后照旧亮着（重绘时按 selInfo 规则重新标）。 */
   const selOnly = (el, key) => {
-    S.sel = key;
-    q("tree").querySelectorAll(".cs-brow-it.sel,.cs-brow-sub.sel,.cs-brow-own.sel,.cs-brow-cat.sel")
-      .forEach(x => x.classList.remove("sel"));
-    if (el) el.classList.add("sel");
+    S.sel = key || "";
+    const tree = q("tree");
+    tree.querySelectorAll(".sel,.sel-path").forEach(x => x.classList.remove("sel", "sel-path"));
+    if (!el) return;
+    el.classList.add("sel");
+    if (el.classList.contains("cs-brow-cat")) return;
+    const mark = x => { if (x && x.classList && (x.classList.contains("cs-brow-cat") || x.classList.contains("cs-brow-own") || x.classList.contains("cs-brow-it"))) x.classList.add("sel-path"); };
+    const body = el.closest(".cs-brow-body");
+    if (body && body.previousElementSibling) mark(body.previousElementSibling);
+    if (el.classList.contains("cs-brow-own")) return;
+    const mems = el.classList.contains("cs-brow-sub") ? el.closest(".cs-brow-mems") : null;
+    const base = mems || el;
+    const prev = base.previousElementSibling;
+    if (mems && prev && prev.classList.contains("cs-brow-it")) mark(prev);   // 点包内子程序：外层包这一行也变深
+    let s = prev;
+    while (s) {
+      if (s.classList.contains("cs-brow-own")) { mark(s); break; }
+      s = s.previousElementSibling;
+    }
   };
 
   q("tree").addEventListener("click", async e => {
@@ -5763,8 +6320,12 @@ function csBrowseOpen(opts) {
       const meta = memMetaOf(subEl);
       const act = e.target.closest("[data-b-act]");
       if (act && act.dataset.bAct === "exec") { e.stopPropagation(); execOne(meta); return; }
+      if (act && act.dataset.bAct === "dbg") { e.stopPropagation(); execOne(meta, { debug: true }); return; }
       if (act && act.dataset.bAct === "ins") { e.stopPropagation(); insertName(meta, false); return; }
-      selOnly(subEl, "");
+      const subKey = subEl.dataset.hitPkg
+        ? "hit:" + (subEl.dataset.mOwner || "") + "|" + (subEl.dataset.mPkg || "") + "|" + (subEl.dataset.mName || "")
+        : "sub:" + (subEl.dataset.mCat || "") + "|" + (subEl.dataset.mOwner || "") + "|" + (subEl.dataset.mPkg || "") + "|" + (subEl.dataset.mName || "");
+      selOnly(subEl, subKey);
       return;
     }
     const itEl = e.target.closest(".cs-brow-it");
@@ -5779,6 +6340,11 @@ function csBrowseOpen(opts) {
       if (act && act.dataset.bAct === "exec") {
         e.stopPropagation();
         execOne({ owner: hit.it.owner || "", pkg: "", name: hit.it.name, kind: hit.k.key });
+        return;
+      }
+      if (act && act.dataset.bAct === "dbg") {
+        e.stopPropagation();
+        execOne({ owner: hit.it.owner || "", pkg: "", name: hit.it.name, kind: hit.k.key }, { debug: true });
         return;
       }
       if (act && act.dataset.bAct === "preview") { e.stopPropagation(); previewOne(hit.k, hit.it); return; }
@@ -5810,11 +6376,19 @@ function csBrowseOpen(opts) {
     if (e.target.closest("[data-b-act]")) return;
     if (e.target.closest("[data-b-pkg-toggle]")) return;
     const subEl = e.target.closest(".cs-brow-sub");
-    if (subEl) { await execOne(memMetaOf(subEl)); return; }
+    if (subEl) {
+      if (subEl.dataset.hitPkg) { const d = memMetaOf(subEl); await openPkgHit({ owner: d.owner, pkg: d.pkg, name: d.name }); return; }
+      await execOne(memMetaOf(subEl)); return;
+    }
     const itEl = e.target.closest(".cs-brow-it");
     if (itEl) {
       const hit = pickItem(itEl);
-      if (hit) await primary(hit.k, hit.it);
+      if (hit) {
+        // 打开的这一行记成选中行，打开完还留在眼前（定位到刚打开的那个对象，不丢）
+        selOnly(itEl, "it:" + hit.k.key + "|" + (hit.it.owner || "") + "|" + hit.it.name);
+        await primary(hit.k, hit.it);
+        if (itEl.isConnected) { try { itEl.scrollIntoView({ block: "nearest" }); } catch (err) { /* 滚动不到不算坏 */ } }
+      }
       return;
     }
     const own = e.target.closest(".cs-brow-own");
@@ -5826,7 +6400,7 @@ function csBrowseOpen(opts) {
       return;
     }
     const cat = e.target.closest(".cs-brow-cat");
-    if (cat && !cat.classList.contains("na") && cat.dataset.bCat) {
+    if (cat && !cat.classList.contains("na") && cat.dataset.bCat && !String(cat.dataset.bCat).startsWith("__")) {
       const key = cat.dataset.bCat;
       S.sel = "cat:" + key;
       // 以眼前这一行到底开没开为准：过滤自动摊开的不在 openCat 里，双击照样能把它收起来
@@ -5902,7 +6476,37 @@ function csBrowseOpen(opts) {
       : `全部类别里没有名字含「${S.filter.trim()}」的对象`];
     if (failed) bits.push(`${failed} 个类别没取到`);
     if (loading) bits.push(`${loading} 个还在取`);
+    const ph = S.pkgHits || {};
+    if (ph.q === S.filter.trim()) {
+      if (ph.loading) bits.push("包内子程序还在搜");
+      else if (ph.error) bits.push("包内子程序没搜到：" + ph.error);
+      else if ((ph.list || []).length) bits.push(`包内子程序 ${ph.list.length} 条`);
+      else bits.push("包内子程序 0 条" + (ph.note ? `（${ph.note}）` : ""));
+    }
     say(bits.join("；"));
+  };
+  let pkgHitToken = 0;
+  /** 过滤时补搜「包体／包头里的过程名」：对象清单只到包名这一层，过程名不在里面就找不到，这条接口专按子程序名搜包。 */
+  const loadPkgHits = async want => {
+    const token = ++pkgHitToken;
+    const w = String(want || "").trim();
+    if (!w) { S.pkgHits = { q: "", loading: false, list: [], error: "", note: "", truncated: false }; return; }
+    S.pkgHits = { q: w, loading: true, list: [], error: "", note: "", truncated: false };
+    paint();
+    let r;
+    try {
+      r = await api(`/api/db-metadata/package-member-search?envId=${encodeURIComponent(S.envId)}`
+        + `&q=${encodeURIComponent(w)}&limit=200`);
+    } catch (e) { r = { ok: false, error: "接口不通（/api/db-metadata/package-member-search）：" + ((e && e.message) || e) }; }
+    if (!m.isConnected || token !== pkgHitToken || S.filter.trim() !== w) return;
+    if (!r || !r.ok) {
+      S.pkgHits = { q: w, loading: false, list: [], error: (r && r.error) || "后端没回 ok", note: "", truncated: false };
+    } else {
+      S.pkgHits = { q: w, loading: false, list: r.members || [], error: "", note: r.note || "",
+        truncated: !!r.truncated, sourceLabel: r.sourceLabel || "" };
+    }
+    paint();
+    sayFilterResult();   // 包内子程序那一位也在状态行里，回话到了再报一次
   };
   const ensureFilterLoaded = async token => {
     const want = S.filter.trim();
@@ -5925,8 +6529,13 @@ function csBrowseOpen(opts) {
     if (next !== S.filter) S.fManual.clear();   // 换了过滤词：上一轮手动收起的作废，命中重新自动摊开
     S.filter = next;
     paint();
-    if (!S.filter.trim()) { say(""); return; }
+    if (!S.filter.trim()) {
+      pkgHitToken++;
+      S.pkgHits = { q: "", loading: false, list: [], error: "", note: "", truncated: false };
+      say(""); return;
+    }
     ensureFilterLoaded(++autoLoadToken);
+    loadPkgHits(S.filter.trim());       // 包体／包头里面的过程名也要搜得到
   };
   q("q").oninput = () => {
     clearTimeout(fTimer);
@@ -5936,6 +6545,8 @@ function csBrowseOpen(opts) {
   const qClear = q("qclear");
   if (qClear) qClear.onclick = () => {
     autoLoadToken++;                 // 还没取回来的那一轮别再往树上画
+    pkgHitToken++;
+    S.pkgHits = { q: "", loading: false, list: [], error: "", note: "", truncated: false };
     q("q").value = "";
     S.filter = "";
     S.fManual.clear();
@@ -5943,6 +6554,8 @@ function csBrowseOpen(opts) {
     paint();
     q("q").focus();
   };
+  // 给过程大纲行上的 ▶／🐞 用：执行／调试弹层（execOne）在对象浏览的闭包里，这里挂一个入口出去
+  window.__sqExecOne = (meta, opts) => execOne(meta, opts);
   loadKinds();
 }
 
@@ -6128,7 +6741,8 @@ async function openRuns(opts, title) {
 const SQ_DB_TYPES = [
   ["", "按 JDBC 串自动识别"],
   ["mysql", "MySQL"], ["tidb", "TiDB"], ["oracle", "Oracle"], ["dm", "达梦 DM"],
-  ["sqlserver", "SQL Server"], ["opengauss", "openGauss"], ["gauss-mysql", "GaussDB（MySQL 兼容）"]
+  ["sqlserver", "SQL Server"], ["opengauss", "openGauss / GaussDB / TDSQL-PG（PostgreSQL 系）"],
+  ["gauss-mysql", "GaussDB（MySQL 兼容）"]
 ];
 let sqDsBound = false, sqDsSeq = 0;
 
@@ -6462,6 +7076,7 @@ function enter() {
   window.__sqObFocus = "";   // 卡片焦点框也不跨次进入：回来时高亮只认当前页连的那一家
   window.__sqDock = null;    // 停靠的那一棵随 host.innerHTML 一起没了，引用一并清掉
   csInitSplits();            // 分栏手柄重新挂上，上次拖过的宽／高照旧
+  csInitOutlineSplit();      // 过程大纲与代码区之间的左右拖动手柄
   csInitFindBar();           // 查找／替换浮条的按钮只挂一次
   csFitPage();               // 整页先按眼前窗口量一次高（底下那一截要吃掉），数据回填后再量一次
   consoleBootstrap();

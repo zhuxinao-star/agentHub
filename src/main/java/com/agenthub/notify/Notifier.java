@@ -555,6 +555,8 @@ public final class Notifier {
     private static String label(Task t) {
         String a = t.agentId == null ? "" : t.agentId;
         if ("orchestrator:chain".equals(a)) return "开发→审查 · ";
+        if ("orchestrator:plan".equals(a)) return "方案→实现 · ";
+        if ("orchestrator:plan-review".equals(a)) return "方案→实现→审查 · ";
         if ("orchestrator:fanout".equals(a)) return "赛马 · ";
         return a.isEmpty() ? "" : a + " · ";
     }

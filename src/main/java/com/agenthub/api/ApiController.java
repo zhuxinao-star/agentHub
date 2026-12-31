@@ -64,6 +64,9 @@ public class ApiController {
     private final TaskService tasks;
     private final ApprovalService approvals;
     private final SessionService sessions;
+    /** 会话上的「方案 → 实现」偏好（第九十七批）：设值注入，不动构造器那一长串参数。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.agenthub.orchest.ChainPrefs chainPrefs;
     private final ModelCatalog models;
     private final com.agenthub.notify.Notifier notifier;
     /** 连带删除磁盘档案（预演 + 围栏）：会话/工作区的删除都走它，界面上先看见要删什么再落刀。 */
@@ -160,6 +163,8 @@ public class ApiController {
         m.put("fanoutDefaults", cfg.fanoutDefaults);
         m.put("chainReviewer", cfg.chainReviewer);
         m.put("chainReviewChars", cfg.chainReviewChars);
+        m.put("chainPlanner", cfg.chainPlanner);           // 方案 → 实现（第九十七批）
+        m.put("chainPlanChars", cfg.chainPlanChars);
         m.put("notify", notifyJson());
         m.put("projectBrief", briefJson(null, null));
         m.put("maxRunning", cfg.maxRunning);
@@ -357,7 +362,12 @@ public class ApiController {
                 body.containsKey("injectBrief") && body.get("injectBrief") != null
                     ? Boolean.TRUE.equals(body.get("injectBrief")) : null,
                 imagesFrom(body.get("attachments")), strListOrEmpty(body.get("skills")),
-                strOrNull(body.get("mode")));
+                strOrNull(body.get("mode")),
+                // 方案 → 实现：勾了才带（给了空串＝按 config 的 chain.planner）；没勾＝null，行为与以前一致
+                Boolean.TRUE.equals(body.get("plan"))
+                    ? (strOrNull(body.get("planner")) == null ? "auto" : strOrNull(body.get("planner"))) : null,
+                // 方案段点名的模型：没给＝方案段用那家通道自己的默认（与实现段的 model 分开）
+                Boolean.TRUE.equals(body.get("plan")) ? strOrNull(body.get("plannerModel")) : null);
             // 没带 sessionId 的下发（工作台、CLI、赛马、串联）一律先落一条会话：任务即会话，
             // 跑得完能回看历史、能接着追问。带着 sessionId 进来的（会话里问的）不重复建。
             Task t = req.sessionId() == null ? sessions.spawnWithSession(req) : tasks.createAndStart(req);
@@ -1253,6 +1263,18 @@ public class ApiController {
             row.put("boundModels", cfg.agentModels.of(p.id()).stream()
                 .map(b -> b.model() + "@" + b.provider()).toList());
             row.put("parallelSafe", p.parallelSafe());
+            // 能力评估（第九十七批）：没评过的给 null，界面显示「还没评估」而不是五条 0 分
+            com.agenthub.cfg.AgentCaps.Cap cap = cfg.agentCaps.of(p.id());
+            if (cap != null) {
+                Map<String, Object> c = new LinkedHashMap<>();
+                for (String d : com.agenthub.cfg.AgentCaps.DIMS.keySet()) {
+                    if (cap.scores().containsKey(d)) c.put(d, cap.scores().get(d));
+                }
+                row.put("caps", c);
+                row.put("capsBest", cap.best()); row.put("capsSummary", cap.summary());
+                row.put("capsCaveats", cap.caveats()); row.put("capsEvidence", cap.evidence());
+                row.put("capsScored", cap.scored());
+            } else row.put("caps", null);
             // 带图能力（第四十四批）：原样带注册表里那份逐家实测的声明，界面不许自己按 kind 猜一套。
             // imageInput 为空＝这家还没验过传图，前端就该在贴图那一刻说清楚，而不是等下发报错。
             // imageMax 给的是"这一家实际能吃几张"（与全局上限取小），和后端闸门 imageGate 同一个算法。
@@ -5386,6 +5408,14 @@ public class ApiController {
             flag(body, "fanout", s.fanout()), strList(body, "fanoutAgents", s.fanoutAgents()),
             flag(body, "chain", s.chain()),
             body.containsKey("reviewer") ? strOrNull(body.get("reviewer")) : s.reviewAgent());
+        // 「方案 → 实现」偏好存在自己的小表里（不动 sessions 表）：带了哪个键就改哪个
+        if (body.containsKey("plan") || body.containsKey("planner") || body.containsKey("plannerModel")) {
+            com.agenthub.orchest.ChainPrefs.Plan cur = chainPrefs.get(id);
+            chainPrefs.set(id,
+                body.containsKey("plan") ? Boolean.TRUE.equals(body.get("plan")) : cur.plan(),
+                body.containsKey("planner") ? strOrNull(body.get("planner")) : cur.planner(),
+                body.containsKey("plannerModel") ? strOrNull(body.get("plannerModel")) : cur.plannerModel());
+        }
         return sessionJson(sessions.get(id));
     }
 
@@ -5494,6 +5524,10 @@ public class ApiController {
         m.put("budgetZero", s.budgetZero()); m.put("allowWrite", s.allowWrite());
         m.put("fanout", s.fanout()); m.put("fanoutAgents", s.fanoutAgents());
         m.put("chain", s.chain()); m.put("reviewAgent", s.reviewAgent());
+        if (chainPrefs != null) {   // 「方案 → 实现」偏好：没装配（极早期启动）时当没勾
+            com.agenthub.orchest.ChainPrefs.Plan p = chainPrefs.get(s.id());
+            m.put("plan", p.plan()); m.put("planner", p.planner()); m.put("plannerModel", p.plannerModel());
+        }
         m.put("msgCount", s.msgCount()); m.put("createdAt", s.createdAt()); m.put("updatedAt", s.updatedAt());
         return m;
     }

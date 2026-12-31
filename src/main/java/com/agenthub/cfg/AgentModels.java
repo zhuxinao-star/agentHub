@@ -31,10 +31,11 @@ import java.util.Set;
  * <ul>
  *   <li>{@code platform}：OPENAI_COMPAT 通道——请求由平台自己发，平台上的模型本来就都能按
  *       「模型@平台」点名；对它来说关联＝把这几个模型在那家的下拉里<b>置顶</b>并标「已关联」；</li>
- *   <li>{@code cli}：配了 modelArgs 的 CLI_HEADLESS 通道——模型名按 modelArgs 原样传给那个 CLI，
- *       关联进来的名字<b>这个 CLI 自己得认得</b>（比如 CLI 已经指到本机网关，或在那家 CLI 里配过同名模型），
- *       平台不替它校验、也不能替它保证；</li>
- *   <li>{@code none}：ACP 通道只用它握手时自报的名单、没配 modelArgs 的通道不能点名模型——都注入不了。</li>
+ *   <li>{@code cli}：CLI_HEADLESS 通道——配了 modelArgs 的按模板把裸模型名传给 CLI；没配的靠环境变量。
+ *       同时平台会把关联平台的端点/密钥注入子进程环境（OPENAI_* 与 ANTHROPIC_* 双族）：
+ *       认这些变量的 CLI 直接可用，不认的需在它自己配置里挂同名模型；</li>
+ *   <li>{@code acp}：ACP 通道——平台注入端点环境变量，并按裸模型名向它请求切模型（它自报的
+ *       set_model／set_config_option）：它名单里有、或认环境变量，就能用；两者都不认会明确报错。</li>
  * </ul>
  *
  * <p>落盘纪律与 McpManager 同一套：写之前把原文件备份进数据目录、临时文件 + 原子替换、解析失败不换表。
@@ -120,7 +121,10 @@ public final class AgentModels {
             Files.writeString(tmp, render(n), StandardCharsets.UTF_8);
             if (Files.isRegularFile(file)) {
                 Files.createDirectories(backupDir);
-                Files.copy(file, backupDir.resolve("agent-models-" + LocalDateTime.now().format(STAMP) + ".yaml"));
+                // REPLACE_EXISTING：同一秒内连续保存两家的关联时备份名会撞（异常消息就是那条路径，
+                // 整表替换被中断），实测吃过一次；备份本来就是滚动留底，覆盖上一份没有信息损失。
+                Files.copy(file, backupDir.resolve("agent-models-" + LocalDateTime.now().format(STAMP) + ".yaml"),
+                    StandardCopyOption.REPLACE_EXISTING);
             }
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally {
@@ -139,16 +143,19 @@ public final class AgentModels {
                 + "关联＝把选中的模型在这家的模型下拉里置顶并标「已关联」。");
         }
         if (p.kind() == Models.Kind.CLI_HEADLESS && !p.modelArgs().isEmpty()) {
-            return new Support("cli", "模型名按 modelArgs（" + String.join(" ", p.modelArgs()) + "）原样传给它的 CLI："
-                + "关联进来的名字这个 CLI 自己得认得（CLI 已指向本机网关，或在那家 CLI 里配过同名模型），平台不替它校验。");
+            return new Support("cli", "模型名按 modelArgs（" + String.join(" ", p.modelArgs()) + "）原样传给它的 CLI；"
+                + "下发时平台还会把关联平台的端点/密钥注入子进程环境变量（OPENAI_* 与 ANTHROPIC_* 双族）——"
+                + "认这些变量的 CLI 直接可用，不认的需在它自己配置里挂同名模型。");
+        }
+        if (p.kind() == Models.Kind.CLI_HEADLESS) {
+            return new Support("cli", "这条通道没配 modelArgs：argv 不传模型，平台把关联平台的端点/密钥/模型名"
+                + "注入子进程环境变量（OPENAI_* 与 ANTHROPIC_* 双族），认这些变量的 CLI 会把默认模型切过去；"
+                + "不认的 CLI 用不了关联模型，需在它自己的配置里挂。");
         }
         if (p.kind() == Models.Kind.ACP) {
-            // 第八十八批：ACP 换模型走 session/set_model｜session/set_config_option（握手时它自报名单），
-            // 关联＝把选中名字置顶进下拉并在下发时点给你。它认不认得这个名字由它自己定（实测 OpenCode 回了
-            // llm_gateway_123/free-fast、DevEco 回了 amd/* 一整组——都是各自配置文件里挂的自定义模型）。
-            return new Support("acp", "ACP 的模型名单由它握手时自报，换模型走它自报通道的 set_model／set_config_option："
-                + "关联＝把选中的名字置顶进这一家的模型下拉并标「已关联」，下发时按这个名字点名。"
-                + "这个名字它自己得认得（它自报过，或它的配置文件里配了指向本机网关／模型平台的自定义模型），平台不替它校验。");
+            return new Support("acp", "下发时平台把关联平台的端点/密钥注入子进程环境变量（OPENAI_* 与 ANTHROPIC_* 双族），"
+                + "并按裸模型名向它请求切模型：它自报名单里有、或认这些环境变量，就能用；"
+                + "两者都不认的通道会在任务里明确报错（不会静默用别的模型）。");
         }
         String why = "这条通道没配 modelArgs（怎么把模型传给它），不能按任务点名模型。";
         return new Support("none", why);

@@ -345,6 +345,148 @@ public class DbMetadataService {
         }
     }
 
+    /**
+     * 对象浏览「按名字过滤」时补搜包体／包头里面的过程名：对象清单只到包名这一层，
+     * 用户输入过程名时名字不在清单里就命中不了。这里另开一条只读字典查询按子程序名找包：
+     * Oracle 走 ALL_PROCEDURES（能列到不带参的），达梦走 ALL_ARGUMENTS（不带参的这档查不到，sourceLabel 里明说）。
+     */
+    @GetMapping("/package-member-search")
+    public Map<String, Object> packageMemberSearch(@RequestParam long envId,
+                                                   @RequestParam String q,
+                                                   @RequestParam(defaultValue = "200") int limit) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        String kw = q == null ? "" : q.trim();
+        out.put("q", kw);
+        out.put("envId", envId);
+        if (kw.isEmpty()) { out.put("ok", true); out.put("members", List.of()); out.put("count", 0); return out; }
+        Map<String, Object> env;
+        try { env = jdbc.queryForMap("SELECT * FROM sq_environments WHERE id=?", envId); }
+        catch (Exception e) { return memberFail(out, "环境 #" + envId + " 不存在，没向库发任何东西"); }
+        String dbUrl = (String) env.get("db_url");
+        String dbType = SqlConsoleService.dbTypeOf(env);
+        out.put("dbType", dbType);
+        if (!"oracle".equals(dbType) && !"dm".equals(dbType)) {
+            out.put("ok", true); out.put("members", List.of()); out.put("count", 0);
+            out.put("note", "只有 Oracle／达梦有「包里子程序」这一档（当前是 "
+                    + (dbType.isEmpty() ? "库类型未识别" : dbType) + "）");
+            return out;
+        }
+        if (dbUrl == null || dbUrl.isBlank()) return memberFail(out, "这条数据源没配数据库 URL，搜不了包里的子程序");
+        int cap = Math.max(1, Math.min(limit, 500));
+        List<String> sys = "oracle".equals(dbType) ? SqlConsoleService.SYSTEM_OWNERS_ORACLE : SqlConsoleService.SYSTEM_OWNERS_DM;
+        StringBuilder notIn = new StringBuilder();
+        for (int i = 0; i < sys.size(); i++) notIn.append(i > 0 ? "," : "").append('\'').append(sys.get(i)).append('\'');
+        String upper = kw.toUpperCase(Locale.ROOT);
+        if ("dm".equals(dbType)) {
+            // 达梦的 ALL_ARGUMENTS 实测查不到这些包内子程序（业务包在这一档几乎为空），改扫 ALL_SOURCE 里
+            // PACKAGE／PACKAGE BODY 的源码文本：文本里带关键字的那几行再按 PROCEDURE／FUNCTION 行扫出名字。
+            // 达梦对长文本列套函数（UPPER／INSTR）会报「字符串截断」，带参 LIKE 也匹配不到：先试字面量 LIKE，
+            // 真匹配不到再退回「整段取回在 Java 里筛」（快的那条先走，慢的兜底）
+            String lit = upper.replace("'", "''");
+            String sql = "SELECT OWNER, NAME, TEXT FROM ALL_SOURCE"
+                + " WHERE TYPE IN ('PACKAGE','PACKAGE BODY')"
+                + " AND (TEXT LIKE '%" + lit + "%' OR TEXT LIKE '%" + lit.toLowerCase(Locale.ROOT) + "%')"
+                + " AND UPPER(OWNER) NOT IN (" + notIn + ")";
+            Map<String, Object> fast = searchPkgViaSource(dbUrl, env, sql, upper, cap, out, false);
+            if (Boolean.TRUE.equals(fast.get("ok")) && ((Number) fast.get("count")).intValue() > 0) return fast;
+            Map<String, Object> out2 = new LinkedHashMap<>();
+            out2.put("q", kw);
+            out2.put("envId", envId);
+            out2.put("dbType", dbType);
+            String sqlAll = "SELECT OWNER, NAME, TEXT FROM ALL_SOURCE"
+                + " WHERE TYPE IN ('PACKAGE','PACKAGE BODY') AND UPPER(OWNER) NOT IN (" + notIn + ")";
+            return searchPkgViaSource(dbUrl, env, sqlAll, upper, cap, out2, true);
+
+        }
+        String sql = "SELECT DISTINCT OWNER, OBJECT_NAME AS PKG, PROCEDURE_NAME AS MEMBER FROM ALL_PROCEDURES"
+            + " WHERE PROCEDURE_NAME IS NOT NULL AND UPPER(PROCEDURE_NAME) LIKE ?"
+            + " AND UPPER(OWNER) NOT IN (" + notIn + ")";
+        try (Connection conn = SqlConsoleService.openReadOnly(dbUrl, (String) env.get("db_user"),
+                crypto.decrypt((String) env.get("db_password_enc")));
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setQueryTimeout(20);
+            ps.setMaxRows(cap + 1);
+            ps.setString(1, "%" + upper + "%");
+            List<Map<String, Object>> list = new ArrayList<>();
+            boolean truncated = false;
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (list.size() >= cap) { truncated = true; break; }
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("owner", rs.getString(1));
+                    m.put("pkg", rs.getString(2));
+                    m.put("name", rs.getString(3));
+                    list.add(m);
+                }
+            }
+            if (list.isEmpty()) {
+                // ALL_PROCEDURES 没命中（如只存在于包体里的私有子程序）：退回扫 ALL_SOURCE 的 PACKAGE／PACKAGE BODY 源码文本
+                String lit = upper.replace("'", "''");
+                String sqlAll = "SELECT OWNER, NAME, TEXT FROM ALL_SOURCE WHERE TYPE IN ('PACKAGE','PACKAGE BODY')"
+                    + " AND UPPER(TEXT) LIKE '%" + lit + "%' AND UPPER(OWNER) NOT IN (" + notIn + ")";
+                Map<String, Object> out2 = new LinkedHashMap<>();
+                out2.put("q", kw);
+                out2.put("envId", envId);
+                out2.put("dbType", dbType);
+                return searchPkgViaSource(dbUrl, env, sqlAll, upper, cap, out2, true);
+            }
+            out.put("ok", true);
+            out.put("members", list);
+            out.put("count", list.size());
+            out.put("truncated", truncated);
+            out.put("sourceLabel", "Oracle 从 ALL_PROCEDURES 按过程／函数名找的（系统账号已剔除）");
+            return out;
+        } catch (Exception e) {
+            String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage().replaceAll("\\s+", " ").trim();
+            return memberFail(out, "包里的子程序没搜到：" + (why.length() > 300 ? why.substring(0, 300) + "…" : why));
+        }
+    }
+
+    /** 包内子程序名在源码文本里的形状：PROCEDURE／FUNCTION 后面跟一个标识符。 */
+    private static final Pattern MEMBER_NAME_IN_TEXT = Pattern.compile("(?i)\\b(PROCEDURE|FUNCTION)\\s+([A-Za-z0-9_#$]+)");
+
+    /** 达梦这条按源码文本找包内子程序：整段取回 PACKAGE／PACKAGE BODY 的源码行，再扫 PROCEDURE／FUNCTION 后的名字并只留名字含关键字的。 */
+    private Map<String, Object> searchPkgViaSource(String dbUrl, Map<String, Object> env, String sql,
+                                                  String upperKw, int cap, Map<String, Object> out, boolean fullScan) {
+        try (Connection conn = SqlConsoleService.openReadOnly(dbUrl, (String) env.get("db_user"),
+                crypto.decrypt((String) env.get("db_password_enc")));
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setQueryTimeout(40);
+            ps.setMaxRows(fullScan ? 60000 : 12000);
+            Map<String, Map<String, Object>> by = new LinkedHashMap<>();
+            boolean truncated = false;
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String owner = rs.getString(1), pkg = rs.getString(2), text = rs.getString(3);
+                    if (text == null) continue;
+                    Matcher m = MEMBER_NAME_IN_TEXT.matcher(text);
+                    while (m.find()) {
+                        String nm = m.group(2);
+                        if (!nm.toUpperCase(Locale.ROOT).contains(upperKw)) continue;
+                        String key = (owner == null ? "" : owner) + "|" + (pkg == null ? "" : pkg) + "|" + nm.toUpperCase(Locale.ROOT);
+                        if (by.containsKey(key)) continue;
+                        if (by.size() >= cap) { truncated = true; continue; }
+                        Map<String, Object> row = new LinkedHashMap<>();
+                        row.put("owner", owner);
+                        row.put("pkg", pkg);
+                        row.put("name", nm);
+                        by.put(key, row);
+                    }
+                }
+            }
+            List<Map<String, Object>> list = new ArrayList<>(by.values());
+            out.put("ok", true);
+            out.put("members", list);
+            out.put("count", list.size());
+            out.put("truncated", truncated);
+            out.put("sourceLabel", "从 ALL_SOURCE 的 PACKAGE／PACKAGE BODY 源码文本里按 PROCEDURE／FUNCTION 行扫出来的（含私有与不带参数的）");
+            return out;
+        } catch (Exception e) {
+            String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage().replaceAll("\\s+", " ").trim();
+            return memberFail(out, "包里的子程序没搜到：" + (why.length() > 300 ? why.substring(0, 300) + "…" : why));
+        }
+    }
+
     private String specText(Connection conn, String owner, String name) throws Exception {
         String sql = "SELECT TEXT FROM ALL_SOURCE WHERE OWNER = ? AND NAME = ? AND TYPE = 'PACKAGE' ORDER BY LINE";
         String text = readSpec(conn, sql, owner, name);

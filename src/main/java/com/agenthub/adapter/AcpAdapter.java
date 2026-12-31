@@ -10,6 +10,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -191,6 +195,17 @@ public final class AcpAdapter implements AgentAdapter {
         private volatile int replayedUpdates;
         /** 同时在等人处置的审批条数：审批异步等之后可能不止一条，「等的是哪一步」只在归零时才清。 */
         private final java.util.concurrent.atomic.AtomicInteger pendingApprovals = new java.util.concurrent.atomic.AtomicInteger();
+        /** 关联模型注入（第九十批）：点名带 @平台 后缀或命中 Agent 关联登记表时非 null，spawn 前注入环境变量。 */
+        private AgentAdapter.ModelInject inject;
+        /** 配置挂载器给的备选点名 id（opencode 系要 provider/模型 前缀）；裸名 set 失败时自动换它再试。 */
+        private volatile String modelAltId;
+        /** 网关解析（懒建）：探测用的 Session 没有 cfg，永远用不上它。 */
+        private GatewayChat chat;
+
+        private GatewayChat chat() {
+            if (chat == null) chat = new GatewayChat(cfg, new com.agenthub.authz.Secrets());
+            return chat;
+        }
 
         /** 真任务：三档超时都从配置来，外加那座存 agent 会话号的库。 */
         Session(RunContext ctx, com.agenthub.cfg.Config cfg, com.agenthub.store.Db db) {
@@ -232,7 +247,26 @@ public final class AcpAdapter implements AgentAdapter {
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(cwd);
-            ar.argv("ACP spawn（allowWrite=" + ctx.allowWrite() + "）", cmd, cwd.getAbsolutePath(), Map.of());
+            // 关联模型注入（第九十批）：会话点名带 @平台 后缀、或按名字命中 Agent 关联登记表
+            // → 把那家的 base-url/key/model 注入子进程环境（OPENAI_* 与 ANTHROPIC_* 双族），
+            // CLI 不需要自己先配过这个模型也能用平台关联的模型。探测路径没有 cfg，跳过。
+            if (cfg != null) {
+                inject = AgentAdapter.resolveInjected(cfg, ctx, chat());
+            }
+            java.util.LinkedHashMap<String, String> injNotes = AgentAdapter.injectModelEnv(inject, pb);
+            // qwen/qoder/deveco 这类 CLI 的模型注册表在它们自己的配置文件里，光注入环境变量它们校验不过
+            // （实测 Model not found for authType 'openai'）：spawn 前把关联模型合并进各自的注册表。
+            if (inject != null && inject.present()) {
+                CliModelConfig.Result mr = CliModelConfig.merge(ctx.profile().id(), ctx.profile().command(), inject.target(), inject.bare());
+                if (mr != null) {
+                    ctx.sink().emit("status", mr.note(), null);
+                    modelAltId = mr.altId();   // opencode 系（deveco）点名要带 provider 前缀
+                }
+            }
+            ar.argv(injNotes.isEmpty()
+                ? "ACP spawn（allowWrite=" + ctx.allowWrite() + "）"
+                : "ACP spawn（allowWrite=" + ctx.allowWrite() + "；已注入关联模型环境变量 " + injNotes.keySet() + "）",
+                cmd, cwd.getAbsolutePath(), injNotes);
             ar.prompt(ctx.prompt());
             log.info("[{}] ACP spawn {} cwd={} 写权限={}", ctx.taskId(), String.join(" ", cmd),
                 cwd.getAbsolutePath(), ctx.allowWrite());
@@ -260,7 +294,10 @@ public final class AcpAdapter implements AgentAdapter {
             });
             ctx.sink().emit("run_started", null, om.createObjectNode()
                 .put("protocol", "acp").put("cmd", String.join(" ", cmd))
-                .put("allowWrite", ctx.allowWrite()).toString());
+                .put("allowWrite", ctx.allowWrite())
+                .put("modelInject", inject == null ? "" : inject.bare() + "@" + inject.providerId()
+                    + "（端点已注入子进程环境：OPENAI/ANTHROPIC 双族，端点=" + inject.target().baseUrl() + "）")
+                .toString());
 
             try {
                 boolean fsWrite = ctx.allowWrite();
@@ -419,10 +456,31 @@ public final class AcpAdapter implements AgentAdapter {
                 List<String> tried = new ArrayList<>();
                 tried.add(curModel);
                 int attempt = 0;
+                Exception promptError = null;
                 while (true) {
-                    resp = request("session/prompt", promptReq, true);
-                    stop = resp.path("stopReason").asText(resp.path("stop_reason").asText("end_turn"));
+                    boolean promptThrew = false;
+                    try {
+                        resp = request("session/prompt", promptReq, true);
+                    } catch (Exception pe) {
+                        // 回合中段 Agent 自己的服务崩了（实测 deveco-code 二次提问 -32603 "DevEco Code
+                        // service failure"）：正文若已到（增量先于崩溃落 sink），按成功收口——答案齐了就
+                        // 不该因为收尾崩溃把整轮判死；正文空则原样抛，维持老口径。
+                        promptThrew = true;
+                        promptError = pe;
+                    }
                     ctx.sink().flushDeltas();
+                    if (promptThrew) {
+                        text = ctx.sink().assistantText();
+                        if (text != null && !text.isBlank()) {
+                            ctx.sink().emit("status", "Agent 在回合收尾时报错（" + oneLine(promptError.toString())
+                                + "），但这一轮的正文已经完整送达，按成功收口", null);
+                            log.warn("[{}] ACP prompt 中段报错但正文已到（{} 字符），按成功收口", ctx.taskId(), text.length());
+                            stop = "end_turn";
+                            break;
+                        }
+                        throw promptError;
+                    }
+                    stop = resp.path("stopReason").asText(resp.path("stop_reason").asText("end_turn"));
                     log.info("[{}] ACP session/prompt 结束 stopReason={} 用时={}ms 帧数={}（模型={}，第{}次尝试）",
                         ctx.taskId(), stop, System.currentTimeMillis() - t0, frames, curModel, attempt + 1);
                     if (ctx.sink().cancelled()) throw new InterruptedException("cancelled");
@@ -573,34 +631,74 @@ public final class AcpAdapter implements AgentAdapter {
                     + "若这个通道要登录才有模型（如 trae-cli），先在本机终端登录并选一次模型。");
             }
             List<String> allowed = legacy ? byModels : byOption;
-            if (!allowed.isEmpty() && !allowed.contains(model)) {
-                throw new IllegalStateException("模型「" + model + "」不在 " + ctx.profile().id()
+            // 点名剥掉 @平台 后缀：后缀是平台界面的表达法，发给 CLI 的名字永远不带它
+            String bare = ctx.modelBare();
+            // qwen-code 系的值带认证档后缀（回读 deepseek-flash(openai)、名单 qwen4-max(qwen-subscription)）：
+            // 比对一律剥掉括号尾缀再比，事件里仍报原样值。
+            String bareNorm = stripAuth(bare);
+            boolean listed = allowed.stream().anyMatch(a -> stripAuth(a).equals(bareNorm));
+            boolean injected = inject != null && inject.present();
+            // ① 通道默认已经就是这个名字（环境注入生效、或它自己配置里默认就是）：不用设定，直接确认。
+            //    这是关联模型在「认 OPENAI_*/ANTHROPIC_* 环境变量」的 CLI 上生效的主路径。
+            String cur = currentModelOf(sess);
+            if (stripAuth(cur).equals(bareNorm)) {
+                ctx.sink().metric("model_set_ms", 0);
+                ctx.sink().emit("model_set", "模型=" + bare + "（通道默认就是它" + (injected ? "，端点已随环境变量注入" : "") + "）",
+                    om.createObjectNode().put("model", bare).put("currentValue", cur)
+                        .put("method", "default").put("listed", listed)
+                        .put("injected", injected).toString());
+                log.info("[{}] ACP 模型=通道默认 {}（名单={}个 注入={}）", ctx.taskId(), bare, allowed.size(), injected);
+                return;
+            }
+            // ② 名单里没有、又没有注入目标：老规矩当场终止（绝不把没核对过的名字发给它）
+            if (!listed && !injected) {
+                throw new IllegalStateException("模型「" + bare + "」不在 " + ctx.profile().id()
                     + " 自己给的名单里（可选：" + String.join(" / ", allowed) + "）。不现编模型名，任务终止。");
             }
             String method = legacy ? "session/set_model" : "session/set_config_option";
             long t0 = System.currentTimeMillis();
-            JsonNode r = legacy
-                ? request("session/set_model", om.createObjectNode().put("sessionId", sessionId).put("modelId", model))
-                /**
-                 * 新式那一代：configOptions[id=model].options 的名单配 session/set_config_option
-                 * （configId="model" + value），回读看 currentValue。与老式的 session/set_model(modelId) +
-                 * models.currentModelId 不通用，方法发错对端只会当没听见；走哪条由上面的 legacy 决定，
-                 * 判据与 probeModels 完全同一口径：新式名单真空且老式给了 models 对象才算老式。
-                 */
-                : request("session/set_config_option", om.createObjectNode()
-                    .put("sessionId", sessionId).put("configId", "model").put("value", model));
-            String now = legacy ? r.path("models").path("currentModelId").asText("") : readBackModel(r);
-            if (!now.isEmpty() && !now.equals(model)) {
-                throw new IllegalStateException("已请求把模型设为 " + model + "，但通道回读 currentValue=" + now
-                    + "（两者不一致，不能当成用了 " + model + "）");
+            // 点名候选：裸名先试；deveco 这类 opencode 系要 provider/模型 前缀——挂载器给了 altId 就补一个，
+            // 裸名被拒/回读对不上时自动换它再试（两次都是它自己的注册表里挂过的名字，不是现编）。
+            List<String> cands = new ArrayList<>(List.of(bare));
+            if (injected && modelAltId != null && !modelAltId.isBlank() && !modelAltId.equals(bare)) cands.add(modelAltId);
+            String used = null, now = "";
+            String lastErr = "";
+            for (String cand : cands) {
+                try {
+                    JsonNode r = legacy
+                        ? request("session/set_model", om.createObjectNode().put("sessionId", sessionId).put("modelId", cand))
+                        /**
+                         * 新式那一代：configOptions[id=model].options 的名单配 session/set_config_option
+                         * （configId="model" + value），回读看 currentValue。与老式的 session/set_model(modelId) +
+                         * models.currentModelId 不通用，方法发错对端只会当没听见；走哪条由上面的 legacy 决定，
+                         * 判据与 probeModels 完全同一口径：新式名单真空且老式给了 models 对象才算老式。
+                         */
+                        : request("session/set_config_option", om.createObjectNode()
+                            .put("sessionId", sessionId).put("configId", "model").put("value", cand));
+                    now = legacy ? r.path("models").path("currentModelId").asText("") : readBackModel(r);
+                    if (now.isEmpty() || stripAuth(now).equals(stripAuth(cand)) || stripAuth(now).equals(bareNorm)) {
+                        used = cand; break;
+                    }
+                    lastErr = "回读 currentValue=" + now;
+                } catch (Exception e) {
+                    lastErr = e.getMessage() == null ? e.toString() : e.getMessage();
+                }
+            }
+            if (used == null) {
+                throw new IllegalStateException("已请求把模型设为 " + bare + "，但通道没接受（" + lastErr + "）"
+                    + (injected
+                        ? "。平台已把关联模型的端点注入子进程环境变量、并把它挂进这个通道自己的模型配置，"
+                          + "但它的进程可能早于这次挂载就缓存了旧名单——请再发一次任务；仍不行就改用它名单里的模型。"
+                        : "（不能当成用了 " + bare + "）"));
             }
             ctx.sink().metric("model_set_ms", System.currentTimeMillis() - t0);
-            ctx.sink().emit("model_set", "模型=" + model + (now.isEmpty() ? "（已请求，通道没回读值）" : "（通道回读确认）"),
-                om.createObjectNode().put("model", model).put("currentValue", now).put("method", method)
-                    .put("listed", !allowed.isEmpty() && allowed.contains(model))
+            ctx.sink().emit("model_set", "模型=" + used + (now.isEmpty() ? "（已请求，通道没回读值）" : "（通道回读确认： " + now + "）"),
+                om.createObjectNode().put("model", used).put("requested", bare).put("currentValue", now).put("method", method)
+                    .put("listed", listed)
+                    .put("injected", injected)
                     .put("elapsed_ms", System.currentTimeMillis() - t0).toString());
-            log.info("[{}] ACP 模型设定 {} → 回读 {} 名单={}个 走={} 用时={}ms",
-                ctx.taskId(), model, now.isEmpty() ? "(无)" : now, allowed.size(), method, System.currentTimeMillis() - t0);
+            log.info("[{}] ACP 模型设定 {} → 回读 {} 名单={}个 注入={} 走={} 用时={}ms",
+                ctx.taskId(), used, now.isEmpty() ? "(无)" : now, allowed.size(), injected, method, System.currentTimeMillis() - t0);
         }
 
         /** 从 set_config_option 的回包里找 model 这一项的当前值；它不给就返回空串（不猜）。 */
@@ -612,6 +710,13 @@ public final class AcpAdapter implements AgentAdapter {
             JsonNode one = r.path("configOption");
             if (one.isObject()) return one.path("currentValue").asText("");
             return r.path("currentValue").asText("");
+        }
+
+        /** 模型值剥掉尾部认证档括号（deepseek-flash(openai) → deepseek-flash）；没有括号原样回。 */
+        private static String stripAuth(String v) {
+            String s = v == null ? "" : v.strip();
+            int i = s.indexOf('(');
+            return i > 0 ? s.substring(0, i).strip() : s;
         }
 
         /** 会话回包里 model 这一项当前用着的值（新式 configOptions 或老式 models 字段）；读不到给空串。 */
@@ -953,15 +1058,40 @@ public final class AcpAdapter implements AgentAdapter {
                             }
                         }
                     } catch (IOException e) {
+                        // 回写失败（管道断了/被关）：对端已经收不到任何响应，继续挂着只会拖到 900 秒静默超时
+                        // 被写成「agent 卡住」。当场把未决请求判失败，把真实原因留给任务收口。
                         log.warn("[{}] 回写 ACP 响应失败: {}", ctx.taskId(), e.toString());
+                        failPending("ACP 回写响应失败（子进程 stdin 管道已断）", e);
                         return;
                     } catch (RuntimeException e) {
                         // 这条线程是唯一的 stdout 读者，绝不能因为某一帧处理不下去就没了：
                         // 跳过这一帧继续读，否则没人掏管道，整轮会挂到静默超时被误判成「agent 卡住」。
+                        // 但如果坏的是服务端请求，必须回一个 JSON-RPC error，不然对端会永远等这条响应。
                         log.error("[{}] 处理 ACP 帧异常，跳过这一帧继续读: {}", ctx.taskId(), e.toString(), e);
+                        if (msg.has("id") && msg.has("method")) {
+                            try {
+                                ObjectNode err = om.createObjectNode().put("jsonrpc", "2.0");
+                                err.set("id", msg.get("id"));
+                                err.set("error", om.createObjectNode().put("code", -32603)
+                                    .put("message", "hub 处理请求失败: " + e.getMessage()));
+                                send(err);
+                            } catch (Exception ignored) { /* 回写也失败就交给下面管道中断那一支 */ }
+                        }
                     }
                 }
-            } catch (IOException ignore) { /* 进程退出 */ }
+            } catch (IOException e) {
+                // stdout 读失败/关闭：不会再有任何回包，未决请求必须立刻失败而不是等静默超时
+                log.warn("[{}] ACP stdout 读循环结束: {}", ctx.taskId(), e.toString());
+                failPending("ACP stdout 读循环中断", e);
+            }
+        }
+
+        /** 读线程/回写故障时把未决请求一次性判失败：让任务立刻带真实原因收口，而不是挂到静默超时。 */
+        private void failPending(String why, Throwable e) {
+            if (pending.isEmpty()) return;
+            String msg = why + (e == null ? "" : "：" + e) + "；stderr=" + oneLine(tailErr());
+            pending.values().forEach(f -> f.completeExceptionally(new IllegalStateException(msg)));
+            pending.clear();
         }
 
         /**
@@ -1019,7 +1149,10 @@ public final class AcpAdapter implements AgentAdapter {
         private void handleServerRequest(JsonNode msg) throws IOException {
             String method = msg.path("method").asText();
             if (method.equals("session/request_permission")) { handleApproval(msg); return; }
-            ObjectNode resp = om.createObjectNode().put("jsonrpc", "2.0").put("id", msg.path("id").asInt());
+            // JSON-RPC 规定响应 id 必须与请求 id 完全一致；原样回显（数字/字符串都保留），
+            // 以前用 asInt() 重新构造，对端若发的是字符串 id 会永远匹配不上回包。
+            ObjectNode resp = om.createObjectNode().put("jsonrpc", "2.0");
+            resp.set("id", msg.get("id"));
             switch (method) {
                 case "fs/read_text_file" -> readTextFile(msg, resp);
                 case "fs/write_text_file" -> writeTextFile(msg, resp);
@@ -1047,7 +1180,8 @@ public final class AcpAdapter implements AgentAdapter {
             }
             Perm p = permission(params.path("toolCall"));
             long aw0 = System.currentTimeMillis();
-            ObjectNode resp = om.createObjectNode().put("jsonrpc", "2.0").put("id", msg.path("id").asInt());
+            ObjectNode resp = om.createObjectNode().put("jsonrpc", "2.0");
+            resp.set("id", msg.get("id"));
             // 等人处置期间把「等的是哪一步」记在流水上：超时收尾那句要念得出这一步（见 Sink.pendingApproval）
             if (pendingApprovals.incrementAndGet() == 1) ctx.sink().notePendingApproval(p.title());
             Thread.ofVirtual().start(() -> {
@@ -1192,13 +1326,35 @@ public final class AcpAdapter implements AgentAdapter {
             String target = params.path("path").asText("");
             try {
                 Path f = insideReadScope(target);
-                List<String> lines = Files.readAllLines(f, StandardCharsets.UTF_8);
+                // SQL 等历史脚本常是 GBK/GB18030：严格 UTF-8 解会出现 MalformedInputException
+                //（对端记成 "Input length = 1"，那次 Read 直接失败）。先按严格 UTF-8 解，
+                // 解不动再按 GB18030 解——两种编码在项目里都实际存在。
+                byte[] bytes = Files.readAllBytes(f);
+                String all;
+                try {
+                    all = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(bytes)).toString();
+                } catch (CharacterCodingException notUtf8) {
+                    all = new String(bytes, Charset.forName("GB18030"));
+                }
+                List<String> lines = new ArrayList<>();
+                try (BufferedReader br = new BufferedReader(new StringReader(all))) {
+                    String l;
+                    while ((l = br.readLine()) != null) lines.add(l);
+                }
                 int line = Math.max(1, params.path("line").asInt(1));
                 int limit = params.path("limit").asInt(lines.size());
                 StringBuilder sb = new StringBuilder();
                 for (int i = line - 1; i < Math.min(lines.size(), line - 1 + Math.max(0, limit)); i++) sb.append(lines.get(i)).append('\n');
                 resp.set("result", om.createObjectNode().put("content", sb.toString()));
-                ctx.sink().emit("fs_read", target, "{\"bytes\":" + sb.length() + "}");
+                try {
+                    ctx.sink().emit("fs_read", target, "{\"bytes\":" + sb.length() + "}");
+                } catch (Exception emitErr) {
+                    // 事件落盘失败绝不能挡住给对端回包，否则 agent 会永远等这条 fs 响应
+                    log.warn("[{}] fs_read 事件落盘失败（响应照发）: {}", ctx.taskId(), emitErr.toString());
+                }
                 log.info("[{}] fs/read_text_file {} → {} 字符", ctx.taskId(), f, sb.length());
             } catch (Exception e) {
                 resp.set("error", om.createObjectNode().put("code", -32000).put("message", String.valueOf(e.getMessage())));
@@ -1240,7 +1396,11 @@ public final class AcpAdapter implements AgentAdapter {
                 // （整表清会把别的仓库刚焐热的状态一起洗掉，本机单仓库冷跑 2~7.7 秒）。
                 com.agenthub.workspace.FsBrowser.afterDiskWrite(f, isNew);
                 resp.set("result", om.createObjectNode());
-                ctx.sink().emit("fs_write", target, "{\"bytes\":" + content.length() + "}");
+                try {
+                    ctx.sink().emit("fs_write", target, "{\"bytes\":" + content.length() + "}");
+                } catch (Exception emitErr) {
+                    log.warn("[{}] fs_write 事件落盘失败（响应照发）: {}", ctx.taskId(), emitErr.toString());
+                }
                 ctx.sink().addMetric("files_written", 1);
                 log.info("[{}] fs/write_text_file {} ← {} 字符", ctx.taskId(), f, content.length());
             } catch (Exception e) {

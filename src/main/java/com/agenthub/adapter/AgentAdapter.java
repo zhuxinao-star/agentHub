@@ -72,6 +72,13 @@ public interface AgentAdapter {
         /** 本次实际要用的模型名；没指定就返回 null，由各通道自己取默认。 */
         String modelOr(String def) { return model == null || model.isBlank() ? def : model; }
 
+        /** 点名模型去掉 @平台 后缀的裸名：@后缀是平台界面的表达法，发给 CLI/ACP 的名字永远不带它。 */
+        public String modelBare() {
+            String m = model == null ? "" : model.strip();
+            int at = m.lastIndexOf('@');
+            return at <= 0 ? m : m.substring(0, at).strip();
+        }
+
         /** 这条任务的运行档案目录。平台代写的文件在落盘前靠它抄一份改前正文（交付物规则②）。 */
         java.nio.file.Path archiveDir() { return archive == null ? null : archive.dir(); }
 
@@ -80,6 +87,67 @@ public interface AgentAdapter {
 
         /** 这次有没有附加可读目录。null 与空表一视同仁（同上）。 */
         boolean hasExtraDirs() { return extraDirs != null && !extraDirs.isEmpty(); }
+    }
+
+    /**
+     * 关联模型注入的解析结果（给 CLI / ACP 通道 spawn 时用）：端点 + key + 交给 CLI 的裸名。
+     * null（没有解析出目标）＝这次点名按老规矩走，不注入任何东西。
+     */
+    record ModelInject(GatewayChat.Target target, String bare, String providerId) {
+        /** 环境变量要不要注入的判据就一处。 */
+        boolean present() { return target != null && bare != null && !bare.isBlank(); }
+    }
+
+    /**
+     * 解析「平台关联模型」的注入目标：
+     * <ul>
+     *   <li>点名带 @平台 后缀 → 直接按后缀严格解析（解析不了返回 null，不回退别家）；</li>
+     *   <li>裸名 → 查 Agent 关联登记表（config/agent-models.yaml，Agent 列表「关联模型」存的），
+     *       同名关联按它登记的平台解析端点。</li>
+     * </ul>
+     * 解析成功＝平台把这个模型的 base-url/key 通过环境变量（OPENAI_* 与 ANTHROPIC_* 双族）喂给子进程，
+     * CLI/ACP 不需要自己先配过这个模型。这一层不判「CLI 认不认这些变量」——认不认由下发后的回读与报错说清。
+     */
+    static ModelInject resolveInjected(com.agenthub.cfg.Config cfg, RunContext ctx, GatewayChat chat) {
+        String m = ctx.model() == null ? "" : ctx.model().strip();
+        if (m.isEmpty()) return null;
+        String bare = ctx.modelBare();
+        GatewayChat.Target t = chat.resolveStrict(m);
+        if (t != null) return new ModelInject(t, bare, m.substring(m.lastIndexOf('@') + 1).strip());
+        var bound = cfg.agentModels == null
+            ? java.util.List.<com.agenthub.cfg.AgentModels.Bound>of() : cfg.agentModels.of(ctx.profile().id());
+        for (var b : bound) {
+            if (b.model().equalsIgnoreCase(bare)) {
+                GatewayChat.Target t2 = chat.resolveStrict(bare + "@" + b.provider());
+                if (t2 != null) return new ModelInject(t2, bare, b.provider());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 把解析出的关联模型注入子进程环境（两族变量一起给，认哪族由 CLI 自己挑）：
+     * OPENAI_BASE_URL/OPENAI_API_KEY/OPENAI_MODEL —— qwen-code 等 OpenAI 兼容系；
+     * ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN/ANTHROPIC_MODEL —— claude-code 系。
+     * 返回给档案/事件看的注入说明（key 一律脱敏形，明文只进环境变量）。
+     */
+    static java.util.LinkedHashMap<String, String> injectModelEnv(ModelInject inj, ProcessBuilder pb) {
+        java.util.LinkedHashMap<String, String> notes = new java.util.LinkedHashMap<>();
+        if (inj == null || !inj.present() || pb == null) return notes;
+        Map<String, String> env = pb.environment();
+        env.put("OPENAI_BASE_URL", inj.target().baseUrl());
+        env.put("OPENAI_API_KEY", inj.target().key());
+        env.put("OPENAI_MODEL", inj.bare());
+        env.put("ANTHROPIC_BASE_URL", inj.target().baseUrl());
+        env.put("ANTHROPIC_AUTH_TOKEN", inj.target().key());
+        env.put("ANTHROPIC_MODEL", inj.bare());
+        notes.put("OPENAI_BASE_URL", inj.target().baseUrl());
+        notes.put("OPENAI_MODEL", inj.bare());
+        notes.put("OPENAI_API_KEY", "已注入（" + com.agenthub.authz.Secrets.mask(inj.target().key()) + "）");
+        notes.put("ANTHROPIC_BASE_URL", inj.target().baseUrl());
+        notes.put("ANTHROPIC_MODEL", inj.bare());
+        notes.put("ANTHROPIC_AUTH_TOKEN", "已注入（" + com.agenthub.authz.Secrets.mask(inj.target().key()) + "）");
+        return notes;
     }
 
     /**
